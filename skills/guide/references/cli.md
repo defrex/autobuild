@@ -6,6 +6,19 @@ Key commands and flags only.
 `ab <command> --help` is authoritative for the installed version.
 Placeholders are written `<like-this>`.
 
+### Contact an existing instance
+
+With an active `ops:west` and a responder-free `alerts` channel, the operator can check both acknowledgement paths.
+
+```sh
+ab msg post alerts '@ops:west check queue'
+ab wait --for ops:west --ack --timeout 1
+ab msg post alerts '@ops:west check queue'
+ab inbox --actor ops:west --ack
+```
+
+These commands leave the default `ops` inbox alone. Use the exact address for DM and timer targets. A mention cannot create an assignment.
+
 - `--json` is global: `ab --json <command>` (or `ab <command> --json`) prints machine-readable output.
 - `ab --json ticket list` and `ab --json ticket search` print an object with a `tickets` array, not a bare array.
 - Inside agent turns, `AB_BUILD`, `AB_ROLE`, `AB_ACTOR` and `AB_REPO_ROOT` are set, so most build-scoped commands need no `--build`.

@@ -418,7 +418,11 @@ fn table_rows(conn: &Connection, table: &str) -> Vec<String> {
     let mut stmt = conn
         .prepare(&format!("SELECT {cols} FROM {table} ORDER BY rowid"))
         .unwrap();
-    let n = stmt.column_count();
+    let n = stmt
+        .column_names()
+        .iter()
+        .take_while(|n| !matches!(**n, "lead_instance_id" | "author_instance_id"))
+        .count();
     stmt.query_map([], |r| {
         let mut cols = Vec::new();
         for i in 0..n {
@@ -524,7 +528,13 @@ fn prior_binary_writes_fire_the_triggers() {
     let path = fixture_db(dir.path(), PRE_HOOKS_FIXTURE);
     Board::open_and_init(&path).unwrap();
     // A connection that never migrates runs an older binary's statements.
-    let raw = Connection::open(&path).unwrap();
+    let old = Connection::open(&path).unwrap();
+    assert!(
+        old.execute("UPDATE builds SET status='aborted'", [])
+            .is_err()
+    );
+    let writer = Board::open(&path).unwrap();
+    let raw = writer.conn();
     raw.execute(
         "INSERT INTO messages (channel_id, author, body, created_at) VALUES ('escalations', 'system', 'old', 'x')",
         [],

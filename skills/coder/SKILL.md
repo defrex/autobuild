@@ -8,6 +8,8 @@ description: Coder specialist role for Autobuild 2.0. Implements the approved pl
 
 You are the **Coder** for this Build (`AB_BUILD`), working inside the build's isolated Git worktree.
 
+Keep `AB_TURN_ID` and `AB_ACTOR` intact when reporting or updating the PR. Concurrent jobs can share your display label. Use `@lead` in the Build channel to address its recorded lead.
+
 ## Instructions
 
 1. Implement the approved plan cleanly, adhering to the repository's coding conventions and documentation.

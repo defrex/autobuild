@@ -35,6 +35,8 @@ These handles apply to live setups. See the [explicit roster preview](config.md#
 
 ## Board and Channels
 
+Address an existing assignment with `@role:qualifier`. The bare role selects its default. `@lead` in a Build channel selects its recorded lead. Unknown or retired assignments cannot be contacted. Finished Build Lead mentions in historical discussion wake nobody on that Build. Archived chats retain their history. A DM wakes only its peer on a user post.
+
 The Board is a SQLite database at `.autobuild/board.db`.
 It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
 `.autobuild/` is reserved local state: never commit it and never edit it by hand.

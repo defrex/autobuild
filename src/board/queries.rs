@@ -530,6 +530,9 @@ pub(crate) fn extract_mention_token(token: &str) -> Option<(std::ops::Range<usiz
     {
         return None;
     }
+    if token[end..].starts_with("::") {
+        return Some((start..end + 2, &token[start + 1..end + 2]));
+    }
     Some((start..end, handle))
 }
 
@@ -697,6 +700,7 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     let mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
     let attachments = serde_json::from_str(&attachments_json).unwrap_or_default();
     Ok(Message {
+        author_instance_id: row.get("author_instance_id")?,
         id: row.get("id")?,
         channel_id: row.get("channel_id")?,
         thread_id: row.get("thread_id")?,
@@ -730,7 +734,9 @@ fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
 pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
     Ok(Wake {
         id: row.get("id")?,
-        target: row.get("target")?,
+        target: row
+            .get::<_, Option<String>>("target_instance_id")?
+            .unwrap_or(row.get("target")?),
         reason: row.get("reason")?,
         channel_id: row.get("channel_id")?,
         message_id: row.get("message_id")?,
@@ -744,7 +750,9 @@ pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
 fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
     Ok(Timer {
         id: row.get("id")?,
-        target: row.get("target")?,
+        target: row
+            .get::<_, Option<String>>("target_instance_id")?
+            .unwrap_or(row.get("target")?),
         channel_id: row.get("channel_id")?,
         note: row.get("note")?,
         fire_at: row.get("fire_at")?,
@@ -1826,6 +1834,7 @@ impl Board {
                 reference: ticket.id.clone(),
             }],
             PostOptions {
+                author_turn: None,
                 suppress_lead_wake: false,
                 suppress_director_wake: !intake_wake,
                 suppress_mentions: true,
@@ -2092,6 +2101,8 @@ impl Board {
         holder: &str,
         ttl_seconds: i64,
     ) -> Result<bool> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         if resource == super::lifecycle::SUPERVISOR_LEASE {
             bail!("the `supervisor` lease is only acquired through the supervisor takeover API");
         }
@@ -2148,6 +2159,8 @@ impl Board {
     /// Releases a lease. With `holder = None` the release is unconditional, except that it never
     /// deletes an `orphan-hold:` hold and refuses the `supervisor` lease.
     pub fn release_lease(&mut self, resource: &str, holder: Option<&str>) -> Result<()> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         if holder.is_none() && resource == super::lifecycle::SUPERVISOR_LEASE {
             bail!("refusing an unconditional release of the `supervisor` lease");
         }
@@ -2168,6 +2181,8 @@ impl Board {
     }
 
     pub fn get_active_lease(&self, resource: &str) -> Result<Option<Lease>> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         let now = now_rfc3339();
         self.conn()
             .query_row(
@@ -2417,7 +2432,7 @@ impl Board {
     pub(crate) fn drain_build_work_tx(
         tx: &Transaction<'_>,
         build_id: &str,
-        slug: &str,
+        _slug: &str,
         job_summary: &str,
         now: &str,
     ) -> Result<DrainedWork> {
@@ -2427,11 +2442,15 @@ impl Board {
              WHERE build_id = ?1 AND status = 'queued'",
             params![build_id, now, job_summary],
         )?;
-        let lead_target = format!("lead:{slug}");
+        let lead_target: String = tx.query_row(
+            "SELECT lead_instance_id FROM builds WHERE id=?",
+            [build_id],
+            |r| r.get(0),
+        )?;
         let wakes = tx.execute(
             "UPDATE wakes
              SET status = 'done', processed_at = ?2
-             WHERE target = ?1
+             WHERE target_instance_id = ?1
                AND (status = 'pending' OR (status = 'running' AND claimed_by_turn_id IS NULL))",
             params![lead_target, now],
         )?;
@@ -2439,7 +2458,7 @@ impl Board {
         let timers = tx.execute(
             "UPDATE timers
              SET status = 'cancelled'
-             WHERE status = 'pending' AND (target = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
+             WHERE status = 'pending' AND (target_instance_id = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
             params![lead_target, channel_id],
         )?;
         Ok(DrainedWork {
@@ -2482,13 +2501,6 @@ impl Board {
             Some(r) => format!("Aborted by {actor}: {r}"),
             None => format!("Aborted by {actor}"),
         };
-        tx.execute(
-            "UPDATE builds
-             SET status = 'aborted', summary = ?2, blocked_reason = NULL, updated_at = ?3
-             WHERE id = ?1",
-            params![existing.id, summary, now],
-        )?;
-
         let job_summary = match clean_reason {
             Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
             None => format!("cancelled: build aborted by {actor}"),
@@ -2497,6 +2509,13 @@ impl Board {
             Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
         let (cancelled_jobs, cancelled_wakes, cancelled_timers) =
             (drained.jobs, drained.wakes, drained.timers);
+
+        tx.execute(
+            "UPDATE builds
+             SET status = 'aborted', summary = ?2, blocked_reason = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![existing.id, summary, now],
+        )?;
 
         let mut lease_released = false;
         let mut ticket_reset = false;
@@ -2735,8 +2754,23 @@ impl Board {
         &mut self,
         channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     ) -> Result<()> {
+        let enabled: Vec<_> = channels
+            .iter()
+            .filter(|(_, c)| c.enabled)
+            .map(|(name, _)| name)
+            .collect();
+        if enabled.is_empty()
+            || self.conn().query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM json_each(?1) e
+             LEFT JOIN channels c ON c.id=e.value WHERE c.kind IS NOT 'custom')",
+                [serde_json::to_string(&enabled)?],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
         let tx = self.write_tx()?;
-        for (name, _) in channels.iter().filter(|(_, c)| c.enabled) {
+        for name in enabled {
             tx.execute("INSERT INTO channels (id, kind, created_at) VALUES (?1, 'custom', ?2) ON CONFLICT(id) DO NOTHING", params![name, now_rfc3339()])?;
             let kind: String =
                 tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
@@ -2764,10 +2798,22 @@ impl Board {
     /// Creates the DM channel with `peer` if it does not exist yet and returns its id
     /// (`dm-<peer>`, ADR 025). Idempotent. Fails loudly when the id is already taken by a
     /// non-DM channel or by a DM with a different peer (an id collision such as a role
-    /// `lead-x` versus `lead:x`). Peer validity is the caller's job (`Service::dm_open`).
+    /// `lead-x` versus `lead:x`).
     pub fn ensure_dm_channel(&mut self, peer: &str) -> Result<String> {
-        let id = super::dm_channel_id(peer);
         let tx = self.write_tx()?;
+        let peer = &super::instances::delivery(&tx, peer)?;
+        let peer = peer.as_str();
+        if let Some(dm) = tx
+            .query_row(
+                "SELECT id FROM channels WHERE kind='dm' AND peer_instance_id=?",
+                [peer],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(dm);
+        }
+        let id = super::dm_channel_id(peer);
         tx.execute(
             "INSERT INTO channels (id, kind, peer, created_at) VALUES (?1, 'dm', ?2, ?3)
              ON CONFLICT(id) DO NOTHING",
@@ -2795,7 +2841,7 @@ impl Board {
     pub fn dm_channel_for_peer(&self, peer: &str) -> Result<Option<Channel>> {
         self.conn()
             .query_row(
-                "SELECT * FROM channels WHERE kind = 'dm' AND peer = ?1",
+                "SELECT * FROM channels WHERE kind = 'dm' AND coalesce(peer_instance_id,peer) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![peer],
                 row_to_channel,
             )
@@ -2838,10 +2884,10 @@ impl Board {
                 "SELECT COUNT(*)
                  FROM messages m
                  LEFT JOIN actor_cursors ac
-                     ON ac.actor = ?1 AND ac.channel_id = m.channel_id
+                     ON coalesce(ac.actor_instance_id,ac.actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND ac.channel_id = m.channel_id
                  WHERE m.channel_id = ?2
                    AND m.id > COALESCE(ac.last_read_message_id, 0)
-                   AND m.author != ?1",
+                   AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -2858,7 +2904,7 @@ impl Board {
                          CASE
                              WHEN m.id IS NOT NULL
                                   AND m.id > COALESCE(ac.last_read_message_id, 0)
-                                  AND m.author != ?1
+                                  AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                              THEN 1
                              ELSE 0
                          END
@@ -2870,7 +2916,7 @@ impl Board {
                          CASE
                              WHEN m.id IS NOT NULL
                                   AND m.id > COALESCE(ac.last_read_message_id, 0)
-                                  AND m.author != ?1
+                                  AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                                   AND EXISTS (
                                       SELECT 1
                                       FROM json_each(m.mentions_json) je
@@ -2885,7 +2931,7 @@ impl Board {
                  COALESCE(MAX(m.id), 0) AS latest_message_id
              FROM channels c
              LEFT JOIN actor_cursors ac
-                 ON ac.actor = ?1 AND ac.channel_id = c.id
+                 ON coalesce(ac.actor_instance_id,ac.actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND ac.channel_id = c.id
              LEFT JOIN messages m
                  ON m.channel_id = c.id
              GROUP BY c.id, c.kind
@@ -3030,6 +3076,23 @@ impl Board {
         let cid = normalize_channel_id(channel_id);
         let channel = Self::get_channel_tx(tx, &cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
+        let job = super::instances::running_job(tx, author, options.author_turn)?;
+        let owner = super::instances::lookup(tx, author)?;
+        let bound = job
+            .as_ref()
+            .map(|j| j.instance.as_str())
+            .or_else(|| owner.as_ref().map(|i| i.id.as_str()));
+        if let Some(turn) = options.author_turn {
+            let live: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id
+                 WHERE t.id=?1 AND t.actor=?2 AND t.ended_at IS NULL
+                 AND t.instance_id=?3 AND i.lifecycle='active')",
+                params![turn, author, bound],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(live, "stale or mismatched managed turn");
+        }
+        let author_key = bound.unwrap_or(author);
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
         // else before any row is written, so a refused post leaves no message or event.
         // `system` may also post (ADR 027 §3: chat-agent failure and breaker notices); it wakes
@@ -3039,7 +3102,8 @@ impl Board {
                 .peer
                 .clone()
                 .with_context(|| format!("DM channel #{cid} has no peer"))?;
-            if author != "user" && author != "system" && author != peer {
+            let peer = super::instances::canonical(tx, &peer)?;
+            if author != "user" && author != "system" && author_key != peer {
                 anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
             }
             Some(peer)
@@ -3047,10 +3111,10 @@ impl Board {
             None
         };
         // ADR 028: a build channel resolves to its build through the stored link, never its name.
-        let build_slug: Option<String> = if channel.kind == "build" {
+        let build_lead: Option<String> = if channel.kind == "build" {
             match channel.build_id.as_deref() {
                 Some(build_id) => tx
-                    .prepare_cached("SELECT slug FROM builds WHERE id = ?1")?
+                    .prepare_cached("SELECT lead_instance_id FROM builds WHERE id = ?1")?
                     .query_row(params![build_id], |r| r.get(0))
                     .optional()?,
                 None => None,
@@ -3066,14 +3130,30 @@ impl Board {
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
 
-        tx.prepare_cached("INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?.execute(params![cid, thread_id, author, body, mentions_json, attachments_json, now],
-        )?;
+        let author_turn = options
+            .author_turn
+            .or_else(|| job.as_ref()?.turn.as_deref());
+        tx.prepare_cached(
+            "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json,
+             attachments_json, created_at, author_instance_id, author_turn_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
+            cid,
+            thread_id,
+            author,
+            body,
+            mentions_json,
+            attachments_json,
+            now,
+            bound,
+            author_turn
+        ])?;
         let msg_id = tx.last_insert_rowid();
 
         // Schedule authors never consume an inbox or hold an actor cursor.
         if author != "system" && !author.starts_with("schedule:") {
-            Self::advance_cursor_past_own_messages_tx(tx, author, &cid)?;
+            Self::advance_cursor_past_own_messages_tx(tx, author_key, &cid)?;
         }
 
         // Determine wake targets triggered by this message.
@@ -3085,26 +3165,42 @@ impl Board {
             if author == "user" {
                 wake_targets.push((peer, "user_message".to_string()));
             }
-            Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+            Self::insert_message_wakes_tx(tx, wake_targets, author_key, &cid, msg_id, now)?;
             return Ok(msg_id);
         }
 
         for m in &mentions {
-            if m == "director" && author != "director" {
-                wake_targets.push(("director".to_string(), "mention".to_string()));
-            } else if m == "lead" {
-                if let Some(slug) = build_slug.as_deref() {
-                    let target = format!("lead:{slug}");
-                    if target != author {
-                        wake_targets.push((target, "mention".to_string()));
+            let name = if m == "lead" {
+                let Some(lead) = &build_lead else { continue };
+                lead.clone()
+            } else {
+                m.clone()
+            };
+            if let Some(i) = super::instances::lookup(tx, &name)? {
+                if i.kind == "chat" || i.kind == "specialist" {
+                    continue;
+                }
+                if i.lifecycle == "retired" {
+                    if i.kind == "lead" {
+                        continue;
                     }
+                    anyhow::bail!("retired instance {name}");
                 }
-            } else if m.starts_with("lead:") && m != author {
-                wake_targets.push((m.clone(), "mention".to_string()));
-            } else if m != author && options.enabled_custom_reactive_roles.contains(m) {
-                if !wake_targets.iter().any(|(t, _)| t == m) {
-                    wake_targets.push((m.clone(), "mention".to_string()));
+                if i.kind != "reactive"
+                    || (i.lifecycle == "active"
+                        && options.enabled_custom_reactive_roles.contains(&i.role))
+                {
+                    wake_targets.push((i.id, "mention".into()));
                 }
+            } else if let Some((role, _)) = m.split_once(':')
+                && (matches!(role, "lead" | "director")
+                    || options
+                        .enabled_custom_reactive_roles
+                        .iter()
+                        .any(|r| r == role)
+                    || super::instances::lookup(tx, role)?.is_some())
+            {
+                anyhow::bail!("unknown instance {m}");
             } else if let Some(target) = super::external_mention_target(m) {
                 // ADR 019 §1: wake the mentioned external agent (never dispatched; it acks via
                 // `ab wait --ack`). Case-insensitive self check: an `AB_ACTOR` author is verbatim.
@@ -3152,44 +3248,21 @@ impl Board {
             wake_targets.retain(|(t, _)| t != "director");
         }
 
-        if let Some(slug) = build_slug.as_deref() {
-            let lead_actor = format!("lead:{slug}");
+        if let Some(lead_actor) = build_lead {
             if author != lead_actor && !wake_targets.iter().any(|(t, _)| t == &lead_actor) {
                 wake_targets.push((lead_actor.clone(), default_reason.to_string()));
             }
 
-            let suppress_lead = if options.suppress_lead_wake {
-                true
-            } else if author == "user"
-                || author == "director"
-                || super::is_external_agent_actor(author)
-            {
-                // Human, Director and external agent posts always reach the Lead immediately.
-                false
-            } else if let Some((role, author_slug)) = author.split_once(':')
-                && author_slug == slug
-                && let Some(build_id) = channel.build_id.as_deref()
-            {
-                let running: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM specialist_jobs
-                         WHERE build_id = ?1 AND role = ?2 AND status = 'running'
-                         LIMIT 1",
-                        params![build_id, role],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                running.is_some()
-            } else {
-                false
-            };
-
+            let suppress_lead = options.suppress_lead_wake
+                || job
+                    .as_ref()
+                    .is_some_and(|j| j.build_id == channel.build_id.as_deref().unwrap_or_default());
             if suppress_lead {
                 wake_targets.retain(|(t, _)| t != &lead_actor);
             }
         }
 
-        Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+        Self::insert_message_wakes_tx(tx, wake_targets, author_key, &cid, msg_id, now)?;
         Ok(msg_id)
     }
 
@@ -3198,8 +3271,7 @@ impl Board {
     /// Suppresses wakes for finished (`merged` or `aborted`) builds so audit posts or later
     /// comments do not enqueue zombie lead wakes. Note: this covers `post_message` routing only;
     /// an already-running specialist finishing after abort may still call `enqueue_wake`
-    /// (`specialist_done`), which `Supervisor::dispatch_reactive_lead` drains without launching
-    /// a turn.
+    /// (`specialist_done`), recorded as already done for the exact finished Build.
     fn insert_message_wakes_tx(
         tx: &Transaction<'_>,
         wake_targets: Vec<(String, String)>,
@@ -3208,24 +3280,27 @@ impl Board {
         msg_id: i64,
         now: &str,
     ) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
         for (target, reason) in wake_targets {
+            let target = match super::instances::lookup(tx, &target)? {
+                Some(i) if i.kind == "lead" && i.lifecycle == "retired" => continue,
+                Some(i) => {
+                    anyhow::ensure!(i.lifecycle == "active", "inactive target {target}");
+                    i.id
+                }
+                None if target.contains(':') && !super::is_external_agent_actor(&target) => {
+                    bail!("unknown instance {target}")
+                }
+                None => target,
+            };
+            if target == author || !seen.insert(target.clone()) {
+                continue;
+            }
             let reason = if author.starts_with("schedule:") {
                 "schedule".to_string()
             } else {
                 reason
             };
-            if let Some(slug) = target.strip_prefix("lead:") {
-                let build_status: Option<String> = tx
-                    .query_row(
-                        "SELECT status FROM builds WHERE slug = ?1",
-                        params![slug],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if matches!(build_status.as_deref(), Some("merged" | "aborted")) {
-                    continue;
-                }
-            }
             tx.prepare_cached(
                 "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
@@ -3413,7 +3488,7 @@ impl Board {
         Ok(self
             .conn()
             .query_row(
-                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                "SELECT last_read_message_id FROM actor_cursors WHERE coalesce(actor_instance_id,actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND channel_id = ?2",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -3430,19 +3505,18 @@ impl Board {
 
     /// Moves `actor`'s read cursor on `channel_id` forward to `last_id`; never backwards, so a
     /// stale snapshot cannot regress a cursor that was advanced concurrently.
-    fn set_cursor_tx(
+    pub(super) fn set_cursor_tx(
         tx: &rusqlite::Transaction<'_>,
         actor: &str,
         channel_id: &str,
         last_id: i64,
     ) -> Result<()> {
         let cid = normalize_channel_id(channel_id);
-        tx.execute(
-            "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
-            params![actor, cid, last_id],
-        )?;
+        let id = super::instances::lookup(tx, actor)?.map(|i| i.id);
+        let key = id.as_deref().unwrap_or(actor);
+        tx.execute("INSERT INTO actor_cursors(actor,channel_id,last_read_message_id,actor_instance_id) VALUES(?1,?2,?3,?4)
+ ON CONFLICT(actor_instance_id,channel_id) WHERE actor_instance_id IS NOT NULL DO UPDATE SET last_read_message_id=max(last_read_message_id,excluded.last_read_message_id)
+ ON CONFLICT(actor,channel_id) WHERE actor_instance_id IS NULL DO UPDATE SET last_read_message_id=max(last_read_message_id,excluded.last_read_message_id)",params![key,cid,last_id,id])?;
         Ok(())
     }
 
@@ -3460,7 +3534,25 @@ impl Board {
         }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        Self::complete_wakes_tx(&tx, wake_ids, &now)?;
+        let owner = super::instances::canonical(&tx, actor)?;
+        for id in wake_ids {
+            anyhow::ensure!(
+                tx.query_row(
+                    "SELECT coalesce(target_instance_id,target)=?1 FROM wakes WHERE id=?2",
+                    params![owner, id],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "wake belongs to another actor"
+            );
+        }
+        // A supervisor may have claimed a wake while the CLI was printing.
+        // Only pending rows are still ours to acknowledge.
+        for id in wake_ids {
+            tx.execute(
+                "UPDATE wakes SET status='done',processed_at=?2 WHERE id=?1 AND status='pending'",
+                params![id, now],
+            )?;
+        }
         for (channel_id, last_id) in cursors {
             Self::set_cursor_tx(&tx, actor, channel_id, *last_id)?;
         }
@@ -3476,9 +3568,11 @@ impl Board {
         if actor == "system" {
             return Ok(0);
         }
+        let actor = super::instances::canonical(tx, actor)?;
+        let actor = actor.as_str();
         let cursor: i64 = tx
             .query_row(
-                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                "SELECT last_read_message_id FROM actor_cursors WHERE coalesce(actor_instance_id,actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND channel_id = ?2",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -3486,20 +3580,20 @@ impl Board {
             .unwrap_or(0);
 
         let first_other: Option<i64> = tx.query_row(
-            "SELECT MIN(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author != ?3",
+            "SELECT MIN(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND coalesce(author_instance_id,author) != ?3",
             params![cid, cursor, actor],
             |r| r.get(0),
         )?;
 
         let next_id: Option<i64> = if let Some(bound) = first_other {
             tx.query_row(
-                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND id < ?3 AND author = ?4",
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND id < ?3 AND coalesce(author_instance_id,author) = ?4",
                 params![cid, cursor, bound, actor],
                 |r| r.get(0),
             )?
         } else {
             tx.query_row(
-                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author = ?3",
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND coalesce(author_instance_id,author) = ?3",
                 params![cid, cursor, actor],
                 |r| r.get(0),
             )?
@@ -3507,12 +3601,7 @@ impl Board {
 
         let target_id = next_id.unwrap_or(cursor);
         if target_id > cursor {
-            tx.execute(
-                "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
-                params![actor, cid, target_id],
-            )?;
+            Self::set_cursor_tx(tx, actor, cid, target_id)?;
             Ok(target_id)
         } else {
             Ok(cursor)
@@ -3646,10 +3735,29 @@ impl Board {
         let cid = channel_id.map(normalize_channel_id);
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let late = reason == "specialist_done"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM builds b JOIN channels c ON b.id=c.build_id
+             WHERE b.lead_instance_id=?1 AND c.id=?2 AND b.status IN ('merged','aborted'))",
+                params![target, cid],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let target = if late {
+            target.into()
+        } else {
+            super::instances::delivery(&tx, target)?
+        };
         tx.execute(
             "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![target, reason, cid, message_id, now],
+             VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
+            params![
+                target,
+                reason,
+                cid,
+                message_id,
+                now,
+                if late { "done" } else { "pending" }
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -3666,7 +3774,7 @@ impl Board {
         let mut out = Vec::new();
         if let Some(t) = target {
             let mut stmt = self.conn().prepare(
-                "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+                "SELECT * FROM wakes WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![t], row_to_wake)?;
             for r in rows {
@@ -3686,7 +3794,7 @@ impl Board {
 
     pub fn list_active_wakes(&self, target: &str) -> Result<Vec<Wake>> {
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM wakes WHERE status IN ('pending', 'running') AND target = ?1 ORDER BY id ASC",
+            "SELECT * FROM wakes WHERE status IN ('pending', 'running') AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![target], row_to_wake)?;
         let mut out = Vec::new();
@@ -3699,7 +3807,7 @@ impl Board {
     pub fn claim_wakes_for_target(&mut self, target: &str) -> Result<Vec<Wake>> {
         let tx = self.write_tx()?;
         let mut stmt = tx.prepare(
-            "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+            "SELECT * FROM wakes WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![target], row_to_wake)?;
         let mut claimed = Vec::new();
@@ -3709,7 +3817,7 @@ impl Board {
         drop(stmt);
         if !claimed.is_empty() {
             tx.execute(
-                "UPDATE wakes SET status = 'running' WHERE status = 'pending' AND target = ?1",
+                "UPDATE wakes SET status = 'running' WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![target],
             )?;
         }
@@ -3751,10 +3859,11 @@ impl Board {
             msg_ids.insert(mid);
         }
 
+        let identity = super::instances::canonical(self.conn(), actor)?;
         let mut out = Vec::new();
         for mid in msg_ids {
             if let Some(msg) = self.get_message(mid)?
-                && msg.author != actor
+                && !msg.authored_by(&identity)
                 && !covered.contains(&normalize_channel_id(&msg.channel_id))
             {
                 out.push(msg);
@@ -3775,7 +3884,8 @@ impl Board {
         let fire_at = (now + ChronoDuration::seconds(delay_seconds)).to_rfc3339();
         let created_at = now.to_rfc3339();
         let tx = self.write_tx()?;
-        let id = Self::set_timer_tx(&tx, target, &cid, note, &fire_at, &created_at)?;
+        let target = super::instances::delivery(&tx, target)?;
+        let id = Self::set_timer_tx(&tx, &target, &cid, note, &fire_at, &created_at)?;
         tx.commit()?;
         self.conn()
             .query_row(
@@ -3829,7 +3939,7 @@ impl Board {
         let holder = Self::active_fallback_hold_holder(self.conn(), &now)?;
         let hold_timer_id = holder.as_deref().and_then(|h| h.strip_prefix("timer:"));
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR target = ?2)
+            "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR coalesce(target_instance_id,target)=coalesce((SELECT instance_id FROM instance_names WHERE name=?2),?2))
              ORDER BY fire_at ASC, created_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![status, target], row_to_timer)?;
@@ -3868,7 +3978,7 @@ impl Board {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let mut stmt = tx.prepare(
-            "SELECT * FROM timers WHERE status = 'pending' AND fire_at <= ?1 ORDER BY fire_at ASC",
+            "SELECT * FROM timers WHERE status = 'pending' AND fire_at <= ?1 AND NOT EXISTS (SELECT 1 FROM instances WHERE id=target_instance_id AND lifecycle='retired') ORDER BY fire_at ASC",
         )?;
         let rows = stmt.query_map(params![now], row_to_timer)?;
         let mut due = Vec::new();
@@ -3890,9 +4000,8 @@ impl Board {
             )?;
             let msg_id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-                 VALUES (?1, 'timer', ?2, ?3, 'pending', ?4)",
-                params![t.target, t.channel_id, msg_id, now],
+                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at,target_instance_id) SELECT ?1,'timer',?2,?3,'pending',?4,target_instance_id FROM timers WHERE id=?5",
+                params![t.target, t.channel_id, msg_id, now,t.id],
             )?;
         }
         tx.commit()?;
@@ -4495,7 +4604,7 @@ impl Board {
             let mut stmt = self.conn().prepare(
                 "SELECT channel_id, last_read_message_id
                  FROM actor_cursors
-                 WHERE actor = ?1
+                 WHERE coalesce(actor_instance_id,actor)=coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                  ORDER BY channel_id ASC",
             )?;
             let mut rows = stmt.query(params![actor])?;
@@ -8342,6 +8451,10 @@ mod dm_channel_tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+        board
+            .create_build("t-1-x", None, "main", "ab/t-1-x", "/tmp/x", None, 10)
+            .unwrap();
+        board.seed_reactive("lead-t-1-x");
         let id = board.ensure_dm_channel("lead:t-1-x").unwrap();
         assert_eq!(id, "dm-lead-t-1-x");
         let ch = board.get_channel(&id).unwrap().unwrap();
@@ -8388,6 +8501,7 @@ mod dm_channel_tests {
             .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
             .unwrap();
         board.ensure_dm_channel("director").unwrap();
+        board.seed_reactive("feedback");
         board.ensure_dm_channel("feedback").unwrap();
         clear_wakes(&mut board);
 
@@ -8437,6 +8551,7 @@ mod dm_channel_tests {
     #[test]
     fn only_user_and_the_peer_may_post_and_refusals_write_nothing() {
         let (_dir, mut board) = temp_board();
+        board.seed_reactive("feedback");
         board.ensure_dm_channel("feedback").unwrap();
         let before = board.change_snapshot("user").unwrap();
         let events_before: i64 = board
@@ -8808,7 +8923,8 @@ mod build_channel_tests {
             let (_dir, mut board) = temp_board();
             let build = new_build(&mut board, "tick");
             let ch = channel_in_form(&mut board, &build, legacy);
-            board.set_timer("tester:tick", &ch, "check", 60).unwrap();
+            // An existing legacy specialist timer must drain even though new delivery is job-only.
+            board.conn().execute("INSERT INTO timers VALUES('legacy','tester:tick',?,'check','2099','pending','a',NULL)",[&ch]).unwrap();
             board.set_timer("director", "general", "other", 60).unwrap();
             let tx = board.write_tx().unwrap();
             let drained =
@@ -9098,7 +9214,7 @@ mod channel_turn_tests {
         wake(&mut board, "director", Some("intake"), "pending", None);
         wake(&mut board, "director", Some("merges"), "running", None);
         wake(&mut board, "director", Some("escalations"), "done", None);
-        wake(&mut board, "lead:x", Some("general"), "pending", None);
+        wake(&mut board, "lead:alpha", Some("general"), "pending", None);
         wake(&mut board, "external:bot", Some("general"), "pending", None);
         wake(&mut board, "external", Some("general"), "pending", None);
         wake(&mut board, "director", Some("alpha"), "pending", None);

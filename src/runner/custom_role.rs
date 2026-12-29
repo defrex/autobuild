@@ -24,6 +24,7 @@ pub struct ResponderChannelContext<'a> {
 
 /// Everything a custom reactive role's fresh prompt carries besides its skill.
 pub struct CustomRolePromptInput<'a> {
+    pub actor: &'a str,
     pub layout: &'a Layout,
     pub name: &'a str,
     pub role: &'a RoleConfig,
@@ -126,7 +127,7 @@ pub fn compose_custom_role_prompt(input: &CustomRolePromptInput<'_>) -> Result<S
     let skill = skills::load_custom_skill(input.layout, input.name, input.role)?;
     let setup = format_setup_section(input.layout);
     let sections = custom_role_refresh_sections(
-        input.name,
+        input.actor,
         input.role,
         input.channels,
         input.pending_timers,
@@ -250,6 +251,7 @@ mod tests {
         let role = role("You triage feedback.", Some(vec!["tickets"]));
         let prompt = compose_custom_role_prompt(&CustomRolePromptInput {
             layout: &layout,
+            actor: "feedback",
             name: "feedback",
             role: &role,
             channels: &channels,
@@ -291,6 +293,7 @@ mod tests {
         let role = role("Mention bot.", None);
         let prompt = compose_custom_role_prompt(&CustomRolePromptInput {
             layout: &layout,
+            actor: "bot",
             name: "bot",
             role: &role,
             channels: &[],

@@ -86,6 +86,7 @@ pub struct ChannelRead {
 
 /// Reads `channel` after `since` (oldest first, [`PROMPT_READ_LIMIT`] rows) for `actor`.
 pub fn read_channel(board: &Board, actor: &str, channel: &str, since: i64) -> Result<ChannelRead> {
+    let identity = crate::board::instances::canonical(board.conn(), actor)?;
     let raw = board.read_messages(Some(channel), None, Some(since), PROMPT_READ_LIMIT)?;
     let more_unread = board
         .count_messages_since(channel, since)?
@@ -94,7 +95,10 @@ pub fn read_channel(board: &Board, actor: &str, channel: &str, since: i64) -> Re
     Ok(ChannelRead {
         delta: ChannelDelta {
             channel: channel.to_string(),
-            messages: raw.into_iter().filter(|m| m.author != actor).collect(),
+            messages: raw
+                .into_iter()
+                .filter(|m| !m.authored_by(&identity))
+                .collect(),
             more_unread,
         },
         through,
@@ -114,6 +118,7 @@ pub fn read_specialist_delta(
     thread_id: Option<i64>,
     since: i64,
 ) -> Result<ChannelDelta> {
+    let identity = crate::board::instances::canonical(board.conn(), actor)?;
     let raw = board.read_messages(
         Some(channel),
         thread_id,
@@ -125,7 +130,10 @@ pub fn read_specialist_delta(
         .saturating_sub(raw.len());
     Ok(ChannelDelta {
         channel: channel.to_string(),
-        messages: raw.into_iter().filter(|m| m.author != actor).collect(),
+        messages: raw
+            .into_iter()
+            .filter(|m| !m.authored_by(&identity))
+            .collect(),
         more_unread,
     })
 }

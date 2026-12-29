@@ -2841,6 +2841,7 @@ mod tests {
             calls.set(calls.get() + 1);
             assert_eq!(d.attachments.len(), 1);
             Ok(Message {
+                author_instance_id: None,
                 id: 1,
                 channel_id: "general".to_string(),
                 thread_id: None,

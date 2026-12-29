@@ -4,6 +4,8 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ## Multi-directory presentation
 
+Use an existing qualified address for `ab inbox --actor`, `ab wait --for`, `ab timer set --target`, `ab dm open` and `ab build reconcile --role`. A bare reactive role selects its default. Only the assigned responder receives a channel backlog. Acknowledging a wait advances the same captured cursors as acknowledging an inbox. Unknown or retired managed assignments reject delivery atomically. A reference to a known finished Build Lead remains inert in post-mortem prose. DM bodies never route mentions.
+
 Keep one ticket row and one channel across all its changes. Show source when ambiguous, responsible Project Lead, Build Lead and aggregate progress. Drill into named changes for repository, branch, target, worktree, head, verification and PR/landing state. Distinguish planning with no changes from failed verification. Show partial success explicitly, for example “API landed, web verification failed”. Never display a single successful change as overall completion.
 
 CLI text, JSON, TUI and headless fixtures must agree. Identify agents by address and show role, effective directory, assignment and holds. Include standalone agents and plain-directory chats. Select an explicit recipient for ambiguous actions, preserving single-repo shortcuts. Show the selected repo, target and change before approval. Keep historical channels and migrated DMs navigable.

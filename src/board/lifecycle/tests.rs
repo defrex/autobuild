@@ -560,6 +560,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let (dir, mut board) = temp_board();
+    board.seed_reactive("feedback");
     let b = board
         .create_build("alpha", None, "main", "ab/alpha", "/tmp/alpha", None, 10)
         .unwrap();
@@ -592,7 +593,7 @@ fn launch_job(f: &mut Fixture, job: &SpecialistJob, turn_id: &str, resumed_from:
         supervisor_holder: GUARD,
         lease_holder: None,
         resumed_from_turn_id: resumed_from,
-        runner_session_id: Some("sess-1"),
+        runner_session_id: Some(&format!("sess-{turn_id}")),
         session_source: Some(SessionSource::Preassigned),
         prompt_delivery: Some(&delivery),
         claimed_wake_ids: &[],
@@ -753,6 +754,7 @@ fn specialist_outcome_table() {
             .unwrap();
         if *resumed {
             insert_turn(&f.board, "t_prev", None);
+            f.board.conn().execute("UPDATE turn_runs SET actor='coder:alpha',build_id=?1,instance_id=(SELECT instance_id FROM specialist_jobs WHERE id=?2) WHERE id='t_prev'",params![f.build_id,job.id]).unwrap();
         }
         launch_job(&mut f, &job, "t_now", resumed.then_some("t_prev"));
         assert!(
@@ -923,6 +925,7 @@ fn coordinator_outcome_table_and_owned_wakes() {
             let through = f.board.latest_message_id("alpha").unwrap();
             if resumed {
                 insert_turn(&f.board, "t_prev", None);
+                f.board.conn().execute("UPDATE turn_runs SET actor='lead:alpha',build_id=?1,instance_id='lead:alpha' WHERE id='t_prev'",[&f.build_id]).unwrap();
             }
             f.board
                 .acquire_lease("turn:lead:alpha", "supervisor:abc", 120)
@@ -938,12 +941,15 @@ fn coordinator_outcome_table_and_owned_wakes() {
             if actor == "feedback" {
                 // No role config exists: recovery must use persisted turn/job shape.
                 f.board.conn().execute(
-                "UPDATE turn_runs SET actor = 'feedback', build_id = NULL WHERE id = 't_lead'",
+                "UPDATE turn_runs SET actor = 'feedback', instance_id='feedback', build_id = NULL WHERE id = 't_lead'",
                 [],
             ).unwrap();
                 f.board
                     .conn()
-                    .execute("UPDATE wakes SET target = 'feedback'", [])
+                    .execute(
+                        "UPDATE wakes SET target = 'feedback',target_instance_id='feedback'",
+                        [],
+                    )
                     .unwrap();
                 f.board.conn().execute("UPDATE leases SET resource = 'turn:feedback' WHERE resource = 'turn:lead:alpha'", []).unwrap();
             }
@@ -1527,8 +1533,8 @@ fn insert_lead_turn(board: &Board, id: &str, started: &str, ended: Option<&str>)
     board
         .conn()
         .execute(
-            "INSERT INTO turn_runs (id, actor, runner, started_at, ended_at, outcome, runner_session_id)
-             VALUES (?1, 'lead:alpha', 'claude', ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'interrupted' END, 'old-sess')",
+            "INSERT INTO turn_runs (id,build_id, actor, runner, started_at, ended_at, outcome, runner_session_id)
+             VALUES (?1,(SELECT id FROM builds WHERE slug='alpha'), 'lead:alpha', 'claude', ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'interrupted' END, 'old-sess')",
             params![id, started, ended],
         )
         .unwrap();
@@ -1632,6 +1638,7 @@ fn d1_coordinator_resume_failure_requeues_without_escalation() {
         let claimed = claim(&mut f.board, actor);
         if resumed {
             insert_turn(&f.board, "t_prev", None);
+            f.board.conn().execute("UPDATE turn_runs SET actor=?1,build_id=(SELECT build_id FROM instances WHERE id=?1),instance_id=?1 WHERE id='t_prev'",[actor]).unwrap();
         }
         let mut delivery = PromptDelivery::new();
         delivery.set_through("general", 0);
@@ -1814,6 +1821,38 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
         };
         f.board.launch_turn(&spec).unwrap().unwrap();
     }
+    let report = |board: &mut Board, turn: &str| {
+        board.post_message_with_options(
+            "alpha",
+            None,
+            "coder:alpha",
+            "report",
+            &[],
+            PostOptions {
+                author_turn: Some(turn),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(report(&mut f.board, "bogus").is_err());
+    let msg = report(&mut f.board, "ta").unwrap();
+    assert_eq!(
+        f.board
+            .conn()
+            .query_row(
+                "SELECT author_instance_id FROM messages WHERE id=? AND author_turn_id='ta'",
+                [msg.id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        format!("coder:{}", a.id)
+    );
+    assert!(
+        f.board
+            .list_pending_wakes(Some("lead:alpha"))
+            .unwrap()
+            .is_empty()
+    );
     let mut succ = Vec::new();
     for turn in ["ta", "tb"] {
         let CompletionResult::Completed(s) = complete(
@@ -1829,6 +1868,20 @@ fn job_txn_force_parallel_successors_resume_their_own_sessions() {
                 .get_specialist_job(&s.successor_job_id.unwrap())
                 .unwrap()
                 .unwrap(),
+        );
+    }
+    assert!(report(&mut f.board, "ta").is_err());
+    for (root, child) in [(&a, &succ[0]), (&b, &succ[1])] {
+        assert_eq!(
+            f.board
+                .conn()
+                .query_row(
+                    "SELECT instance_id FROM specialist_jobs WHERE id=?",
+                    [&child.id],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            format!("coder:{}", root.id)
         );
     }
     assert_eq!(succ[0].resume_of_job_id.as_deref(), Some(a.id.as_str()));
@@ -2612,9 +2665,13 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
         .unwrap();
     // The user archives after the claim but before the launch tx (it drops pending wakes only).
     f.board.archive_dm("claude-1").unwrap();
-    f.board
-        .enqueue_wake("claude-1", "timer", Some("general"), None)
-        .unwrap();
+    assert!(
+        f.board
+            .enqueue_wake("claude-1", "timer", Some("general"), None)
+            .is_err()
+    );
+    // Simulate a stray unclaimed row left by a pre-upgrade client.
+    f.board.conn().execute("INSERT INTO wakes(target,reason,channel_id,status,created_at) VALUES('claude-1','timer','general','pending','a')",[]).unwrap();
     assert_eq!(
         launch_chat(&mut f, "t_chat", &ids).unwrap_err(),
         LaunchRefusal::ChatArchived
@@ -2637,6 +2694,13 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
     assert_eq!(active, 0);
     // An open chat launches normally (Board-level unarchive only to exercise the check).
     f.board.unarchive_dm("claude-1").unwrap();
+    f.board
+        .conn()
+        .execute(
+            "UPDATE instances SET lifecycle='active' WHERE id='claude-1'",
+            [],
+        )
+        .unwrap();
     assert_eq!(
         launch_chat(&mut f, "t_chat", &[]).unwrap().actor,
         "claude-1"
@@ -2646,6 +2710,7 @@ fn launch_of_an_archived_chat_agent_is_refused_and_retires_its_unowned_wakes() {
 #[test]
 fn startup_repair_completes_wakes_of_a_chat_archived_turn_and_requeues_a_shutdown_one() {
     let mut f = fixture();
+    f.board.create_chat_agent("claude", None).unwrap();
     for (turn, cause) in [("t_arch", "chat-archived"), ("t_shut", "shutdown")] {
         f.board
             .conn()
@@ -2855,4 +2920,100 @@ fn reconcile_audit_without_a_build_channel_posts_only_to_escalations() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(audit_channels, vec!["escalations".to_string()]);
+}
+
+#[test]
+fn legacy_repair_skips_finished_build_lead() {
+    let mut f = fixture();
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "legacy", false, true)
+        .unwrap();
+    assert!(f.board.mark_specialist_running(&job.id).unwrap());
+    f.board
+        .conn()
+        .execute(
+            "UPDATE builds SET status='aborted' WHERE id=?",
+            [&f.build_id],
+        )
+        .unwrap();
+    let RepairResult::Repaired(summary) = f
+        .board
+        .repair_job_for_ended_turn(&job.id, None, GUARD)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!summary.specialist_done);
+    assert_eq!(specialist_done_count(&f.board), 0);
+}
+
+#[test]
+fn sibling_report_cannot_mask_fallback_or_supply_a_session() {
+    let mut f = fixture();
+    let mut job = || {
+        f.board
+            .enqueue_specialist_job(&f.build_id, "coder", None, "work", false, true)
+            .unwrap()
+    };
+    let a = job();
+    let b = job();
+    let c = job();
+    launch_job_resuming(&mut f, &a, "a", "absent");
+    launch_job_resuming(&mut f, &b, "b", "absent");
+    f.board
+        .post_message_with_options(
+            "alpha",
+            None,
+            "coder:alpha",
+            "report",
+            &[],
+            PostOptions {
+                author_turn: Some("a"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    complete(&mut f, "b", TurnOutcome::Succeeded, None);
+    let msgs = f
+        .board
+        .read_messages(Some("alpha"), None, None, 100)
+        .unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.author == "system" && m.body.contains(&b.id))
+    );
+    f.board
+        .conn()
+        .execute(
+            "UPDATE turn_runs SET runner_session_id='sess-b' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+    let fresh = launch_job_resuming(&mut f, &c, "c", "b");
+    assert_eq!(fresh.resumed_from_turn_id, None);
+}
+
+#[test]
+fn alias_lease_backout_and_finished_turn_lookup_use_owner() {
+    let mut f = fixture();
+    f.board.seed_reactive("ops");
+    f.board.add_instance_alias("ops", "ops:w").unwrap();
+    let tx = f.board.write_tx().unwrap();
+    assert!(acquire_lease_tx(&tx, "turn:ops:w", "holder", 60).unwrap());
+    assert!(!acquire_lease_tx(&tx, "turn:ops", "other", 60).unwrap());
+    tx.commit().unwrap();
+    f.board
+        .requeue_wakes_and_release_lease(&[], "turn:ops:w", "holder")
+        .unwrap();
+    assert!(f.board.get_active_lease("turn:ops").unwrap().is_none());
+    f.board.conn().execute("INSERT INTO turn_runs(id,actor,runner,started_at,ended_at) VALUES('past','ops','claude','a','b')",[]).unwrap();
+    assert_eq!(
+        f.board
+            .latest_finished_turn_for_actor("ops:w")
+            .unwrap()
+            .unwrap()
+            .id,
+        "past"
+    );
 }

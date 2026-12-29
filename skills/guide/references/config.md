@@ -6,6 +6,8 @@ The primary config lives at `autobuild.toml` (shared: repository policy, commit 
 Both present is an error: Autobuild never merges them, so move the unwanted one aside.
 `ab init` writes a starter file when no primary exists: `.autobuild/autobuild.toml` by default, `autobuild.toml` with `ab init --shared` or in a checkout that already vendors `.agents/skills`.
 Every key is optional and has a default.
+
+A channel responder may name an existing qualified reactive instance such as `ops:west`. A bare role routes to its default. All instances of a reactive role share its runner configuration and `max_turns_per_hour`. Use `ab role resume ops` to reset that shared breaker.
 In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
 `ab up` reloads the primary and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 

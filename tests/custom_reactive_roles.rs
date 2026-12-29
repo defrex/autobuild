@@ -398,6 +398,7 @@ fn interrupted_role_turn_resumes_its_native_session() {
         &script,
         format!(
             "#!/bin/sh\ntrap 'exit 143' TERM\n\
+             if [ \"$AB_ACTOR\" = feedback:west ]; then cat >/dev/null; echo 'ab-session-id: W1'; exit 0; fi\n\
              if [ -n \"$AB_RESUME_SESSION_ID\" ]; then\n\
                cat > {d}/resumed.prompt\n\
                echo \"$AB_RESUME_SESSION_ID $AB_RESUME_FROM_TURN_ID $AB_TURN_ID\" > {d}/r.tmp && mv {d}/r.tmp {d}/resumed.env\n\
@@ -415,6 +416,13 @@ fn interrupted_role_turn_resumes_its_native_session() {
     );
     svc(&root, "director").init(false).unwrap();
     let user = svc(&root, "user");
+    let mut b = user.open_board().unwrap();
+    b.create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    b.set_timer("feedback:west", "general", "independent", 0)
+        .unwrap();
+    assert_eq!(b.fire_due_timers().unwrap().len(), 1);
+    assert!(b.fire_due_timers().unwrap().is_empty());
     user.msg_post("user-feedback", "first post", None, &[])
         .unwrap();
     let run = |root: PathBuf| {
@@ -446,6 +454,12 @@ fn interrupted_role_turn_resumes_its_native_session() {
         });
         id
     };
+    wait_until("sibling completion", || {
+        count(
+            &root,
+            "SELECT count(*) FROM turn_runs WHERE instance_id='feedback:west' AND ended_at IS NOT NULL AND runner_session_id='W1'",
+        ) == 1
+    });
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();
     assert_eq!(
@@ -461,6 +475,13 @@ fn interrupted_role_turn_resumes_its_native_session() {
     let (signal, handle) = run(root.clone());
     let env = read_done(&side.path().join("resumed.env"));
     let parts: Vec<&str> = env.split_whitespace().collect();
+    assert_eq!(
+        count(
+            &root,
+            "SELECT count(*) FROM turn_runs WHERE instance_id='feedback:west'"
+        ),
+        1
+    );
     assert_eq!(parts[0], "F1");
     assert_eq!(parts[1], first);
     let prompt = fs::read_to_string(side.path().join("resumed.prompt")).unwrap();
@@ -617,4 +638,235 @@ fn reactive_director_prompt_discovers_custom_channels_and_roles() {
     ] {
         assert!(prompt.contains(needle), "missing {needle:?}:\n{prompt}");
     }
+}
+
+#[test]
+fn same_role_instances_coalesce_by_identity_and_share_breaker() {
+    let repo = TempDir::new().unwrap();
+    let side = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let script = blocking_runner(side.path());
+    let config = base_config(
+        &format!("cmd:{}", script.display()),
+        "[channels.alerts]\n[channels.west]\nresponder='feedback:west'\n",
+    )
+    .replace(
+        "allow = [\"briefing\"]",
+        "allow = [\"briefing\"]\nmax_turns_per_hour=2",
+    );
+    init_repo(&root, &config);
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    b.create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    b.add_instance_alias("feedback:west", "feedback:w").unwrap();
+    assert!(b.add_instance_alias("feedback", "feedback:w").is_err());
+    let a = user.dm_open("feedback").unwrap();
+    let w = user.dm_open("feedback:w").unwrap();
+    assert_ne!(a.id, w.id);
+    assert_eq!(w.id, user.dm_open("feedback:west").unwrap().id);
+    user.msg_post("west", "@feedback:w @feedback:west:", None, &[])
+        .unwrap();
+    user.msg_post("alerts", "@feedback:west ping", None, &[])
+        .unwrap();
+    user.msg_post("user-feedback", "default only", None, &[])
+        .unwrap();
+    assert_eq!(
+        user.inbox(Some("feedback:w"), false)
+            .unwrap()
+            .pending_wakes
+            .len(),
+        2
+    );
+    assert_eq!(
+        user.inbox(Some("feedback"), false)
+            .unwrap()
+            .pending_wakes
+            .len(),
+        1
+    );
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    assert_eq!(sup.tick_once().unwrap(), 2);
+    for actor in ["feedback", "feedback:west"] {
+        let env = read_done(&side.path().join(format!("{actor}.env")));
+        assert!(env.contains("role=feedback\n"));
+        assert!(
+            b.get_active_lease(&format!("turn:{actor}"))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        count(
+            &root,
+            "SELECT count(*) FROM wakes w JOIN turn_runs t ON t.id=w.claimed_by_turn_id WHERE t.instance_id=w.target_instance_id"
+        ),
+        3
+    );
+    for actor in ["feedback", "feedback:west"] {
+        fs::write(side.path().join(format!("release-{actor}")), "").unwrap();
+    }
+    wait_idle(&mut sup);
+    assert!(b.get_cursor("feedback:w", "west").unwrap() > 0);
+    assert_eq!(b.get_cursor("feedback", "west").unwrap(), 0);
+    user.msg_post("alerts", "@feedback:w again", None, &[])
+        .unwrap();
+    assert_eq!(sup.tick_once().unwrap(), 0);
+    assert!(b.role_circuit_breaker("feedback").unwrap().unwrap().paused);
+}
+
+#[test]
+fn qualified_contact_cli_and_atomic_refusal() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(
+        &root,
+        &base_config("sh:true", "[channels.alerts]\n").replace("feedback", "ops"),
+    );
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    b.create_reactive_instance("ops", "west", &root).unwrap();
+    let cli = |args: &[&str]| {
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), &root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let post = ["msg", "post", "alerts", "@ops:west check queue"];
+    cli(&post);
+    cli(&["wait", "--for", "ops:west", "--ack", "--timeout", "1"]);
+    assert!(b.list_pending_wakes(Some("ops:west")).unwrap().is_empty());
+    cli(&post);
+    cli(&["inbox", "--actor", "ops:west", "--ack"]);
+    assert!(b.list_pending_wakes(None).unwrap().is_empty());
+    assert_eq!(b.get_cursor("ops", "alerts").unwrap(), 0);
+    b.conn()
+        .execute(
+            "UPDATE instances SET lifecycle='retired' WHERE id='ops:west'",
+            [],
+        )
+        .unwrap();
+    let before = b.latest_event_id().unwrap();
+    for name in ["ops:missing", "ops:west", "ops::", "lead:missing"] {
+        assert!(
+            user.msg_post("general", &format!("@director @{name}"), None, &[])
+                .is_err()
+        );
+        assert!(user.dm_open(name).is_err());
+        assert!(b.enqueue_wake(name, "test", None, None).is_err());
+        assert!(b.set_timer(name, "general", "test", 5).is_err());
+    }
+    assert!(b.instance("ops:missing").unwrap().is_none());
+    assert_eq!(before, b.latest_event_id().unwrap());
+}
+
+#[test]
+fn held_assignment_keeps_its_wakes_while_the_default_progresses() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(&root, &base_config("sh:cat >/dev/null", ""));
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    b.create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    seed_held(&root, "feedback:west");
+    user.msg_post("general", "@feedback:west @feedback ping", None, &[])
+        .unwrap();
+    let mut sup = Supervisor::new(root.clone(), Config::load(&root).unwrap());
+    assert_eq!(sup.tick_once().unwrap(), 1);
+    wait_idle(&mut sup);
+    assert_eq!(
+        b.list_pending_wakes(Some("feedback:west")).unwrap().len(),
+        1
+    );
+    assert!(b.list_pending_wakes(Some("feedback")).unwrap().is_empty());
+    assert!(b.launch_hold("feedback:west", None).unwrap().is_some());
+    assert!(b.launch_hold("feedback", None).unwrap().is_none());
+}
+
+#[test]
+fn alias_owns_messages_dm_hold_and_reconciliation() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    init_repo(
+        &root,
+        &base_config("sh:true", "[channels.west]\nresponder='feedback:west'\n"),
+    );
+    let user = svc(&root, "user");
+    user.init(false).unwrap();
+    let mut b = user.open_board().unwrap();
+    let id = b
+        .create_reactive_instance("feedback", "west", &root)
+        .unwrap();
+    let alias = "feedback:w";
+    b.add_instance_alias(&id, alias).unwrap();
+    // A current roster and channel set need no write lock.
+    b.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+    user.open_board().unwrap();
+    b.conn().execute_batch("ROLLBACK").unwrap();
+
+    // An earlier unread post prevents automatic cursor advancement over the reply.
+    user.msg_post("west", "question", None, &[]).unwrap();
+    let reply = svc(&root, alias)
+        .msg_post("west", "reply", None, &[])
+        .unwrap();
+    assert_eq!(reply.author, alias);
+    assert!(reply.authored_by(&id));
+    let inbox = user.inbox(Some(&id), false).unwrap();
+    assert_eq!(inbox.unread[0].messages.len(), 1);
+    let read = autobuild::resume::read_channel(&b, &id, "west", 0).unwrap();
+    assert_eq!(read.delta.messages.len(), 1);
+    assert_eq!(read.through, reply.id);
+    let wake = b
+        .enqueue_wake(&id, "mention", Some("west"), Some(reply.id))
+        .unwrap();
+    assert!(
+        b.cross_channel_wake_messages(&[wake], &id, &[])
+            .unwrap()
+            .is_empty()
+    );
+    user.inbox(Some(alias), true).unwrap();
+    // Simulate a persisted cursor preceding only the alias reply.
+    b.conn().execute("UPDATE actor_cursors SET last_read_message_id=? WHERE actor_instance_id='feedback:west' AND channel_id='west'",[reply.id-1]).unwrap();
+    assert!(
+        user.wait_for(Some(&id), Some(Duration::ZERO), false)
+            .unwrap()
+            .timed_out
+    );
+
+    let dm = user.dm_open(&id).unwrap();
+    b.conn()
+        .execute("UPDATE channels SET peer=?1 WHERE id=?2", [alias, &dm.id])
+        .unwrap();
+    svc(&root, &id)
+        .msg_post(&dm.id, "hello", None, &[])
+        .unwrap();
+    svc(&root, &id).msg_pin_summary(&dm.id, "summary").unwrap();
+    user.msg_post(&dm.id, "ping", None, &[]).unwrap();
+    assert_eq!(user.dm_archive(&id).unwrap().wakes_dropped, 1);
+    assert!(user.dm_open(alias).unwrap().archived_at.is_none());
+
+    seed_held(&root, alias);
+    assert!(b.launch_hold(alias, None).unwrap().is_some());
+    assert!(b.launch_hold(&id, None).unwrap().is_some());
+    assert!(b.get_active_lease("turn:feedback:west").unwrap().is_some());
+    let res = svc(&root, "director")
+        .role_reconcile_assume_dead(alias, "gone", Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(res.target, id);
+    assert_eq!(
+        count(
+            &root,
+            "SELECT count(*) FROM reconcile_requests WHERE actor='director' AND instance_id='feedback:west'"
+        ),
+        1
+    );
 }

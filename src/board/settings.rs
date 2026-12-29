@@ -246,7 +246,10 @@ mod tests {
             added,
             vec![
                 ("index", "sqlite_autoindex_board_settings_1"),
-                ("table", "board_settings")
+                ("table", "board_settings"),
+                ("trigger", "guard_board_settings_DELETE"),
+                ("trigger", "guard_board_settings_INSERT"),
+                ("trigger", "guard_board_settings_UPDATE")
             ]
         );
         assert!(before.iter().all(|row| after.contains(row)));

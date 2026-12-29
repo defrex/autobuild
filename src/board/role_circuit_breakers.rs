@@ -93,6 +93,11 @@ pub(crate) fn admit_role_tx(
     cap: u16,
     now: DateTime<Utc>,
 ) -> Result<bool> {
+    let binding = super::instances::lookup(tx, role)?;
+    let role = binding
+        .as_ref()
+        .filter(|i| matches!(i.kind.as_str(), "reactive" | "chat"))
+        .map_or(role, |i| i.role.as_str());
     let state: Option<(bool, Option<String>)> = tx
         .query_row(
             "SELECT paused, window_floor_at FROM role_circuit_breakers WHERE role = ?1",
@@ -113,7 +118,8 @@ pub(crate) fn admit_role_tx(
     // Parse RFC3339 rather than SQLite julianday (which rounds submillisecond values).
     // The strict resume boundary excludes pre-resume launches at identical timestamps.
     let mut statement = tx.prepare(
-        "SELECT started_at FROM turn_runs WHERE actor = ?1
+        "SELECT started_at FROM turn_runs t LEFT JOIN instances i ON i.id=t.instance_id WHERE
+ (CASE WHEN i.kind='reactive' THEN i.role ELSE coalesce(t.instance_id,t.actor) END) = ?1
         AND (outcome_cause IS NULL OR outcome_cause NOT IN ('shutdown', 'orphaned'))",
     )?;
     let mut count = 0i64;
@@ -141,7 +147,7 @@ pub(crate) fn admit_role_tx(
     if super::chat_agents::chat_agent_on(tx, role)?.is_some() {
         let dm: Option<String> = tx
             .query_row(
-                "SELECT id FROM channels WHERE kind = 'dm' AND peer = ?1 AND archived_at IS NULL",
+                "SELECT id FROM channels WHERE kind = 'dm' AND peer_instance_id = ?1 AND archived_at IS NULL",
                 [role],
                 |r| r.get(0),
             )
@@ -220,6 +226,7 @@ mod tests {
     #[test]
     fn pause_is_durable_emits_one_director_wake_and_retains_pending_work() {
         let (dir, mut board) = board();
+        board.seed_reactive("feedback");
         board
             .enqueue_wake("feedback", "mention", None, None)
             .unwrap();
@@ -359,7 +366,12 @@ mod tests {
 
     #[test]
     fn chat_agent_pause_posts_one_notice_in_its_dm_and_wakes_nobody() {
-        let (_dir, board) = chat_pause(false);
+        let (_dir, mut board) = chat_pause(false);
+        board.create_chat_agent("claude", None).unwrap();
+        let tx = board.write_tx().unwrap();
+        assert!(admit_role_tx(&tx, "claude-2", 1, at()).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(count(&board, "dm-claude-2", "system"), 0);
         assert_eq!(count(&board, "dm-claude-1", "system"), 1);
         let body: String = board
             .conn()
@@ -389,6 +401,8 @@ mod tests {
                 .unwrap()
                 .paused
         );
+        assert!(!board.resume_role("claude-1", "user").unwrap().paused);
+        assert!(board.role_circuit_breaker("claude-2").unwrap().is_none());
     }
 
     #[test]

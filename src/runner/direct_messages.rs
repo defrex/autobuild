@@ -88,6 +88,7 @@ mod tests {
 
     fn msg(id: i64, author: &str, body: &str) -> Message {
         Message {
+            author_instance_id: None,
             id,
             channel_id: "dm-director".into(),
             thread_id: None,

@@ -2022,7 +2022,7 @@ fn status_and_build_show_render_resume_lineage_and_holds() {
              INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at, retry_of_job_id, retry_mode)
                VALUES ('job_c', '{build_id}', 'coder', 'p', 1, 'completed', '2026-01-01T00:00:02Z', 'job_b', 'fresh_retry');
              INSERT INTO specialist_jobs (id, build_id, role, prompt, write_access, status, created_at, retry_of_job_id, retry_mode)
-               VALUES ('job_d', '{build_id}', 'reviewer', 'p', 0, 'queued', '2026-01-01T00:00:03Z', 'job_c', 'fresh_continuation');
+               VALUES ('job_d', '{build_id}', 'coder', 'p', 0, 'queued', '2026-01-01T00:00:03Z', 'job_c', 'fresh_continuation');
              INSERT INTO turn_runs (id, actor, runner, started_at)
                VALUES ('trn_dir', 'director', 'cmd:/bin/true', '2026-01-01T00:00:04Z');"
         ))
@@ -2070,7 +2070,7 @@ fn status_and_build_show_render_resume_lineage_and_holds() {
         "{show}"
     );
     assert!(
-        show.contains("job_d reviewer [queued] exit=None → fresh continuation of job_c"),
+        show.contains("job_d coder [queued] exit=None → fresh continuation of job_c"),
         "{show}"
     );
     assert!(show.contains("recent turns:"), "{show}");

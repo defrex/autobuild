@@ -183,6 +183,9 @@ fn pr_only_updates_are_allowed_for_own_write_specialists() {
         number: None,
     };
 
+    let mut board = svc(&root, "user", None).open_board().unwrap();
+    support::running_writer(&mut board, "feat", "coder");
+    support::running_writer(&mut board, "feat", "reconciler");
     // Coder on its own build: PR-only succeeds and parses the number.
     let coder = svc(&root, "coder:feat", Some("feat"));
     let b = coder
@@ -4431,4 +4434,65 @@ fn merge_approve_pr_merge_succeeds_after_35s_under_default_bound() {
         "merged"
     );
     assert!(b.get_active_lease("merge:main").unwrap().is_none());
+}
+
+#[test]
+fn first_writer_update_migrates_and_checks_turn_and_build() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(root, "base_branch='main'\n[verify]\ncommands=['true']\n");
+    let path = board_db_path(root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(include_str!("fixtures/board_schema_pre_hooks.sql"))
+        .unwrap();
+    legacy
+        .execute_batch(
+            "INSERT INTO turn_runs(id,actor,build_id,runner,started_at)
+        VALUES('live','coder:seed','bld_seed','codex','a');
+        INSERT INTO specialist_jobs(id,build_id,role,prompt,write_access,status,created_at,turn_id)
+        VALUES('job','bld_seed','coder','link',1,'running','a','live');",
+        )
+        .unwrap();
+    drop(legacy);
+    let coder = svc(root, "coder:seed", Some("seed"));
+    let update = |slug| {
+        coder.build_update_detailed(
+            Some(slug),
+            None,
+            None,
+            None,
+            None,
+            Some(PrLinkArg::Set {
+                url: Some("https://github.com/o/r/pull/7".into()),
+                number: None,
+            }),
+        )
+    };
+    assert_eq!(update("seed").unwrap().pr_number, Some(7));
+    assert!(
+        update("another")
+            .unwrap_err()
+            .to_string()
+            .contains("own build")
+    );
+    let change = |turn: &str| {
+        ab_cmd(root)
+            .env("AB_ACTOR", "coder:seed")
+            .env("AB_BUILD", "seed")
+            .env("AB_TURN_ID", turn)
+            .args(["build", "update", "--pr", "https://github.com/o/r/pull/8"])
+            .output()
+            .unwrap()
+    };
+    let stale = change("stale");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("own build"));
+    let valid = change("live");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
 }

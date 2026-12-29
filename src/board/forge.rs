@@ -197,6 +197,14 @@ impl Board {
     /// A `Set` that changes the URL or number resets the cached head SHA and sets
     /// `pr_state = 'open'`; re-linking the same PR keeps any cached state (`COALESCE(.., 'open')`).
     pub fn set_build_pr(&mut self, slug: &str, update: PrLinkUpdate) -> Result<Build> {
+        self.set_build_pr_for_writer(slug, update, None)
+    }
+    pub(crate) fn set_build_pr_for_writer(
+        &mut self,
+        slug: &str,
+        update: PrLinkUpdate,
+        writer: Option<(&str, Option<&str>, &str)>,
+    ) -> Result<Build> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let existing = tx
@@ -207,6 +215,13 @@ impl Board {
             )
             .optional()?
             .with_context(|| format!("build not found: {slug}"))?;
+        if let Some((actor, turn, instance)) = writer {
+            anyhow::ensure!(
+                super::instances::running_job(&tx, actor, turn)?
+                    .is_some_and(|j| j.instance == instance && j.write && j.slug == existing.slug),
+                "permission denied: stale specialist writer"
+            );
+        }
         match update {
             PrLinkUpdate::Clear => {
                 tx.execute(

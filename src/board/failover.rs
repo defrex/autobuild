@@ -1151,6 +1151,9 @@ mod tests {
 
     fn lead_setup(board: &mut Board, slug: &str) -> (String, Vec<i64>) {
         board
+            .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
+            .unwrap();
+        board
             .enqueue_wake(&format!("lead:{slug}"), "mention", None, None)
             .unwrap();
         assert!(board.acquire_lease("turn:lead:x", HOLDER, 3600).unwrap());

@@ -41,6 +41,7 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
+    turn_id: Option<String>,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The personal or shared layout `config` was loaded from (docs/design/setup.md §1).
@@ -766,6 +767,7 @@ impl Service {
             layout,
             actor,
             build_context,
+            turn_id: env_nonempty("AB_TURN_ID"),
             forge_rpc_timeouts: None,
             state_home: None,
         })
@@ -784,6 +786,7 @@ impl Service {
             layout,
             actor,
             build_context,
+            turn_id: None,
             forge_rpc_timeouts: None,
             state_home: None,
         })
@@ -877,12 +880,31 @@ impl Service {
 
     pub fn open_board(&self) -> Result<Board> {
         let mut board = Board::open_and_init(&board_db_path(&self.repo_root))?;
+        board.sync_instances(&self.config, &self.repo_root)?;
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
     }
 
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        if let Some((role, _)) = self.actor.split_once(':')
+            && self.config.custom_reactive(role).is_some()
+        {
+            let path = board_db_path(&self.repo_root);
+            return self.config.actor_has_capability(role, capability)
+                && path.exists()
+                && self
+                    .open_board()
+                    .and_then(|b| b.instance(&self.actor))
+                    .is_ok_and(|v| {
+                        v.is_some_and(|i| {
+                            i.role == role && i.kind == "reactive" && i.lifecycle == "active"
+                        })
+                    });
+        }
+        self.config.actor_has_capability(&self.actor, capability)
+    }
     fn require_capability(&self, capability: &str, action: &str, lead: bool) -> Result<()> {
-        if self.config.actor_has_capability(&self.actor, capability) {
+        if self.has_capability(capability) {
             return Ok(());
         }
         let result = if lead {
@@ -905,7 +927,14 @@ impl Service {
     }
 
     fn require_lead_or_director_or_user(&self, action: &str) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" || self.actor.starts_with("lead:") {
+        if self.actor == "director"
+            || self.actor == "user"
+            || (self.actor.starts_with("lead:")
+                && self
+                    .open_board()?
+                    .instance(&self.actor)?
+                    .is_some_and(|i| i.kind == "lead" && i.lifecycle == "active"))
+        {
             Ok(())
         } else {
             bail!(
@@ -931,7 +960,9 @@ impl Service {
         if let Some(slug) = self.actor.strip_prefix("lead:") {
             return Some(slug.to_string());
         }
-        if let Some((_, slug)) = self.actor.split_once(':') {
+        if let Some((role, slug)) = self.actor.split_once(':')
+            && self.config.custom_reactive(role).is_none()
+        {
             return Some(slug.to_string());
         }
         None
@@ -1224,6 +1255,20 @@ impl Service {
                  (you are `{caller}`)"
             );
         }
+        if target != "user" && !crate::board::is_external_agent_actor(&target) {
+            let board = self.open_board()?;
+            if let Some(i) = board.instance(&target)? {
+                anyhow::ensure!(
+                    !for_wait && !ack || i.lifecycle != "retired",
+                    "retired instance {target}"
+                );
+                return Ok(i.id);
+            }
+            anyhow::ensure!(
+                !target.contains(':') && self.config.custom_role(&target).is_some(),
+                "unknown instance {target}"
+            );
+        }
         Ok(target)
     }
 
@@ -1265,17 +1310,14 @@ impl Service {
         }
         // Configured (not just active) responder channels, so inspecting a disabled reactive
         // role still shows its own channels rather than the repo backlog.
-        let is_reactive = self
-            .config
-            .custom_role(target)
-            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
+        let binding = board.instance(target)?;
+        let is_reactive = binding.as_ref().is_some_and(|i| i.kind == "reactive")
+            || self
+                .config
+                .custom_role(target)
+                .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
         let responder_channels: Vec<&str> = if is_reactive {
-            self.config
-                .channels
-                .iter()
-                .filter(|(_, c)| c.enabled && c.responder.as_deref() == Some(target))
-                .map(|(ch, _)| ch.as_str())
-                .collect()
+            board.responder_channels(&self.config, target)?
         } else {
             REPO_CHANNELS.to_vec()
         };
@@ -1290,7 +1332,7 @@ impl Service {
             }
             let msgs: Vec<Message> = raw_msgs
                 .into_iter()
-                .filter(|m| m.author != target)
+                .filter(|m| !m.authored_by(target))
                 .collect();
             if !msgs.is_empty() {
                 unread.push(InboxChannel {
@@ -1387,27 +1429,14 @@ impl Service {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let mut board = self.open_board()?;
-            let (inbox, _) = self.inbox_for_target(&board, &target)?;
+            let (inbox, snapshot) = self.inbox_for_target(&board, &target)?;
             let fired = if wake_only {
                 !inbox.pending_wakes.is_empty()
             } else {
                 !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty()
             };
             if fired {
-                let mut plan = AckPlan::default();
-                if ack {
-                    plan.wake_ids = inbox.pending_wakes.iter().map(|w| w.id).collect();
-                    if !wake_only {
-                        for ch in &inbox.unread {
-                            if !REPO_CHANNELS.contains(&ch.channel_id.as_str()) {
-                                continue;
-                            }
-                            if let Some(max) = ch.messages.iter().map(|m| m.id).max() {
-                                plan.cursors.push((ch.channel_id.clone(), max));
-                            }
-                        }
-                    }
-                }
+                let plan = if ack { snapshot } else { AckPlan::default() };
                 let res = WaitResponse {
                     actor: target.clone(),
                     timed_out: false,
@@ -2502,22 +2531,42 @@ impl Service {
     ) -> Result<Build> {
         let protected =
             status.is_some() || stage.is_some() || summary.is_some() || blocked_reason.is_some();
-        let write_specialist = self
-            .actor
-            .split_once(':')
-            .filter(|(role, slug)| {
-                !slug.is_empty()
-                    && !slug.contains(':')
-                    && (matches!(*role, "coder" | "reconciler")
+        let job = if pr.is_some()
+            && self.actor.contains(':')
+            && board_db_path(&self.repo_root).exists()
+        {
+            let board = self.open_board()?;
+            crate::board::instances::running_job(
+                board.conn(),
+                &self.actor,
+                self.turn_id.as_deref(),
+            )?
+        } else {
+            None
+        };
+        let write_specialist = job
+            .as_ref()
+            .filter(|j| {
+                j.write
+                    && (matches!(j.role.as_str(), "coder" | "reconciler")
                         || self
                             .config
-                            .custom_specialist(role)
+                            .custom_specialist(&j.role)
                             .is_some_and(|r| r.write_access.unwrap_or(false)))
             })
-            .map(|(_, s)| s.to_string());
+            .map(|j| j.slug.clone());
+        if pr.is_some()
+            && self
+                .actor
+                .split_once(':')
+                .is_some_and(|(r, _)| matches!(r, "coder" | "reconciler"))
+            && write_specialist.is_none()
+        {
+            bail!("permission denied: a running writer may only update its own build")
+        }
         let resolved = self.resolve_build_slug(slug)?;
         match &write_specialist {
-            _ if self.config.actor_has_capability(&self.actor, "builds") => {}
+            _ if self.has_capability("builds") => {}
             Some(own) if pr.is_some() => {
                 if protected {
                     bail!(
@@ -2561,7 +2610,17 @@ impl Service {
                     PrLinkUpdate::Set { url, number }
                 }
             };
-            current = board.set_build_pr(&existing.slug, update)?;
+            current = board.set_build_pr_for_writer(
+                &existing.slug,
+                update,
+                write_specialist.as_ref().and(job.as_ref()).map(|j| {
+                    (
+                        self.actor.as_str(),
+                        self.turn_id.as_deref(),
+                        j.instance.as_str(),
+                    )
+                }),
+            )?;
         }
         if !pr_only {
             let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
@@ -2645,12 +2704,14 @@ impl Service {
             bail!("--reason must not be empty");
         }
         let board = self.open_board()?;
+        let binding = board.instance(role)?;
+        let role = binding.as_ref().map_or(role, |i| i.id.as_str());
         // Chat agents (ADR 027) are accepted archived or not, so a held turn can always be
         // cleaned up.
         if !self
             .config
             .roles
-            .get(role)
+            .get(binding.as_ref().map_or(role, |i| i.role.as_str()))
             .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
             && board.chat_agent(role)?.is_none()
         {
@@ -2910,20 +2971,17 @@ impl Service {
     /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
     /// read-only, with the reason shown to the user.
     fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
-        if peer == "director"
-            || self.config.custom_reactive(peer).is_some()
-            || board.chat_agent(peer)?.is_some()
-        {
-            return Ok(DmPeerState::Active);
-        }
-        if let Some(slug) = peer.strip_prefix("lead:") {
-            return Ok(match board.get_build_by_slug(slug)? {
-                Some(b) if !matches!(b.status.as_str(), "merged" | "aborted") => {
-                    DmPeerState::Active
-                }
-                Some(_) => DmPeerState::ReadOnly("build ended"),
-                None => DmPeerState::ReadOnly("unknown build"),
-            });
+        if let Some(i) = board.instance(peer)? {
+            if i.lifecycle == "active"
+                && matches!(i.kind.as_str(), "director" | "lead" | "chat" | "reactive")
+            {
+                return Ok(DmPeerState::Active);
+            }
+            if i.kind == "lead" {
+                return Ok(DmPeerState::ReadOnly("build ended"));
+            }
+        } else if peer.starts_with("lead:") {
+            return Ok(DmPeerState::ReadOnly("unknown build"));
         }
         Ok(DmPeerState::ReadOnly("role removed or disabled"))
     }
@@ -2953,6 +3011,8 @@ impl Service {
         self.require_user("open a direct message")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
+        let peer = &crate::board::instances::canonical(board.conn(), peer)?;
+        let peer = peer.as_str();
         if let Some(agent) = board.chat_agent(peer)?
             && board.chat_is_archived(peer)?
         {
@@ -3048,7 +3108,9 @@ impl Service {
     pub fn dm_archive(&self, peer: &str) -> Result<crate::board::chat_agents::ArchiveOutcome> {
         self.require_user("archive a chat")?;
         let peer = peer.trim().trim_start_matches('@');
-        self.open_board()?.archive_dm(peer)
+        let mut board = self.open_board()?;
+        let peer = crate::board::instances::canonical(board.conn(), peer)?;
+        board.archive_dm(&peer)
     }
 
     pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
@@ -3128,6 +3190,7 @@ impl Service {
             crate::board::PostOptions {
                 custom_responder: responder,
                 enabled_custom_reactive_roles: &reactive_names,
+                author_turn: self.turn_id.as_deref(),
                 ..Default::default()
             },
         )
@@ -3182,14 +3245,28 @@ impl Service {
             // ADR 025 §5: only the user and the peer may pin a DM (checked before the generic
             // gate, so a reactive-role peer can pin its own DM).
             let peer = ch.peer.as_deref().unwrap_or_default();
-            if self.actor != "user" && self.actor != peer {
+            if self.actor != "user"
+                && crate::board::instances::canonical(board.conn(), &self.actor)?
+                    != crate::board::instances::canonical(board.conn(), peer)?
+            {
                 bail!(
                     "permission denied: only `user` and `{peer}` may pin #{}",
                     ch.id
                 );
             }
-        } else if self.config.custom_reactive(&self.actor).is_none()
-            || self.config.active_channel_responder(channel) != Some(self.actor.as_str())
+        } else if !board
+            .instance(&self.actor)?
+            .is_some_and(|i| i.kind == "reactive" && i.lifecycle == "active")
+            || self
+                .config
+                .active_channel_responder(channel)
+                .map(|r| crate::board::instances::canonical(board.conn(), r))
+                .transpose()?
+                .as_deref()
+                != Some(&crate::board::instances::canonical(
+                    board.conn(),
+                    &self.actor,
+                )?)
         {
             self.require_lead_or_director_or_user("pin a channel summary")?;
         }
@@ -3426,14 +3503,17 @@ impl Service {
     /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
     /// its own build. Runs after build resolution and before any spawn-related write.
     fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
-        if self.actor == "director"
-            || self.actor == "user"
-            || self.config.actor_has_capability(&self.actor, "spawn")
-        {
+        if self.actor == "director" || self.actor == "user" || self.has_capability("spawn") {
             return Ok(());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
-            if slug == build.slug {
+            if slug == build.slug
+                && self.open_board()?.instance(&self.actor)?.is_some_and(|i| {
+                    i.kind == "lead"
+                        && i.lifecycle == "active"
+                        && i.build_id.as_ref() == Some(&build.id)
+                })
+            {
                 return Ok(());
             }
             bail!(
@@ -3531,8 +3611,9 @@ impl Service {
         if delay_seconds <= 0 {
             bail!("timer duration must be positive");
         }
-        let target_actor = target.unwrap_or(&self.actor).to_string();
         let mut board = self.open_board()?;
+        let target_actor =
+            crate::board::instances::delivery(board.conn(), target.unwrap_or(&self.actor))?;
         let ch = match channel {
             Some(c) => normalize_channel_id(c),
             None => {

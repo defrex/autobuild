@@ -481,6 +481,7 @@ impl Board {
         resource: &str,
         holder: Option<&str>,
     ) -> Result<usize> {
+        let resource = super::instances::lease_key(tx, resource)?;
         Ok(match holder {
             Some(h) => tx.execute(
                 "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",

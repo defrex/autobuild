@@ -3330,6 +3330,7 @@ mod tests {
         body: &str,
     ) -> Message {
         Message {
+            author_instance_id: None,
             id,
             channel_id: channel_id.into(),
             thread_id,

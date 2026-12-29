@@ -953,11 +953,16 @@ impl Supervisor {
         self.last_config_state = Some(observed);
         match Config::from_sources_at(&sources, &primary_path) {
             Ok(new_cfg) => {
-                let sync = if new_cfg.channels.values().any(|c| c.enabled) {
-                    Board::open_and_init(&board_db_path(&self.repo_root))
-                        .and_then(|mut b| b.ensure_custom_channels(&new_cfg.channels))
-                } else {
+                let sync = if !board_db_path(&self.repo_root).exists()
+                    && !new_cfg.channels.values().any(|c| c.enabled)
+                    && new_cfg.enabled_reactive_names().is_empty()
+                {
                     Ok(())
+                } else {
+                    Board::open_and_init(&board_db_path(&self.repo_root)).and_then(|mut b| {
+                        b.sync_instances(&new_cfg, &self.repo_root)?;
+                        b.ensure_custom_channels(&new_cfg.channels)
+                    })
                 };
                 if let Err(err) = sync {
                     self.last_config_state = None;
@@ -1021,6 +1026,7 @@ impl Supervisor {
         }
         let db_path = board_db_path(&self.repo_root);
         let mut board = Board::open_and_init(&db_path)?;
+        board.sync_instances(&self.config, &self.repo_root)?;
         board.ensure_custom_channels(&self.config.channels)?;
         let ours = SupervisorHolder::current();
         match acquire_supervisor_lease(&mut board, &ours)? {
@@ -1713,9 +1719,14 @@ impl Supervisor {
                         .launch_hwm
                         .unwrap_or(last_msg_before)
                         .min(last_msg_before);
+                    let instance: String = board.conn().query_row(
+                        "SELECT instance_id FROM specialist_jobs WHERE id=?",
+                        [&job.id],
+                        |r| r.get(0),
+                    )?;
                     let delta = crate::resume::read_specialist_delta(
                         &board,
-                        &actor,
+                        &instance,
                         &ch_id,
                         job.thread_id,
                         since,
@@ -1962,11 +1973,14 @@ impl Supervisor {
         let mut seen_targets = HashSet::new();
         // Coordinator turns are not capped by `max_concurrent_turns` (ADR 016 §1).
         for w in pending_wakes {
-            if !seen_targets.insert(w.target.clone()) {
+            let Some(i) = board.instance(&w.target)? else {
+                continue;
+            };
+            if i.lifecycle != "active" || !seen_targets.insert(i.id.clone()) {
                 continue;
             }
 
-            if w.target == "director" {
+            if i.kind == "director" {
                 if self.config.director.mode == DirectorMode::Interactive
                     || board.get_active_lease("director:interactive")?.is_some()
                     || board.director_fallback_hold()?.is_some()
@@ -1976,11 +1990,17 @@ impl Supervisor {
                 if self.dispatch_reactive_director(&mut board, &db_path)? {
                     launched += 1;
                 }
-            } else if let Some(slug) = w.target.strip_prefix("lead:") {
+            } else if i.kind == "lead" {
+                let slug: String = board.conn().query_row(
+                    "SELECT slug FROM builds WHERE id=? AND lead_instance_id=?",
+                    [i.build_id.as_deref().unwrap_or_default(), &i.id],
+                    |r| r.get(0),
+                )?;
+                let slug = slug.as_str();
                 if self.dispatch_reactive_lead(&mut board, &db_path, slug)? {
                     launched += 1;
                 }
-            } else if self.config.custom_reactive(&w.target).is_some() {
+            } else if i.kind == "reactive" && self.config.custom_reactive(&i.role).is_some() {
                 // Reactive custom roles are uncapped too (ADR 024); disabled or removed roles
                 // keep their pending wakes until they are enabled again.
                 if self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)? {
@@ -2111,12 +2131,7 @@ impl Supervisor {
             }
             None => None,
         };
-        if let Err(e) = board.enqueue_wake(
-            &format!("lead:{}", build.slug),
-            "specialist_done",
-            ch.as_deref(),
-            msg_id,
-        ) {
+        if let Err(e) = board.notify_specialist_done(&build.id, ch.as_deref(), msg_id) {
             self.log_sink.log(format!(
                 "[ab up] failed to enqueue specialist_done wake for `lead:{}`: {e:#}",
                 build.slug
@@ -3607,6 +3622,9 @@ mod tests {
             .unwrap();
         let cancelled = board.set_timer("director", "general", "gone", 600).unwrap();
         board.cancel_timer(&cancelled.id).unwrap();
+        board
+            .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
+            .unwrap();
         let lead = board.set_timer("lead:x", "general", "lead's", 600).unwrap();
 
         let ids = |ts: Vec<Timer>| ts.into_iter().map(|t| t.id).collect::<Vec<_>>();
