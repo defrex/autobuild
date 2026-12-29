@@ -243,6 +243,52 @@ fn managed_turns_are_checked_against_the_owner() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        if actor == "docs-lead" {
+            for scope in ["intake", "default", "lead", "coder", "shop-lead"] {
+                for cmd in [
+                    vec![
+                        "runner", "override", scope, "--runner", "codex", "--ttl", "30m",
+                    ],
+                    vec!["runner", "clear", scope],
+                ] {
+                    let out = run(&cmd);
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        !out.status.success() && err.contains("permission denied"),
+                        "{cmd:?} {err}"
+                    );
+                }
+                assert!(b.active_runner_override(scope).unwrap().is_none());
+            }
+            for cmd in [
+                vec![
+                    "build",
+                    "reconcile",
+                    "--role",
+                    "intake",
+                    "--assume-dead",
+                    "--reason",
+                    "test",
+                ],
+                vec!["runner", "clear", "--all"],
+                vec!["inbox", "--actor", "shop-lead", "--ack"],
+            ] {
+                let out = run(&cmd);
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && err.contains("permission denied"),
+                    "{cmd:?} {err}"
+                );
+            }
+            assert!(
+                run(&[
+                    "runner", "override", actor, "--runner", "codex", "--ttl", "30m"
+                ])
+                .status
+                .success()
+            );
+            assert!(run(&["runner", "clear", actor]).status.success());
+        }
         if actor != "shop-lead" {
             for cmd in [
                 vec!["merge", "approve", "active"],
@@ -409,6 +455,18 @@ fn intake_is_primary_only_and_owner_is_retained_when_disabled() {
     fs::remove_file(local).unwrap();
     b.post_message("merges", None, "user", "@docs-lead", &[])
         .unwrap();
+    b.create_build_with_owner(
+        "disabled",
+        None,
+        "main",
+        "ab/disabled",
+        "/tmp/disabled",
+        None,
+        10,
+        Some("docs-lead"),
+        None,
+    )
+    .unwrap();
     for enabled in [false, true] {
         fs::write(
             &path,
@@ -424,7 +482,21 @@ fn intake_is_primary_only_and_owner_is_retained_when_disabled() {
             b.instance("docs-lead").unwrap().unwrap().lifecycle == "active",
             enabled
         );
-        assert_eq!(b.list_pending_wakes(Some("docs-lead")).unwrap().len(), 1);
+        if !enabled {
+            assert_eq!(b.list_pending_wakes(Some("docs-lead")).unwrap().len(), 1);
+            for channel in ["merges", "escalations"] {
+                b.post_message(channel, None, "lead:disabled", "needs attention", &[])
+                    .unwrap();
+            }
+            b.post_message("general", None, "user", "@docs-lead follow up", &[])
+                .unwrap();
+            let human = support::service_for_repo(tmp.path().into(), "user".into(), None).unwrap();
+            human
+                .role_reconcile_assume_dead("docs-lead", "cleanup", std::time::Duration::ZERO)
+                .unwrap();
+            human.role_resume("docs-lead").unwrap();
+        }
+        assert_eq!(b.list_pending_wakes(Some("docs-lead")).unwrap().len(), 4);
     }
 }
 
@@ -454,6 +526,19 @@ fn fallback_is_scoped_across_restart() {
         panic!("runner failed to drain")
     };
     tick(1);
+    assert_eq!(
+        b.delivery_page("shop-lead", "general", 0, 100)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert!(
+        b.delivery_page("intake", "general", 0, 100)
+            .unwrap()
+            .0
+            .is_empty()
+    );
     assert!(
         b.active_runner_override("shop-lead")
             .unwrap()
@@ -584,4 +669,119 @@ if AB_ACTOR=docs-lead AB_ROLE=docs-lead ab briefing set --channel shop forged; t
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn explicit_roster_requires_live_internal_authors() {
+    let (tmp, s) = setup();
+    let mut b = s.open_board().unwrap();
+    b.create_build_with_owner(
+        "active",
+        None,
+        "main",
+        "ab/active",
+        "/tmp/active",
+        None,
+        10,
+        Some("shop-lead"),
+        None,
+    )
+    .unwrap();
+    let dm = b.ensure_dm_channel("shop-lead").unwrap();
+    s.msg_post(&dm, "pending", None, &[]).unwrap();
+    let forged = support::service_for_repo(tmp.path().into(), "shop-lead".into(), None).unwrap();
+    assert!(forged.msg_post(&dm, "spoof", None, &[]).is_err());
+    assert!(forged.msg_pin_summary(&dm, "spoof").is_err());
+    assert!(forged.timer_set(30, "spoof", None, None).is_err());
+    assert!(forged.inbox(None, false).is_ok());
+    assert!(forged.inbox(None, true).is_err());
+    assert_eq!(b.list_pending_wakes(Some("shop-lead")).unwrap().len(), 1);
+    assert!(
+        b.get_channel(&dm)
+            .unwrap()
+            .unwrap()
+            .pinned_summary
+            .is_none()
+    );
+    let lead = support::service_for_repo(tmp.path().into(), "lead:active".into(), None).unwrap();
+    assert!(lead.msg_post("merges", "spoof", None, &[]).is_err());
+    let external =
+        support::service_for_repo(tmp.path().into(), "external:bot".into(), None).unwrap();
+    external.msg_post("general", "hello", None, &[]).unwrap();
+}
+
+#[test]
+fn independent_intake_must_select_even_for_an_unowned_child() {
+    let (tmp, s) = setup();
+    let mut board = s.open_board().unwrap();
+    fs::write(
+        tmp.path().join("autobuild.toml"),
+        checkout_config().replace("[roles.docs-lead]", "[roles.docs-lead]\nenabled=false"),
+    )
+    .unwrap();
+    let parent = board
+        .create_ticket_with_options(
+            "parent",
+            "",
+            "ready",
+            "main",
+            &autobuild::board::CreateTicketOptions {
+                kind: Some("node".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let child = board
+        .create_ticket_with_options(
+            "child",
+            "",
+            "ready",
+            "main",
+            &autobuild::board::CreateTicketOptions {
+                parent_id: Some(parent.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let turn = board
+        .start_turn_run(None, "intake", None, "sh:true", None, None)
+        .unwrap();
+    for id in [parent.id, child.id] {
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+            .env("AB_ACTOR", "intake")
+            .env("AB_ROLE", "intake")
+            .env("AB_TURN_ID", &turn.id)
+            .args(["build", "start", &id])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("select --project-lead from shop-lead"),
+            "{err}"
+        );
+    }
+    assert!(board.list_builds(true).unwrap().is_empty());
+}
+
+#[test]
+fn override_notices_reach_the_affected_responder() {
+    let (_tmp, s) = setup();
+    let mut board = s.open_board().unwrap();
+    board.add_instance_alias("intake", "intake:alias").unwrap();
+    for scope in ["shop-lead", "intake"] {
+        let set = s
+            .runner_override(scope, "codex", None, &[], "30m", None)
+            .unwrap();
+        let clear = s.runner_clear(Some(scope), false, None).unwrap();
+        let reader = if scope == "intake" {
+            "intake:alias"
+        } else {
+            scope
+        };
+        let page = board.delivery_page(reader, "general", 0, 100).unwrap().0;
+        assert_eq!(
+            page.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [set.notice_id, clear.notice_ids[0]]
+        );
+    }
 }

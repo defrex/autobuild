@@ -1000,7 +1000,26 @@ impl Service {
     fn managed(&self) -> bool {
         self.turn_id.is_some() || self.managed_role.is_some() || self.interactive_holder.is_some()
     }
+    fn human(&self) -> bool {
+        self.actor == "user" && !self.managed()
+    }
+
+    fn check_message_identity(&self) -> Result<()> {
+        if self.managed()
+            || (self.config.roster.is_some()
+                && !self.human()
+                && !crate::board::is_external_agent_actor(&self.actor))
+        {
+            self.verified_role()?;
+        }
+        Ok(())
+    }
+
     fn verified_role(&self) -> Result<String> {
+        Ok(self.verified_instance()?.role)
+    }
+
+    fn verified_instance(&self) -> Result<crate::board::instances::Instance> {
         let b = self.open_board()?;
         let job =
             crate::board::instances::running_job(b.conn(), &self.actor, self.turn_id.as_deref())?;
@@ -1040,7 +1059,7 @@ impl Service {
         } else if self.config.roster.is_some() {
             bail!("permission denied: managed session required")
         }
-        Ok(i.role)
+        Ok(i)
     }
 
     // Unversioned custom specialists may have explicit status and spawn
@@ -1055,7 +1074,7 @@ impl Service {
             && self.config.actor_has_capability(&self.actor, capability)
     }
     fn require_owner(&self, slug: &str, lead_allowed: bool) -> Result<()> {
-        if self.actor == "user" && !self.managed() {
+        if self.human() {
             return Ok(());
         }
         let b = self.open_board()?;
@@ -1098,8 +1117,20 @@ impl Service {
         Ok(scope.into())
     }
     fn check_peer(&self, scope: &str) -> Result<()> {
-        if self.actor != "user"
-            && let Some(i) = self.open_board()?.instance(scope)?
+        if self.human() {
+            return Ok(());
+        }
+        if self.config.roster.is_some() {
+            let caller = self.verified_instance()?;
+            anyhow::ensure!(
+                matches!(caller.kind.as_str(), "director" | "reactive")
+                    && self
+                        .open_board()?
+                        .instance(scope)?
+                        .is_some_and(|i| i.id == caller.id),
+                "permission denied: only your own instance scope is allowed"
+            );
+        } else if let Some(i) = self.open_board()?.instance(scope)?
             && i.kind == "director"
             && i.address != self.actor
         {
@@ -1109,7 +1140,7 @@ impl Service {
     }
     pub(crate) fn has_capability(&self, capability: &str) -> bool {
         if self.managed() || self.config.roster.is_some() {
-            if self.actor == "user" && !self.managed() {
+            if self.human() {
                 return true;
             }
             let Ok(role) = self.verified_role() else {
@@ -1154,7 +1185,7 @@ impl Service {
     }
 
     fn require_director_or_user(&self, action: &str) -> Result<()> {
-        if (self.actor == "user" && !self.managed())
+        if self.human()
             || (self.actor == "director"
                 && self.config.roster.is_none()
                 && self.verified_role().is_ok_and(|r| r == "director"))
@@ -1170,7 +1201,7 @@ impl Service {
 
     fn require_lead_or_director_or_user(&self, action: &str) -> Result<()> {
         if self.actor == "director"
-            || self.actor == "user"
+            || self.human()
             || (self.actor.starts_with("lead:")
                 && self
                     .open_board()?
@@ -1508,6 +1539,9 @@ impl Service {
             Some(raw) => normalize(raw)?,
             None => caller.clone(),
         };
+        if ack {
+            self.check_ack_target(&target)?;
+        }
         if for_wait && explicit.is_none() && target == "user" {
             bail!(
                 "`ab wait` needs `--for <actor>`; no agent identity was resolved (you are \
@@ -1555,7 +1589,7 @@ impl Service {
         let (inbox, plan) = self.inbox_for_target(&board, &target)?;
         emit(&inbox)?;
         if ack {
-            Self::commit_ack(&mut board, &target, &plan)?;
+            self.commit_ack(&mut board, &target, &plan)?;
         }
         Ok(inbox)
     }
@@ -1687,8 +1721,27 @@ impl Service {
         ))
     }
 
+    fn check_ack_target(&self, target: &str) -> Result<()> {
+        if self.human() || (!self.managed() && crate::board::is_external_agent_actor(&self.actor)) {
+            return Ok(());
+        }
+        if self.config.roster.is_some() {
+            let caller = self.verified_instance()?;
+            anyhow::ensure!(
+                self.open_board()?
+                    .instance(target)?
+                    .is_some_and(|i| i.id == caller.id),
+                "permission denied: cannot acknowledge another instance's wakes"
+            );
+        } else if self.managed() {
+            self.verified_role()?;
+        }
+        Ok(())
+    }
+
     /// Commits an [`AckPlan`] in one transaction (see [`Board::ack_wakes_and_cursors`]).
-    fn commit_ack(board: &mut Board, target: &str, plan: &AckPlan) -> Result<()> {
+    fn commit_ack(&self, board: &mut Board, target: &str, plan: &AckPlan) -> Result<()> {
+        self.check_ack_target(target)?;
         board.ack_wakes_and_cursors(target, &plan.wake_ids, &plan.cursors)
     }
 
@@ -1756,7 +1809,7 @@ impl Service {
                 emit(&res)?;
                 if ack {
                     before_ack(&mut board)?;
-                    Self::commit_ack(&mut board, &target, &plan)?;
+                    self.commit_ack(&mut board, &target, &plan)?;
                 }
                 return Ok(res);
             }
@@ -2510,7 +2563,7 @@ impl Service {
         }
         if selected.is_none()
             && choices.len() == 1
-            && (self.actor == "user" || ticket.parent_id.is_some() || self.config.roster.is_none())
+            && (self.human() || self.config.roster.is_none())
         {
             selected = Some(choices[0].clone());
         }
@@ -3381,7 +3434,7 @@ impl Service {
     }
 
     fn require_user(&self, action: &str) -> Result<()> {
-        if self.actor == "user" && !self.managed() {
+        if self.human() {
             Ok(())
         } else {
             bail!(
@@ -3576,8 +3629,8 @@ impl Service {
                     && !suffix.is_empty()
                     && !suffix.contains(':')
             });
-        if self.managed() && !legacy_chat {
-            self.verified_role()?;
+        if !legacy_chat {
+            self.check_message_identity()?;
         }
         self.require_writable_channel(&board, channel)?;
         let responder = self.config.active_channel_responder(channel);
@@ -3642,9 +3695,7 @@ impl Service {
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
         let mut board = self.open_board()?;
         let ch = board.get_channel(channel)?;
-        if self.managed() {
-            self.verified_role()?;
-        }
+        self.check_message_identity()?;
         if let Some(b) = board.build_for_channel(channel)? {
             self.require_owner(&b.slug, true)?;
         } else if self.config.roster.is_some() && ch.as_ref().is_some_and(|c| c.kind != "dm") {
@@ -3952,7 +4003,7 @@ impl Service {
     /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
     /// its own build. Runs after build resolution and before any spawn-related write.
     fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" || self.has_capability("spawn") {
+        if self.human() || self.has_capability("spawn") {
             return Ok(());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
@@ -4061,6 +4112,7 @@ impl Service {
             bail!("timer duration must be positive");
         }
         let mut board = self.open_board()?;
+        self.check_message_identity()?;
         let target_actor =
             crate::board::instances::delivery(board.conn(), target.unwrap_or(&self.actor))?;
         let ch = match channel {
@@ -4098,6 +4150,7 @@ impl Service {
     /// Cancels a pending timer (`ab timer cancel`). Returns `false` for an unknown, fired, or
     /// already-cancelled timer; refuses the timer backing the active Director fallback hold.
     pub fn timer_cancel(&self, id: &str) -> Result<bool> {
+        self.check_message_identity()?;
         let mut board = self.open_board()?;
         match board.cancel_timer_checked(id)? {
             TimerCancel::Cancelled => Ok(true),
@@ -4247,7 +4300,10 @@ impl Service {
             self.require_owner(slug, false)?
         } else if all {
             anyhow::ensure!(
-                self.actor == "user" || (self.actor == "director" && self.config.roster.is_none()),
+                self.human()
+                    || (self.actor == "director"
+                        && self.config.roster.is_none()
+                        && self.verified_role().is_ok_and(|r| r == "director")),
                 "permission denied: global clear"
             )
         } else if let Some(sc) = scope {
@@ -6219,6 +6275,22 @@ mod tests {
 
         fn svc(dir: &TempDir, actor: &str) -> Service {
             Service::for_repo(dir.path().to_path_buf(), actor.into(), None).unwrap()
+        }
+
+        #[test]
+        fn managed_user_label_has_no_human_authority() {
+            let dir = repo();
+            let mut caller = svc(&dir, "user");
+            caller.managed_role = Some("director".into());
+            caller.turn_id = Some("stale".into());
+            assert!(caller.runner_clear(None, true, None).is_err());
+            assert!(caller.msg_post("general", "spoof", None, &[]).is_err());
+            assert!(
+                caller
+                    .timer_set(60, "spoof", None, Some("director"))
+                    .is_err()
+            );
+            assert!(caller.inbox(Some("director"), true).is_err());
         }
 
         fn board(dir: &TempDir) -> Board {

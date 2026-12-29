@@ -6,6 +6,10 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 Each active Project Lead runs in its instance home. Its health interval, interactive lease, launch facts, fallback revision, cooldown and wake queue are independent. Only the selected intake Project Lead polls ready tickets. A separate reactive intake receives ticket wakes. Health scans include only owned Builds and count open specialist turns as activity. Interactive sessions use a fresh token whose digest holds the lease. Managed CLI calls verify the open turn or interactive lease before privileged operations.
 
+Disabling a Project Lead stops dispatch. Existing Builds keep their owner, and new escalation, merge and mention wakes queue for reactivation. A human can reconcile held turns while the role remains declared with `enabled = false`.
+
+With an explicit roster, internal authors must verify their turn or interactive session to post, pin, change timers or acknowledge wakes. Agents acknowledge only their own wakes. Even with wildcard grants, agents can change role overrides and reconcile roles only for their own instance. Shared runner scopes and checkout-wide clears require a human. Runner notices go to the affected instance or Build owner.
+
 ## Instance dispatch and directory selection
 
 ### Live Board admission

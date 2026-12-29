@@ -1696,13 +1696,13 @@ impl Supervisor {
                 None => vec![("director", &self.config.director)],
             };
             for (name, lead) in leads {
+                let id = crate::board::instances::canonical(board.conn(), name)?;
                 match board.enqueue_owner_health(
                     chrono::Utc::now(),
                     lead.health_check_interval_seconds,
                     scope,
-                    name,
-                    self.config.roster.is_none()
-                        || self.config.intake_responder.as_deref() == Some(name),
+                    &id,
+                    board.is_intake(&id)?,
                 ) {
                     Ok(Some(w)) => self.log_sink.log(format!(
                         "[ab up] director health check enqueued (wake {})",
@@ -2638,8 +2638,7 @@ impl Supervisor {
         settings: &crate::config::DirectorConfig,
     ) -> Result<bool> {
         let target = i.id.clone();
-        let intake = self.config.roster.is_none()
-            || self.config.intake_responder.as_deref() == Some(&target);
+        let intake = board.is_intake(&target)?;
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;

@@ -113,7 +113,7 @@ pub fn build_health_check_snapshot(
         .first()
         .filter(|w| !w.target.is_empty())
         .map_or("director", |w| w.target.as_str());
-    let intake = config.roster.is_none() || config.intake_responder.as_deref() == Some(owner);
+    let intake = board.is_intake(owner)?;
     let mut non_terminal = board.list_builds(false)?;
     non_terminal.retain(|b| b.project_lead_instance_id == owner);
     let mut builds = Vec::with_capacity(non_terminal.len());

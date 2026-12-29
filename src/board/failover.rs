@@ -387,7 +387,7 @@ impl Board {
                 "Director turn `{turn_id}` on {launched_on} failed ({}); the `director` runner override changed during the turn ({now_sel}) — retrying on the current selection.",
                 f.status
             );
-            Self::post_override_notice_tx(tx, &body)?;
+            Self::post_override_notice_tx(tx, &body, Some(scope), None)?;
             return Ok(DirectorFailureOutcome::Superseded);
         }
 
@@ -447,7 +447,7 @@ impl Board {
             if !f.snippet.is_empty() {
                 body.push_str(&format!("\n\n{}", fenced_block(f.snippet)));
             }
-            Self::post_override_notice_tx(tx, &body)?;
+            Self::post_override_notice_tx(tx, &body, Some(scope), None)?;
             Self::record_event_tx(
                 tx,
                 ExplicitEventSource::DirectorFailover,
@@ -1102,6 +1102,10 @@ mod tests {
     fn superseded_requeues_and_never_writes_an_override() {
         for clear in [false, true] {
             let (_d, mut board) = temp_board();
+            board
+                .conn()
+                .execute("UPDATE board_routing SET intake=NULL", [])
+                .unwrap();
             let l = launch_director(&mut board, "trn_primary");
             if clear {
                 // A clear with nothing to clear is a no-op; seed a row then clear it.
@@ -1129,6 +1133,10 @@ mod tests {
             }
             let out = fail(&mut board, &l, Some(&fallback_cfg()), 60, "X").unwrap();
             assert!(is_superseded(&out));
+            let destination: String = board.conn().query_row(
+                "SELECT destination_instance_id FROM messages WHERE channel_id='general' ORDER BY id DESC LIMIT 1",
+                [], |r| r.get(0)).unwrap();
+            assert_eq!(destination, "director");
             let row = board.get_runner_override("director").unwrap();
             if clear {
                 assert!(row.is_none());

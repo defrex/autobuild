@@ -3405,7 +3405,13 @@ impl Board {
             let target = match super::instances::lookup(tx, &target)? {
                 Some(i) if i.kind == "lead" && i.lifecycle == "retired" => continue,
                 Some(i) => {
-                    anyhow::ensure!(i.lifecycle == "active", "inactive target {target}");
+                    // A disabled Project Lead still owns its Builds. Dispatch waits
+                    // for reactivation, but the post and its wake must commit together.
+                    anyhow::ensure!(
+                        i.lifecycle == "active"
+                            || (i.kind == "director" && i.lifecycle == "disabled"),
+                        "inactive target {target}"
+                    );
                     i.id
                 }
                 None if target.contains(':') && !super::is_external_agent_actor(&target) => {
@@ -3450,27 +3456,30 @@ impl Board {
         since: i64,
         limit: i64,
     ) -> Result<(Vec<Message>, usize)> {
-        if !super::REPO_CHANNELS.contains(&channel)
-            || self.instance(actor)?.is_none()
-            || !self
+        let responder = if super::REPO_CHANNELS.contains(&channel)
+            && self
                 .conn()
                 .query_row("SELECT explicit FROM board_routing", [], |r| {
                     r.get::<_, bool>(0)
-                })?
-        {
+                })? {
+            self.instance(actor)?
+        } else {
+            None
+        };
+        let Some(instance) = responder else {
             let page = self.read_messages(Some(channel), None, Some(since), limit)?;
             let more = self
                 .count_messages_since(channel, since)?
                 .saturating_sub(page.len());
             return Ok((page, more));
-        }
+        };
         let mut stmt=self.conn().prepare("SELECT m.*,count(*) OVER() AS total FROM messages m
           WHERE m.channel_id=?1 AND m.id>?2 AND coalesce(m.author_instance_id,m.author)<>?3
           AND (m.destination_instance_id=?3 OR EXISTS(SELECT 1 FROM wakes w WHERE w.message_id=m.id AND w.target_instance_id=?3))
           ORDER BY m.id LIMIT ?4")?;
         let mut total = 0usize;
         let page = stmt
-            .query_map(params![channel, since, actor, limit], |r| {
+            .query_map(params![channel, since, instance.id, limit], |r| {
                 total = r.get("total")?;
                 row_to_message(r)
             })?

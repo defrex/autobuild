@@ -2275,6 +2275,31 @@ impl Config {
             let snapshot = roster::resolve_sources(src, root)?;
             let mut cfg = snapshot.policy;
             cfg.roles.clear();
+            // Disabled responders remain addressable for recovery. The launch
+            // roster and capability checks only see enabled declarations.
+            if let Some(roles) = snapshot
+                .primary
+                .get("roles")
+                .and_then(toml::Value::as_table)
+            {
+                for (name, declaration) in roles {
+                    if declaration.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+                        && matches!(
+                            declaration.get("kind").and_then(toml::Value::as_str),
+                            Some("reactive" | "project-lead")
+                        )
+                    {
+                        cfg.roles.insert(
+                            name.clone(),
+                            RoleConfig {
+                                enabled: Some(false),
+                                kind: Some(RoleKind::Reactive),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
             for (name, r) in snapshot.roster.iter() {
                 use roster::Kind::*;
                 cfg.roles.insert(

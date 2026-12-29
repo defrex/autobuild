@@ -85,6 +85,12 @@ impl Board {
     pub fn instance(&self, name: &str) -> Result<Option<Instance>> {
         lookup(self.conn(), name)
     }
+    pub(crate) fn is_intake(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row("SELECT intake IS ? FROM board_routing", [id], |r| r.get(0))?)
+    }
+
     /// Resolve aliases before selecting channel context, including for
     /// read-only inspection of a temporarily disabled role.
     pub fn responder_channels<'a>(
@@ -93,7 +99,7 @@ impl Board {
         id: &str,
     ) -> Result<Vec<&'a str>> {
         let mut channels = Vec::new();
-        if config.intake_responder.as_deref() == Some(id) {
+        if self.is_intake(id)? {
             channels.extend(["general", "intake"]);
         }
         for (channel, c) in &config.channels {
@@ -196,7 +202,7 @@ impl Board {
         // A single snapshot suffices on the common, already synchronized read path.
         let current: bool = self.conn().query_row(
             "WITH enabled(role) AS (SELECT value FROM json_each(?1))
-             SELECT NOT EXISTS (
+             SELECT NOT EXISTS (SELECT 1 FROM board_routing WHERE checkout='') AND NOT EXISTS (
                 SELECT 1 FROM enabled e WHERE NOT EXISTS (
                     SELECT 1 FROM instance_names n JOIN instances i ON i.id=n.instance_id
                     WHERE n.name=e.role AND i.kind='reactive' AND i.role=e.role))

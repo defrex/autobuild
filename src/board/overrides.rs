@@ -728,7 +728,7 @@ impl Board {
             }
         }
         let hold_lift = Self::finish_hold_lift(hold_timer, &mut body);
-        let notice = Self::post_override_notice_tx(&tx, &body)?;
+        let notice = Self::post_override_notice_tx(&tx, &body, Some(&new.scope), None)?;
         let hold_lift =
             Self::attach_hold_lift_wake_tx(&tx, hold_lift, notice.id, &now, &new.scope)?;
         tx.commit()?;
@@ -832,7 +832,7 @@ impl Board {
                 prev.set_by
             ));
         }
-        let notice = Self::post_override_notice_tx(&tx, &body)?;
+        let notice = Self::post_override_notice_tx(&tx, &body, None, Some(&new.build_id))?;
         tx.commit()?;
         Ok(SetBuildOverrideOutcome {
             override_row,
@@ -860,7 +860,7 @@ impl Board {
                 r.partial().describe(),
                 r.set_by
             );
-            notice_ids.push(Self::post_override_notice_tx(tx, &body)?.id);
+            notice_ids.push(Self::post_override_notice_tx(tx, &body, None, Some(&r.build_id))?.id);
         }
         Ok(())
     }
@@ -973,7 +973,7 @@ impl Board {
             }
             let lift_here = holds.remove(&r.scope);
             let lift = Self::finish_hold_lift(lift_here, &mut body);
-            let notice = Self::post_override_notice_tx(&tx, &body)?;
+            let notice = Self::post_override_notice_tx(&tx, &body, Some(&r.scope), None)?;
             notice_ids.push(notice.id);
             if let Some(l) = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now, &r.scope)? {
                 hold_lift = Some(l);
@@ -982,7 +982,7 @@ impl Board {
         for (scope, timer) in holds {
             let mut body = format!("Director fallback hold cleared by `{actor}`.");
             let lift = Self::finish_hold_lift(Some(timer), &mut body);
-            let notice = Self::post_override_notice_tx(&tx, &body)?;
+            let notice = Self::post_override_notice_tx(&tx, &body, Some(scope), None)?;
             notice_ids.push(notice.id);
             hold_lift = Self::attach_hold_lift_wake_tx(&tx, lift, notice.id, &now, scope)?;
         }
@@ -1036,7 +1036,7 @@ impl Board {
             if !r.reason.is_empty() {
                 body.push_str(&format!(" Reason was: {}", r.reason));
             }
-            Self::post_override_notice_tx(&tx, &body)?;
+            Self::post_override_notice_tx(&tx, &body, Some(&r.scope), None)?;
         }
         // Per-build rows: a finished build's rows are never consulted again, so they are removed
         // silently (the turn history keeps the provenance); expired rows get a notice.
@@ -1073,7 +1073,7 @@ impl Board {
             if !r.reason.is_empty() {
                 body.push_str(&format!(" Reason was: {}", r.reason));
             }
-            Self::post_override_notice_tx(&tx, &body)?;
+            Self::post_override_notice_tx(&tx, &body, None, Some(&r.build_id))?;
         }
         tx.commit()?;
         Ok(rows)
@@ -1294,7 +1294,17 @@ impl Board {
 
     // --- Notice helpers ---
 
-    pub(crate) fn post_override_notice_tx(tx: &Transaction<'_>, body: &str) -> Result<Message> {
+    pub(crate) fn post_override_notice_tx(
+        tx: &Transaction<'_>,
+        body: &str,
+        scope: Option<&str>,
+        build_id: Option<&str>,
+    ) -> Result<Message> {
+        let recipient = scope
+            .map(|name| super::instances::lookup(tx, name))
+            .transpose()?
+            .flatten()
+            .filter(|i| matches!(i.kind.as_str(), "director" | "reactive"));
         Self::insert_message_tx(
             tx,
             OVERRIDE_NOTICE_CHANNEL,
@@ -1302,7 +1312,11 @@ impl Board {
             "system",
             body,
             &[],
-            override_notice_options(),
+            PostOptions {
+                recipient: recipient.as_ref().map(|i| i.id.as_str()),
+                build_id,
+                ..override_notice_options()
+            },
         )
     }
 
