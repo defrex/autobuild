@@ -1184,12 +1184,14 @@ impl Service {
         result.map_err(|err| anyhow::anyhow!("{err}; required capability: {capability}"))
     }
 
+    fn legacy_director(&self) -> bool {
+        self.actor == "director"
+            && self.config.roster.is_none()
+            && self.verified_role().is_ok_and(|r| r == "director")
+    }
+
     fn require_director_or_user(&self, action: &str) -> Result<()> {
-        if self.human()
-            || (self.actor == "director"
-                && self.config.roster.is_none()
-                && self.verified_role().is_ok_and(|r| r == "director"))
-        {
+        if self.human() || self.legacy_director() {
             Ok(())
         } else {
             bail!(
@@ -4003,7 +4005,7 @@ impl Service {
     /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
     /// its own build. Runs after build resolution and before any spawn-related write.
     fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
-        if self.human() || self.has_capability("spawn") {
+        if self.human() || self.legacy_director() || self.has_capability("spawn") {
             return Ok(());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
@@ -4300,10 +4302,7 @@ impl Service {
             self.require_owner(slug, false)?
         } else if all {
             anyhow::ensure!(
-                self.human()
-                    || (self.actor == "director"
-                        && self.config.roster.is_none()
-                        && self.verified_role().is_ok_and(|r| r == "director")),
+                self.human() || self.legacy_director(),
                 "permission denied: global clear"
             )
         } else if let Some(sc) = scope {
