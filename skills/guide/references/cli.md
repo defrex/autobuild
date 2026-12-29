@@ -239,6 +239,7 @@ ab merge complete <slug>
 ab skills upgrade                   # three-way merge new defaults into the selected skills directory
 ab skills upgrade --check           # validate markers, frontmatter, baseline and resolutions
 ab skills upgrade --ticket-body     # print the full upgrade procedure (shared setups)
+ab skills upgrade --plan            # dry run: classify the pending upgrade (tier 0/1/2), writes nothing
 ab skills install --user            # ab-guide + ab-tickets in ~/.agents/skills (recommended, works anywhere)
 ab skills install --local           # ignored .agents/skills + .claude/skills links (personal setup only)
 ab skills install --user --force    # also replace edited user-level files (save them first)

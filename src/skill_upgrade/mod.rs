@@ -18,6 +18,7 @@
 
 mod evidence;
 mod merge;
+mod plan;
 pub mod procedure;
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,7 @@ use crate::skill_fs::{self, DirNode, Expect, Node, PathFault};
 use crate::skills::{SkillDistribution, SkillTree};
 
 pub use self::evidence::EvidenceFault;
+pub use self::plan::{PlanFile, PlanReport, UpgradeTier, plan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -743,10 +745,10 @@ fn write_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))
 }
 
-fn count_outcomes(files: &[FileReport]) -> BTreeMap<String, usize> {
+fn count_outcomes(outcomes: impl IntoIterator<Item = Outcome>) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
-    for f in files {
-        *counts.entry(f.outcome.as_str().to_string()).or_insert(0) += 1;
+    for outcome in outcomes {
+        *counts.entry(outcome.as_str().to_string()).or_insert(0) += 1;
     }
     counts
 }
@@ -785,12 +787,42 @@ fn write_report(report: &UpgradeReport, warnings: &mut Vec<String>) {
     }
 }
 
-pub(crate) fn upgrade_with(
+/// Whether a run applies the upgrade or only plans it (`ab skills upgrade --plan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Apply,
+    Plan,
+}
+
+impl RunMode {
+    fn refusal(self) -> &'static str {
+        match self {
+            RunMode::Apply => "refusing to upgrade skills",
+            RunMode::Plan => "refusing to plan the skill upgrade",
+        }
+    }
+}
+
+/// Phases A and B of a run: the refusal checks, the fail-closed evidence load, and every pair
+/// probed, gated and decided. Writes nothing under [`RunMode::Plan`]; under [`RunMode::Apply`]
+/// it may prune shared records for removed roots.
+struct Decided {
+    root: PathBuf,
+    state_root: PathBuf,
+    store: EvidenceStore,
+    skills_dir: PathBuf,
+    old_record: Option<Record>,
+    pairs: Vec<Pair>,
+    warnings: Vec<String>,
+}
+
+fn decide_run(
     tree: &SkillTree,
     dist: &SkillDistribution,
     state_root: &Path,
-    faults: &mut Faults<'_>,
-) -> Result<UpgradeReport> {
+    faults: &Faults<'_>,
+    mode: RunMode,
+) -> Result<Decided> {
     let root = canonical(tree.root(), "root")?;
     let state_root = canonical(state_root, "state root")?;
     let store = EvidenceStore::of(tree.kind());
@@ -802,18 +834,22 @@ pub(crate) fn upgrade_with(
     for parent in parent_dirs(tree) {
         if let Err(fault) = skill_fs::probe_dir(&root, &parent) {
             bail!(
-                "refusing to upgrade skills: {fault}; Autobuild never reads or writes skills through symlinks"
+                "{}: {fault}; Autobuild never reads or writes skills through symlinks",
+                mode.refusal()
             );
         }
     }
     let pending = load_all(store, &state_root, &root).map_err(|f| {
-        anyhow::anyhow!("refusing to upgrade skills: {f}; repair or remove it (see docs/design/runtime.md, \"Skill upgrades\")")
+        anyhow::anyhow!(
+            "{}: {f}; repair or remove it (see docs/design/runtime.md, \"Skill upgrades\")",
+            mode.refusal()
+        )
     })?;
     let mut warnings = Vec::new();
     // Shared build worktrees come and go, so their records are pruned once the worktree is gone.
     // Personal records are always rooted at the main checkout; one for another root means the
-    // checkout moved, and only the operator may decide to drop it.
-    if tree.kind() == LayoutKind::Shared {
+    // checkout moved, and only the operator may decide to drop it. A plan never prunes.
+    if mode == RunMode::Apply && tree.kind() == LayoutKind::Shared {
         for other in &pending.others {
             if matches!(fs::symlink_metadata(&other.record.root), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 && let Err(e) = fs::remove_file(&other.path)
@@ -923,6 +959,35 @@ pub(crate) fn upgrade_with(
             decide(pair, faults, None);
         }
     }
+
+    Ok(Decided {
+        root,
+        state_root,
+        store,
+        skills_dir,
+        old_record,
+        pairs,
+        warnings,
+    })
+}
+
+pub(crate) fn upgrade_with(
+    tree: &SkillTree,
+    dist: &SkillDistribution,
+    state_root: &Path,
+    faults: &mut Faults<'_>,
+) -> Result<UpgradeReport> {
+    let Decided {
+        root,
+        state_root,
+        store,
+        skills_dir,
+        old_record,
+        mut pairs,
+        mut warnings,
+    } = decide_run(tree, dist, state_root, faults, RunMode::Apply)?;
+    let live_root = tree.live_rel();
+    let pristine_root = tree.pristine_rel();
 
     // ---- C. Artifacts ----
     let run_id = new_id("sku");
@@ -1075,7 +1140,7 @@ pub(crate) fn upgrade_with(
                 state_root: state_root.clone(),
                 run_id: run_id.clone(),
                 report_path: report_path.clone(),
-                counts: count_outcomes(&files),
+                counts: count_outcomes(files.iter().map(|f| f.outcome)),
                 files,
                 warnings: warnings.clone(),
             };
@@ -1312,7 +1377,7 @@ pub(crate) fn upgrade_with(
         state_root,
         run_id,
         report_path,
-        counts: count_outcomes(&files),
+        counts: count_outcomes(files.iter().map(|f| f.outcome)),
         files,
         warnings: Vec::new(),
     };

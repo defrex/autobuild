@@ -1024,6 +1024,17 @@ impl Service {
         )
     }
 
+    /// `ab skills upgrade --plan` (ADR 030 §2): read-only tier classification of the pending
+    /// upgrade of the layout's tree. Writes no file (no artifacts, evidence, tree or
+    /// `.claude/skills` change) and never opens the Board.
+    pub fn skills_plan(&self, cwd: &Path) -> Result<crate::skill_upgrade::PlanReport> {
+        crate::skill_upgrade::plan(
+            &self.skills_upgrade_tree(cwd),
+            &skills::SkillDistribution::embedded(),
+            &self.repo_root,
+        )
+    }
+
     /// `ab skills upgrade --ticket-body` (ADR 017 §4.2): the version-matched upgrade ticket body
     /// for the shared tree at `cwd`. Read-only: writes no file and never opens the Board.
     ///

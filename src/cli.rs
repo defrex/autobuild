@@ -397,6 +397,10 @@ pub enum SkillsCmd {
         /// code-reviewer procedure) for the current tree instead of upgrading. Read-only
         #[arg(long, conflicts_with = "check")]
         ticket_body: bool,
+        /// Dry run: classify the pending upgrade (tier 0 none / 1 mechanical / 2 agent) without
+        /// writing anything. Exits 0 for every tier; non-zero only when the run is refused
+        #[arg(long, conflicts_with_all = ["check", "ticket_body"])]
+        plan: bool,
     },
 
     /// Expose the non-role skills (`ab-guide`, `ab-tickets`) to outside coding agents: a
@@ -1640,16 +1644,26 @@ mod tests {
         // `ab skills upgrade [--check]`, with `--json` after the subcommand.
         match parse_cli(&["ab", "skills", "upgrade"]).unwrap().command {
             Commands::Skills {
-                cmd: SkillsCmd::Upgrade { check, ticket_body },
-            } => assert!(!check && !ticket_body),
+                cmd:
+                    SkillsCmd::Upgrade {
+                        check,
+                        ticket_body,
+                        plan,
+                    },
+            } => assert!(!check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
         }
         let cli = parse_cli(&["ab", "skills", "upgrade", "--check", "--json"]).unwrap();
         assert!(cli.json);
         match cli.command {
             Commands::Skills {
-                cmd: SkillsCmd::Upgrade { check, ticket_body },
-            } => assert!(check && !ticket_body),
+                cmd:
+                    SkillsCmd::Upgrade {
+                        check,
+                        ticket_body,
+                        plan,
+                    },
+            } => assert!(check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
         }
         match parse_cli(&["ab", "skills", "upgrade", "--ticket-body"])
@@ -1657,11 +1671,48 @@ mod tests {
             .command
         {
             Commands::Skills {
-                cmd: SkillsCmd::Upgrade { check, ticket_body },
-            } => assert!(!check && ticket_body),
+                cmd:
+                    SkillsCmd::Upgrade {
+                        check,
+                        ticket_body,
+                        plan,
+                    },
+            } => assert!(!check && ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(parse_cli(&["ab", "skills", "upgrade", "--ticket-body", "--check"]).is_err());
+
+        // `ab skills upgrade --plan [--json]`, exclusive with `--check` and `--ticket-body`.
+        match parse_cli(&["ab", "skills", "upgrade", "--plan"])
+            .unwrap()
+            .command
+        {
+            Commands::Skills {
+                cmd:
+                    SkillsCmd::Upgrade {
+                        check,
+                        ticket_body,
+                        plan,
+                    },
+            } => assert!(!check && !ticket_body && plan),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = parse_cli(&["ab", "skills", "upgrade", "--plan", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Commands::Skills {
+                cmd: SkillsCmd::Upgrade { plan: true, .. }
+            }
+        ));
+        for bad in [
+            &["ab", "skills", "upgrade", "--plan", "--check"][..],
+            &["ab", "skills", "upgrade", "--check", "--plan"][..],
+            &["ab", "skills", "upgrade", "--plan", "--ticket-body"][..],
+            &["ab", "skills", "upgrade", "--ticket-body", "--plan"][..],
+        ] {
+            assert!(parse_cli(bad).is_err(), "{bad:?}");
+        }
         assert!(parse_cli(&["ab", "skills"]).is_err());
 
         // `ab skills install|uninstall (--user | --local) [--force]`: exactly one scope.

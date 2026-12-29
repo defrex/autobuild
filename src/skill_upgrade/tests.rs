@@ -2623,3 +2623,565 @@ fn personal_tree_refuses_links_in_its_parents() {
             .is_none()
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plan (`ab skills upgrade --plan`, ADR 030 §2)
+// ---------------------------------------------------------------------------------------------
+
+/// `old()` with the customization slot's body replaced (an edit strictly below the heading).
+fn customized(content: &str) -> String {
+    content.replace("_None._\n", "- Always run the repo linter.\n")
+}
+
+/// Everything under the root and the state root, directories included.
+fn full_snapshot(root: &Path, state: &Path) -> BTreeMap<String, Snap> {
+    let mut out = snapshot_dir(root, "root/");
+    out.extend(snapshot_dir(state, "state/"));
+    out
+}
+
+impl Fx {
+    fn plan(&self, dist: &SkillDistribution) -> PlanReport {
+        plan(&self.tree(), dist, self.state()).unwrap()
+    }
+    /// Plans and asserts that nothing under the root or state root changed.
+    fn plan_ro(&self, dist: &SkillDistribution) -> PlanReport {
+        let before = full_snapshot(self.root(), self.state());
+        let report = self.plan(dist);
+        assert_eq!(
+            full_snapshot(self.root(), self.state()),
+            before,
+            "plan wrote"
+        );
+        report
+    }
+}
+
+fn pf<'a>(report: &'a PlanReport, skill: &str, f: &str) -> &'a PlanFile {
+    report
+        .files
+        .iter()
+        .find(|r| r.skill == skill && r.file == f)
+        .unwrap_or_else(|| panic!("no plan entry for {skill}/{f}: {:#?}", report.files))
+}
+
+fn plan_file(skill: &str, file: &str, outcome: Outcome, co: Option<bool>) -> PlanFile {
+    PlanFile {
+        skill: skill.into(),
+        file: file.into(),
+        outcome,
+        customization_only: co,
+        kind: None,
+        reason: None,
+        live_path: PathBuf::from("/l"),
+        pristine_path: PathBuf::from("/p"),
+    }
+}
+
+#[test]
+fn customization_only_predicate_table() {
+    let base = old();
+    let co = |local: &str| plan::customization_only("SKILL.md", base.as_bytes(), local.as_bytes());
+    assert!(co(&base), "identical");
+    assert!(co(&customized(&base)), "edit only below the heading");
+    assert!(co(&format!("{base}- appended rule\n")), "append at the end");
+    for ws in [" ", "  ", "\t", "\r", " \r"] {
+        let local = customized(&base).replace(
+            "## Repository Customizations\n",
+            &format!("## Repository Customizations{ws}\n"),
+        );
+        assert!(co(&local), "trailing {ws:?} on local's heading");
+        let b = base.replace(
+            "## Repository Customizations\n",
+            &format!("## Repository Customizations{ws}\n"),
+        );
+        assert!(
+            plan::customization_only("SKILL.md", b.as_bytes(), customized(&base).as_bytes()),
+            "trailing {ws:?} on base's heading"
+        );
+    }
+    let crlf_heading = |s: &str| {
+        s.replace(
+            "## Repository Customizations\n",
+            "## Repository Customizations\r\n",
+        )
+    };
+    assert!(
+        plan::customization_only(
+            "SKILL.md",
+            crlf_heading(&base).as_bytes(),
+            crlf_heading(&customized(&base)).as_bytes()
+        ),
+        "CRLF heading on both"
+    );
+    assert!(
+        co(&format!(
+            "{}## Repository Customizations\nsecond\n",
+            customized(&base)
+        )),
+        "a second heading lower down"
+    );
+
+    assert!(!co(&body(&[(8, "line 8 LOCAL")])), "edit above the heading");
+    assert!(
+        !co(&base.replacen("line 1 original", "line 1 originaL", 1)),
+        "one byte above"
+    );
+    assert!(
+        !co(&customized(&base).replace(
+            "## Repository Customizations",
+            "## Repository customizations"
+        )),
+        "renamed heading"
+    );
+    assert!(
+        !co(&customized(&base).replace("## Repository Customizations\n", "")),
+        "removed heading"
+    );
+    assert!(
+        !co(&customized(&base).replace(
+            "## Repository Customizations",
+            " ## Repository Customizations"
+        )),
+        "leading whitespace on the heading"
+    );
+    assert!(
+        !co(&base.replace("line 1 original\n", "line 1 original\r\n")),
+        "CRLF conversion above the heading"
+    );
+    let no_heading = base.replace("## Repository Customizations\n", "");
+    assert!(
+        !plan::customization_only(
+            "SKILL.md",
+            no_heading.as_bytes(),
+            customized(&base).as_bytes()
+        ),
+        "base has no heading"
+    );
+    for file in ["references/x.md", "README.md", "sub/SKILL.md"] {
+        assert!(
+            !plan::customization_only(file, base.as_bytes(), customized(&base).as_bytes()),
+            "{file} has no slot"
+        );
+        assert!(
+            !plan::customization_only(file, base.as_bytes(), base.as_bytes()),
+            "{file} has no slot even unchanged"
+        );
+    }
+}
+
+#[test]
+fn classify_table() {
+    use Outcome::*;
+    let (t, a) = plan::classify(&[]);
+    assert_eq!((t, a.len()), (UpgradeTier::None, 0));
+    let (t, _) = plan::classify(&[
+        plan_file("a", "SKILL.md", Current, None),
+        plan_file("b", "SKILL.md", Current, None),
+    ]);
+    assert_eq!(t, UpgradeTier::None);
+    for outcomes in [
+        vec![Adopted],
+        vec![Installed],
+        vec![Removed],
+        vec![Adopted, Installed, Removed, Current],
+    ] {
+        let files: Vec<_> = outcomes
+            .iter()
+            .enumerate()
+            .map(|(i, o)| plan_file(&format!("s{i}"), "SKILL.md", *o, None))
+            .collect();
+        let (t, a) = plan::classify(&files);
+        assert_eq!(t, UpgradeTier::Mechanical, "{outcomes:?}");
+        assert!(a.is_empty());
+    }
+    let (t, a) = plan::classify(&[
+        plan_file("ab-z", "SKILL.md", Merged, Some(true)),
+        plan_file("ab-a", "SKILL.md", Merged, Some(true)),
+        plan_file("ab-z", "SKILL.md", Merged, Some(true)),
+        plan_file("ab-m", "SKILL.md", Adopted, None),
+    ]);
+    assert_eq!(t, UpgradeTier::Mechanical);
+    assert_eq!(a, vec!["ab-a".to_string(), "ab-z".to_string()]);
+
+    for bad in [
+        plan_file("x", "SKILL.md", Merged, Some(false)),
+        plan_file("x", "SKILL.md", Merged, None),
+        plan_file("x", "SKILL.md", Conflicted, None),
+        plan_file("x", "SKILL.md", Blocked, None),
+        plan_file("x", "SKILL.md", Released, None),
+    ] {
+        let (t, _) = plan::classify(&[plan_file("y", "SKILL.md", Adopted, None), bad.clone()]);
+        assert_eq!(t, UpgradeTier::Agent, "{bad:?}");
+    }
+    // Agent tier still lists the customization-only merges.
+    let (t, a) = plan::classify(&[
+        plan_file("ab-d", "SKILL.md", Merged, Some(true)),
+        plan_file("ab-c", "SKILL.md", Conflicted, None),
+    ]);
+    assert_eq!(t, UpgradeTier::Agent);
+    assert_eq!(a, vec!["ab-d".to_string()]);
+    assert_eq!(
+        (
+            UpgradeTier::None.number(),
+            UpgradeTier::Mechanical.number(),
+            UpgradeTier::Agent.number()
+        ),
+        (0, 1, 2)
+    );
+}
+
+#[test]
+fn plan_tiers_on_real_trees_write_nothing() {
+    // Tier 0: current.
+    let fx = Fx::new();
+    fx.seed(&old());
+    let r = fx.plan_ro(&dist_of(&old()));
+    assert!(r.ok);
+    assert_eq!((r.tier, r.tier_name), (0, UpgradeTier::None));
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Current);
+    assert_eq!(pf(&r, SKILL, "SKILL.md").customization_only, None);
+    assert_eq!(r.layout, LayoutKind::Shared);
+    assert!(r.live_paths_absolute());
+
+    // Tier 1: adopted.
+    let r = fx.plan_ro(&dist_of(&new()));
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Adopted);
+    assert_eq!((r.tier, r.tier_name), (1, UpgradeTier::Mechanical));
+    assert!(r.auto_merged_skills.is_empty());
+
+    // Tier 1: installed on a fresh tree (nothing created, not even `.agents`).
+    let fresh = Fx::new();
+    let r = fresh.plan_ro(&dist_of(&old()));
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Installed);
+    assert_eq!(r.tier_name, UpgradeTier::Mechanical);
+    assert!(!fresh.p(".agents").exists());
+
+    // Tier 1: removed (upstream drops an unedited file).
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(".agents/skills/ab-coder/gone.md", "gone\n");
+    fx.write(".agents/skills/.ab-pristine/ab-coder/gone.md", "gone\n");
+    let r = fx.plan_ro(&dist_of(&old()));
+    assert_eq!(pf(&r, SKILL, "gone.md").outcome, Outcome::Removed);
+    assert_eq!(r.tier_name, UpgradeTier::Mechanical);
+
+    // Tier 2: released (upstream drops a customized file).
+    fx.write(".agents/skills/ab-coder/gone.md", "gone LOCAL\n");
+    let r = fx.plan_ro(&dist_of(&old()));
+    assert_eq!(pf(&r, SKILL, "gone.md").outcome, Outcome::Released);
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+
+    // Tier 1: a customization-only clean merge.
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &customized(&old()));
+    let r = fx.plan_ro(&dist_of(&new()));
+    let f = pf(&r, SKILL, "SKILL.md");
+    assert_eq!(f.outcome, Outcome::Merged);
+    assert_eq!(f.customization_only, Some(true));
+    assert_eq!((r.tier, r.tier_name), (1, UpgradeTier::Mechanical));
+    assert_eq!(r.auto_merged_skills, vec![SKILL.to_string()]);
+    assert_eq!(r.counts.get("merged"), Some(&1));
+
+    // Tier 2: a clean merge over edited upstream prose.
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &body(&[(8, "line 8 LOCAL")]));
+    let r = fx.plan_ro(&dist_of(&new()));
+    let f = pf(&r, SKILL, "SKILL.md");
+    assert_eq!(f.outcome, Outcome::Merged);
+    assert_eq!(f.customization_only, Some(false));
+    assert_eq!((r.tier, r.tier_name), (2, UpgradeTier::Agent));
+    assert!(r.auto_merged_skills.is_empty());
+
+    // Tier 2: a clean-merged reference file has no customization slot.
+    let fx = Fx::new();
+    fx.seed(&old());
+    let reference = |s: &str| format!("# Ref\n\na\nb\nc\nd\n{s}\n");
+    fx.write(
+        ".agents/skills/ab-coder/references/x.md",
+        &reference("e LOCAL"),
+    );
+    fx.write(
+        ".agents/skills/.ab-pristine/ab-coder/references/x.md",
+        &reference("e"),
+    );
+    let d = SkillDistribution::from_files([
+        (SKILL, "SKILL.md", old().into_bytes()),
+        (
+            SKILL,
+            "references/x.md",
+            reference("e").replace("a\n", "a NEW\n").into_bytes(),
+        ),
+    ]);
+    let r = fx.plan_ro(&d);
+    let f = pf(&r, SKILL, "references/x.md");
+    assert_eq!(f.outcome, Outcome::Merged);
+    assert_eq!(f.customization_only, Some(false));
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+
+    // Tier 2: an overlapping edit conflicts.
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &body(&[(2, "line 2 LOCAL")]));
+    let r = fx.plan_ro(&dist_of(&new()));
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Conflicted);
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+    assert!(fx.record_files().is_empty());
+    assert!(!EvidenceStore::SHARED.artifacts_dir(fx.state()).exists());
+
+    // Tier 2: the merge tool fails.
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &customized(&old()));
+    let before = full_snapshot(fx.root(), fx.state());
+    let faults = Faults {
+        fail_merge: Some((SKILL.into(), "SKILL.md".into())),
+        ..Faults::none()
+    };
+    let r = plan::plan_with(&fx.tree(), &dist_of(&new()), fx.state(), &faults).unwrap();
+    let f = pf(&r, SKILL, "SKILL.md");
+    assert_eq!(
+        (f.outcome, f.kind),
+        (Outcome::Blocked, Some(BlockKind::MergeFailed))
+    );
+    assert_eq!(f.customization_only, None);
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+    assert_eq!(full_snapshot(fx.root(), fx.state()), before);
+}
+
+impl PlanReport {
+    fn live_paths_absolute(&self) -> bool {
+        self.skills_dir.is_absolute()
+            && self.root.is_absolute()
+            && self
+                .files
+                .iter()
+                .all(|f| f.live_path.is_absolute() && f.pristine_path.is_absolute())
+    }
+}
+
+#[test]
+fn plan_matches_the_following_apply() {
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &customized(&old()));
+    fx.write(".agents/skills/ab-tester/SKILL.md", "tester old\n");
+    fx.write(
+        ".agents/skills/.ab-pristine/ab-tester/SKILL.md",
+        "tester old\n",
+    );
+    let d = SkillDistribution::from_files([
+        (SKILL, "SKILL.md", new().into_bytes()),
+        ("ab-tester", "SKILL.md", b"tester new\n".to_vec()),
+        ("ab-guide", "SKILL.md", b"guide\n".to_vec()),
+    ]);
+    let p = fx.plan_ro(&d);
+    let a = fx.up(&d);
+    let plan_outcomes: Vec<_> = p
+        .files
+        .iter()
+        .map(|f| (&f.skill, &f.file, f.outcome))
+        .collect();
+    let apply_outcomes: Vec<_> = a
+        .files
+        .iter()
+        .map(|f| (&f.skill, &f.file, f.outcome))
+        .collect();
+    assert_eq!(plan_outcomes, apply_outcomes);
+    assert_eq!(p.counts, a.counts);
+}
+
+#[test]
+fn plan_over_retained_evidence() {
+    // A carried, untouched conflict (B5) stays conflicted; the record is not rewritten.
+    let (fx, report) = conflict_fx();
+    let d = dist_of(&new());
+    let rec_files = fx.record_files();
+    let rec_bytes: Vec<_> = rec_files.iter().map(|p| fs::read(p).unwrap()).collect();
+    let r = fx.plan_ro(&d);
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Conflicted);
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+    assert_eq!(
+        rec_files
+            .iter()
+            .map(|p| fs::read(p).unwrap())
+            .collect::<Vec<_>>(),
+        rec_bytes
+    );
+
+    // A deleted artifact under the record → blocked evidence_corrupt.
+    let paths = coder(&report).conflict.clone().unwrap();
+    let saved = fs::read(&paths.incoming).unwrap();
+    fs::remove_file(&paths.incoming).unwrap();
+    let r = fx.plan_ro(&d);
+    let f = pf(&r, SKILL, "SKILL.md");
+    assert_eq!(
+        (f.outcome, f.kind),
+        (Outcome::Blocked, Some(BlockKind::EvidenceCorrupt))
+    );
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+    fs::write(&paths.incoming, saved).unwrap();
+
+    // Live edited outside the hunk → blocked unresolved_evidence.
+    fx.write(
+        LIVE,
+        &body(&[(2, "line 2 NEW + LOCAL"), (6, "line 6 SNEAKY")]),
+    );
+    fs::copy(&paths.incoming, fx.p(PRISTINE)).unwrap();
+    let r = fx.plan_ro(&d);
+    let f = pf(&r, SKILL, "SKILL.md");
+    assert_eq!(
+        (f.outcome, f.kind),
+        (Outcome::Blocked, Some(BlockKind::UnresolvedEvidence))
+    );
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+
+    // A valid resolution already finished by hand: current, Tier 0 (apply only retires).
+    resolve_validly(&fx, &report);
+    let r = fx.plan_ro(&d);
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Current);
+    assert_eq!(r.tier_name, UpgradeTier::None);
+    assert!(!fx.record_files().is_empty(), "plan never retires");
+
+    // Resolution completion (pristine not yet copied): adopted, Tier 1.
+    let (fx, _) = conflict_fx();
+    fx.write(LIVE, &body(&[(2, "line 2 NEW + LOCAL")]));
+    let r = fx.plan_ro(&d);
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Adopted);
+    assert_eq!(r.tier_name, UpgradeTier::Mechanical);
+}
+
+#[test]
+fn plan_fails_closed_without_writing() {
+    let (fx, _) = conflict_fx();
+    let d = dist_of(&new());
+    let garbage = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join("garbage.json");
+    fs::write(&garbage, "not json").unwrap();
+    let before = full_snapshot(fx.root(), fx.state());
+    let err = plan(&fx.tree(), &d, fx.state()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("refusing to plan the skill upgrade") && msg.contains("garbage.json"),
+        "{msg}"
+    );
+    assert_eq!(full_snapshot(fx.root(), fx.state()), before);
+    // Apply's wording is unchanged.
+    let err = upgrade(&fx.tree(), &d, fx.state()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refusing to upgrade skills"),
+        "{err:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_refuses_symlinked_parents() {
+    for link in [".agents/skills", ".agents/skills/.ab-pristine"] {
+        let fx = Fx::new();
+        let outside = TempDir::new().unwrap();
+        if link == ".agents/skills" {
+            fs::create_dir_all(fx.p(".agents")).unwrap();
+        } else {
+            fx.write(LIVE, &old());
+        }
+        symlink(outside.path(), fx.p(link)).unwrap();
+        let before = full_snapshot(fx.root(), fx.state());
+        let err = plan(&fx.tree(), &dist_of(&new()), fx.state()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("refusing to plan the skill upgrade") && msg.contains("symlinks"),
+            "{msg}"
+        );
+        assert_eq!(full_snapshot(fx.root(), fx.state()), before);
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    let fx = Pfx::new();
+    let elsewhere = TempDir::new().unwrap();
+    fs::create_dir_all(fx.p(".autobuild")).unwrap();
+    symlink(elsewhere.path(), fx.p(".autobuild/skills")).unwrap();
+    let err = plan(&fx.personal(), &dist_of(&old()), fx.root()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refusing to plan the skill upgrade"),
+        "{err:#}"
+    );
+    assert!(fs::read_dir(elsewhere.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn plan_never_prunes_but_apply_does() {
+    let (fx, _) = conflict_fx();
+    let rec = fx.record().unwrap();
+    let rec_path = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join(format!("{}.json", rec.record_id));
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&rec_path).unwrap()).unwrap();
+    v["record_id"] = "skp_333333333333".into();
+    v["root"] = "/nonexistent/autobuild-plan-root".into();
+    let gone = EvidenceStore::SHARED
+        .pending_dir(fx.state())
+        .join("skp_333333333333.json");
+    fs::write(&gone, serde_json::to_vec(&v).unwrap()).unwrap();
+    let r = fx.plan_ro(&dist_of(&new()));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert!(gone.exists(), "plan never prunes");
+    fx.up(&dist_of(&new()));
+    assert!(!gone.exists(), "apply prunes");
+}
+
+#[test]
+fn plan_personal_tree_writes_nothing() {
+    let fx = Pfx::new();
+    fx.write(P_LIVE, &customized(&old()));
+    fx.write(P_PRISTINE, &old());
+    let before = full_snapshot(fx.root(), fx.root());
+    let r = plan(&fx.personal(), &dist_of(&new()), fx.root()).unwrap();
+    assert_eq!(full_snapshot(fx.root(), fx.root()), before);
+    assert_eq!(r.layout, LayoutKind::Personal);
+    assert!(r.skills_dir.ends_with(".autobuild/skills"));
+    assert_eq!(r.tier_name, UpgradeTier::Mechanical);
+    assert_eq!(r.auto_merged_skills, vec![SKILL.to_string()]);
+    assert!(!fx.p(".autobuild/skills-upgrade").exists());
+
+    fx.write(P_LIVE, &body(&[(2, "line 2 LOCAL")]));
+    let r = plan(&fx.personal(), &dist_of(&new()), fx.root()).unwrap();
+    assert_eq!(pf(&r, SKILL, "SKILL.md").outcome, Outcome::Conflicted);
+    assert_eq!(r.tier_name, UpgradeTier::Agent);
+    assert!(!fx.p(".autobuild/skills-upgrade").exists());
+}
+
+#[test]
+fn plan_json_shape() {
+    let fx = Fx::new();
+    fx.seed(&old());
+    fx.write(LIVE, &customized(&old()));
+    let r = fx.plan_ro(&dist_of(&new()));
+    let v = serde_json::to_value(&r).unwrap();
+    let keys: BTreeSet<_> = v.as_object().unwrap().keys().cloned().collect();
+    let want: BTreeSet<String> = [
+        "ok",
+        "layout",
+        "skills_dir",
+        "root",
+        "tier",
+        "tier_name",
+        "auto_merged_skills",
+        "files",
+        "counts",
+        "warnings",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(keys, want);
+    assert_eq!(v["tier"], 1);
+    assert_eq!(v["tier_name"], "mechanical");
+    assert_eq!(v["layout"], "shared");
+    assert_eq!(v["files"][0]["outcome"], "merged");
+    assert_eq!(v["files"][0]["customization_only"], true);
+    assert!(v["files"][0].get("kind").is_none());
+}

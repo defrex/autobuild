@@ -65,12 +65,17 @@ struct Coder {
 
 impl Coder {
     fn new() -> Self {
-        let embedded = default_skill_content("coder").unwrap();
-        let lines: Vec<String> = embedded.split_inclusive('\n').map(String::from).collect();
+        Self::of(default_skill_content("coder").unwrap())
+    }
+
+    /// Any distributed file: editable lines are picked above `## Repository Customizations`, or
+    /// anywhere when the file has no such heading (a reference).
+    fn of(content: &str) -> Self {
+        let lines: Vec<String> = content.split_inclusive('\n').map(String::from).collect();
         let heading = lines
             .iter()
             .position(|l| l.starts_with("## Repository Customizations"))
-            .unwrap();
+            .unwrap_or(lines.len());
         let candidates: Vec<usize> = (6..heading)
             .filter(|&i| {
                 lines[i].trim().len() > 10 && lines.iter().filter(|l| **l == lines[i]).count() == 1
@@ -394,7 +399,9 @@ fn init_with_options_returns_install_warnings_first() {
     assert!(!outside.path().join("missing.md").exists());
 }
 
-/// Every file under `dir` (relative path → bytes), for read-only assertions.
+/// Every file under `dir` (relative path → bytes), plus every directory outside `.git`
+/// (`<path>/` → empty), for read-only assertions: a run that creates an empty artifact or
+/// evidence directory changes the snapshot.
 fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, rel: &str, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
@@ -407,6 +414,9 @@ fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                 format!("{rel}/{name}")
             };
             if entry.file_type().unwrap().is_dir() {
+                if child != ".git" && !child.starts_with(".git/") {
+                    out.insert(format!("{child}/"), Vec::new());
+                }
                 walk(&entry.path(), &child, out);
             } else {
                 out.insert(child, fs::read(entry.path()).unwrap_or_default());
@@ -1043,4 +1053,359 @@ fn shared_and_personal_evidence_stay_separate() {
         &["--json", "skills", "upgrade", "--check"],
     ));
     assert_eq!(check_after, check_before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// `ab skills upgrade --plan` (ADR 030 §2)
+// ---------------------------------------------------------------------------------------------
+
+const PLAN_KEYS: [&str; 10] = [
+    "ok",
+    "layout",
+    "skills_dir",
+    "root",
+    "tier",
+    "tier_name",
+    "auto_merged_skills",
+    "files",
+    "counts",
+    "warnings",
+];
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn plan_file(report: &serde_json::Value, skill: &str, file: &str) -> serde_json::Value {
+    report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["skill"] == skill && f["file"] == file)
+        .unwrap_or_else(|| panic!("no {skill}/{file} in {report}"))
+        .clone()
+}
+
+/// Runs `--plan` (human) and `--plan --json` from `cwd`, asserts both exit 0 and that nothing
+/// under `main_root` (and `cwd`) changed, and returns (human stdout, JSON report).
+fn plan_ro(main_root: &Path, cwd: &Path) -> (String, serde_json::Value) {
+    let before = (tree(main_root), tree(cwd));
+    let human = ab(main_root, cwd, &["skills", "upgrade", "--plan"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
+    let out = ab(main_root, cwd, &["--json", "skills", "upgrade", "--plan"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!((tree(main_root), tree(cwd)), before, "--plan wrote");
+    let report = json(&out);
+    let keys: Vec<&str> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let mut want = PLAN_KEYS.to_vec();
+    want.sort();
+    let mut keys_sorted = keys.clone();
+    keys_sorted.sort();
+    assert_eq!(keys_sorted, want);
+    assert_eq!(report["ok"], true);
+    (stdout(&human), report)
+}
+
+/// The coder's embedded SKILL.md with `text` appended under `## Repository Customizations`.
+fn with_customization(content: &str, text: &str) -> String {
+    format!("{content}{text}\n")
+}
+
+#[test]
+fn plan_classifies_every_tier_in_a_shared_repo_and_writes_nothing() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    autobuild::skills::install_default_skills(&autobuild::skills::SkillTree::shared(&root), false)
+        .unwrap();
+    let coder = Coder::new();
+    let old = coder.with(&[(coder.conflict_line, "OLD VARIANT")]);
+
+    // Tier 0.
+    let (human, v) = plan_ro(&root, &root);
+    assert_eq!(
+        (v["tier"].clone(), v["tier_name"].clone()),
+        (0.into(), "none".into())
+    );
+    assert_eq!(v["layout"], "shared");
+    assert_eq!(v["auto_merged_skills"], serde_json::json!([]));
+    assert!(
+        human.contains("All Autobuild skills are current."),
+        "{human}"
+    );
+    assert!(human.contains("tier: 0 (none)"), "{human}");
+    assert!(human.contains("plan only: nothing was written"), "{human}");
+    assert!(!root.join(".autobuild").exists());
+
+    // Tier 1: adopted (pristine == live, behind the default).
+    fs::write(root.join(PRISTINE), &old).unwrap();
+    fs::write(root.join(LIVE), &old).unwrap();
+    let (human, v) = plan_ro(&root, &root);
+    assert_eq!(plan_file(&v, "ab-coder", "SKILL.md")["outcome"], "adopted");
+    assert_eq!(
+        (v["tier"].clone(), v["tier_name"].clone()),
+        (1.into(), "mechanical".into())
+    );
+    assert_eq!(v["auto_merged_skills"], serde_json::json!([]));
+    assert!(human.contains("tier: 1 (mechanical)"), "{human}");
+
+    // Tier 1: a clean merge confined to `## Repository Customizations`.
+    fs::write(
+        root.join(LIVE),
+        with_customization(&old, "- Run the linter."),
+    )
+    .unwrap();
+    let (human, v) = plan_ro(&root, &root);
+    let f = plan_file(&v, "ab-coder", "SKILL.md");
+    assert_eq!(f["outcome"], "merged");
+    assert_eq!(f["customization_only"], true);
+    assert_eq!(f["live_path"], root.join(LIVE).display().to_string());
+    assert_eq!(
+        f["pristine_path"],
+        root.join(PRISTINE).display().to_string()
+    );
+    assert_eq!(v["tier"], 1);
+    assert_eq!(v["auto_merged_skills"], serde_json::json!(["ab-coder"]));
+    assert_eq!(v["counts"]["merged"], 1);
+    assert!(
+        human.contains("ab-coder/SKILL.md (customizations only)"),
+        "{human}"
+    );
+    assert!(human.contains("auto-merged: ab-coder"), "{human}");
+
+    // Tier 2: a clean merge over edited upstream prose.
+    fs::write(
+        root.join(LIVE),
+        coder.with(&[
+            (coder.conflict_line, "OLD VARIANT"),
+            (coder.clean_line, "LOCAL EDIT"),
+        ]),
+    )
+    .unwrap();
+    let (human, v) = plan_ro(&root, &root);
+    let f = plan_file(&v, "ab-coder", "SKILL.md");
+    assert_eq!(f["outcome"], "merged");
+    assert_eq!(f["customization_only"], false);
+    assert_eq!(
+        (v["tier"].clone(), v["tier_name"].clone()),
+        (2.into(), "agent".into())
+    );
+    assert!(
+        human.contains("ab-coder/SKILL.md (edits above ## Repository Customizations)"),
+        "{human}"
+    );
+    assert!(human.contains("tier: 2 (agent)"), "{human}");
+
+    // Tier 2: a conflict.
+    fs::write(
+        root.join(LIVE),
+        coder.with(&[(coder.conflict_line, "LOCAL")]),
+    )
+    .unwrap();
+    let (_, v) = plan_ro(&root, &root);
+    let f = plan_file(&v, "ab-coder", "SKILL.md");
+    assert_eq!(f["outcome"], "conflicted");
+    assert!(f.get("customization_only").is_none(), "{f}");
+    assert_eq!(v["tier"], 2);
+    assert!(
+        !root.join(".autobuild").exists(),
+        "no artifacts or evidence"
+    );
+
+    // Tier 2: a clean-merged reference file has no customization slot.
+    fs::write(root.join(LIVE), coder.embedded()).unwrap();
+    fs::write(root.join(PRISTINE), coder.embedded()).unwrap();
+    let rel = "ab-guide/references/cli.md";
+    let reference = Coder::of(
+        std::str::from_utf8(
+            &autobuild::skills::SkillDistribution::embedded()
+                .files("ab-guide")
+                .unwrap()["references/cli.md"],
+        )
+        .unwrap(),
+    );
+    fs::write(
+        root.join(format!(".agents/skills/.ab-pristine/{rel}")),
+        reference.with(&[(reference.conflict_line, "OLD VARIANT")]),
+    )
+    .unwrap();
+    fs::write(
+        root.join(format!(".agents/skills/{rel}")),
+        reference.with(&[
+            (reference.conflict_line, "OLD VARIANT"),
+            (reference.clean_line, "LOCAL EDIT"),
+        ]),
+    )
+    .unwrap();
+    let (human, v) = plan_ro(&root, &root);
+    let f = plan_file(&v, "ab-guide", "references/cli.md");
+    assert_eq!(f["outcome"], "merged");
+    assert_eq!(f["customization_only"], false);
+    assert_eq!(v["tier"], 2);
+    assert!(
+        human.contains("ab-guide/references/cli.md (no customization slot)"),
+        "{human}"
+    );
+
+    // The apply that follows reaches the outcomes the plan predicted.
+    let out = ab(&root, &root, &["--json", "skills", "upgrade"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let applied = json(&out);
+    for (a, p) in applied["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(v["files"].as_array().unwrap())
+    {
+        assert_eq!(
+            (&a["skill"], &a["file"], &a["outcome"]),
+            (&p["skill"], &p["file"], &p["outcome"])
+        );
+    }
+    assert_eq!(applied["counts"], v["counts"]);
+}
+
+#[test]
+fn plan_conflicts_with_check_and_ticket_body() {
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    for args in [
+        &["skills", "upgrade", "--plan", "--check"][..],
+        &["skills", "upgrade", "--check", "--plan"][..],
+        &["skills", "upgrade", "--plan", "--ticket-body"][..],
+    ] {
+        let out = ab(&root, &root, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot be used with"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+/// Personal `--plan` targets the main checkout's `.autobuild/skills` from the checkout or a
+/// build worktree and writes nothing (no `.autobuild/skills-upgrade/personal/`).
+#[test]
+fn plan_targets_the_personal_tree_and_writes_nothing() {
+    let (_tmp, root) = personal_repo();
+    let outside = TempDir::new().unwrap();
+    let wt = fs::canonicalize(outside.path()).unwrap().join("build");
+    git(
+        &root,
+        &["worktree", "add", "-q", "-b", "build", wt.to_str().unwrap()],
+    );
+    let skills_dir = root.join(".autobuild/skills");
+    let coder = Coder::new();
+    let old = coder.with(&[(coder.conflict_line, "OLD VARIANT")]);
+    fs::write(root.join(P_PRISTINE), &old).unwrap();
+
+    for cwd in [&wt, &root] {
+        let what = cwd.display().to_string();
+        fs::write(root.join(P_LIVE), with_customization(&old, "- Mine.")).unwrap();
+        let (human, v) = plan_ro(&root, cwd);
+        assert_eq!(v["layout"], "personal", "{what}");
+        assert_eq!(v["skills_dir"], skills_dir.display().to_string());
+        assert_eq!(v["tier_name"], "mechanical", "{what}");
+        assert_eq!(v["auto_merged_skills"], serde_json::json!(["ab-coder"]));
+        let f = plan_file(&v, "ab-coder", "SKILL.md");
+        assert_eq!(f["customization_only"], true);
+        assert_eq!(f["live_path"], root.join(P_LIVE).display().to_string());
+        assert!(
+            human.contains(&format!(
+                "layout: personal (skills: {})",
+                skills_dir.display()
+            )),
+            "{human}"
+        );
+
+        fs::write(
+            root.join(P_LIVE),
+            coder.with(&[
+                (coder.conflict_line, "OLD VARIANT"),
+                (coder.clean_line, "LOCAL EDIT"),
+            ]),
+        )
+        .unwrap();
+        let (_, v) = plan_ro(&root, cwd);
+        assert_eq!(v["tier"], 2, "{what}");
+        assert_eq!(
+            plan_file(&v, "ab-coder", "SKILL.md")["customization_only"],
+            false
+        );
+
+        assert!(!root.join(".autobuild/skills-upgrade").exists(), "{what}");
+        assert!(!root.join(".autobuild/artifacts").exists(), "{what}");
+        assert!(!root.join(".agents").exists(), "{what}");
+        assert!(!root.join(".claude/skills").exists(), "{what}");
+        assert_eq!(git_status(&root), "", "{what}");
+        assert_eq!(git_status(&wt), "", "{what}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_refuses_symlinked_trees_and_malformed_evidence() {
+    use std::os::unix::fs::symlink;
+    // Shared `.agents/skills` symlink.
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = TempDir::new().unwrap();
+    fs::write(root.join("autobuild.toml"), "base_branch = \"main\"\n").unwrap();
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    symlink(outside.path(), root.join(".agents/skills")).unwrap();
+    let before = tree(&root);
+    for args in [
+        &["skills", "upgrade", "--plan"][..],
+        &["--json", "skills", "upgrade", "--plan"][..],
+    ] {
+        let out = ab(&root, &root, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&out).contains("refusing to plan the skill upgrade"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(out.stdout.is_empty());
+    }
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    assert_eq!(tree(&root), before);
+
+    // Personal `.autobuild/skills` symlink.
+    let (_tmp, root) = personal_repo();
+    let outside = TempDir::new().unwrap();
+    let moved = outside.path().join("skills");
+    fs::rename(root.join(".autobuild/skills"), &moved).unwrap();
+    symlink(&moved, root.join(".autobuild/skills")).unwrap();
+    let before = (tree(&root), tree(&moved));
+    let out = ab(&root, &root, &["skills", "upgrade", "--plan"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("refusing to plan the skill upgrade"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!((tree(&root), tree(&moved)), before);
+
+    // Malformed pending record.
+    let tmp = temp_repo();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(ab(&root, &root, &["init", "--shared"]).status.success());
+    let pending = root.join(".autobuild/skills-upgrade/pending");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("skp_bad.json"), "{").unwrap();
+    let before = tree(&root);
+    let out = ab(&root, &root, &["--json", "skills", "upgrade", "--plan"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("refusing to plan the skill upgrade") && err.contains("skp_bad.json"),
+        "{err}"
+    );
+    assert_eq!(fs::read(pending.join("skp_bad.json")).unwrap(), b"{");
+    assert_eq!(tree(&root), before);
 }
