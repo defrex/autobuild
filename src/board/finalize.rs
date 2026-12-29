@@ -565,18 +565,22 @@ impl Board {
             ],
         )?;
 
-        let parent_build_id: Option<String> = tx
+        let parent: Option<(String, bool)> = tx
             .query_row(
-                "SELECT build_id FROM changes WHERE id=? AND repository_id=? AND branch=?",
+                "SELECT b.id, b.status NOT IN ('merged','aborted')
+                 FROM changes c JOIN builds b ON b.id=c.build_id
+                 WHERE c.id=? AND c.repository_id=? AND c.branch=?",
                 params![
                     change.integration_change_id,
                     change.repository_id,
                     change.target_branch
                 ],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(parent) = &parent_build_id {
+        let parent_build_id = parent.as_ref().map(|(id, _)| id);
+        let parent_active = matches!(parent, Some((_, true)));
+        if let Some((parent, true)) = &parent {
             super::require_single_change_tx(&tx, parent)?;
         }
         let ticket_state = if tx
@@ -593,7 +597,7 @@ impl Board {
             } else {
                 STEP_NOT_APPLICABLE
             };
-        let parent_state = if parent_build_id.is_some() {
+        let parent_state = if parent_active {
             STEP_PENDING
         } else {
             STEP_NOT_APPLICABLE

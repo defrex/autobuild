@@ -495,19 +495,58 @@ impl Change {
         );
         Ok(())
     }
-    pub(crate) fn safe_cleanup(&self, root: &Path) -> Result<bool> {
-        self.check_root(root)?;
+
+    /// Callers check the repository binding before teardown. Use bounded Git
+    /// so the finalizer can bound and interrupt every Git subprocess.
+    pub(crate) fn check_cleanup(&self, root: &Path, opts: git::BoundedGit<'_>) -> Result<()> {
         let path = Path::new(&self.worktree_path);
-        if !self.owns_worktree || !path.is_absolute() || path == Path::new(&self.checkout_path) {
-            return Ok(false);
+        let checkout = Path::new(&self.checkout_path);
+        ensure!(
+            self.owns_worktree && path.is_absolute() && path != root && path != checkout,
+            "protected worktree"
+        );
+        // A previous attempt may already have removed the worktree.
+        if !path.try_exists()? {
+            ensure!(!path.is_symlink(), "dangling worktree symlink");
+            return Ok(());
         }
-        Ok(!path.try_exists()?
-            || (path.canonicalize()? != root.canonicalize()?
-                && git::find_worktree_for_branch(root, &self.branch)?.is_some_and(|wt| wt == path)
-                && registered(path)?.common_dir == Path::new(&self.repository_id)))
+        let canonical = path.canonicalize()?;
+        ensure!(
+            canonical != root.canonicalize()? && canonical != checkout.canonicalize()?,
+            "protected checkout"
+        );
+        ensure!(
+            path.join(".git").is_file()
+                && git::list_worktrees_bounded(root, opts)?.iter().any(|w| {
+                    !w.bare
+                        && !w.prunable
+                        && (w.detached || w.branch.as_deref() == Some(&self.branch))
+                        && w.path.canonicalize().ok().as_ref() == Some(&canonical)
+                }),
+            "worktree binding changed"
+        );
+        ensure!(
+            git::bounded::common_dir_bounded(path, opts)? == Path::new(&self.repository_id),
+            "worktree repository changed"
+        );
+        Ok(())
     }
 }
 impl Board {
+    pub(crate) fn has_active_branch(&self, root: &Path, branch: &str) -> Result<bool> {
+        let repo = git::common_dir(root)?;
+        Ok(self
+            .conn()
+            .prepare(
+                "SELECT 1 FROM changes c JOIN builds b ON b.id=c.build_id
+             WHERE c.repository_id=? AND c.branch=? AND b.status NOT IN ('merged','aborted')",
+            )?
+            .exists(params![
+                repo.to_str().context("invalid repository path")?,
+                branch
+            ])?)
+    }
+
     pub(crate) fn job_home(&self, job: &str) -> Result<std::path::PathBuf> {
         Ok(self.conn().query_row("SELECT i.home FROM specialist_jobs j JOIN instances i ON j.instance_id=i.id WHERE j.id=? AND i.home<>''",[job],|r|r.get::<_,String>(0))?.into())
     }

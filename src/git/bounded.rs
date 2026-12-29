@@ -328,6 +328,22 @@ pub fn branch_exists_bounded(repo_root: &Path, branch: &str, opts: BoundedGit<'_
     }
 }
 
+/// Resolve a linked worktree's repository without blocking supervisor shutdown.
+pub(crate) fn common_dir_bounded(dir: &Path, opts: BoundedGit<'_>) -> Result<std::path::PathBuf> {
+    let out = checked(
+        run_git_bounded(dir, &["rev-parse", "--git-common-dir"], opts)?,
+        "rev-parse",
+    )?;
+    if !out.success() {
+        anyhow::bail!(
+            "cannot resolve repository for {}: {}",
+            dir.display(),
+            out.failure_text()
+        );
+    }
+    Ok(dir.join(out.stdout.trim_end_matches('\n')).canonicalize()?)
+}
+
 /// Bounded `git worktree list --porcelain` (capture sized for many worktrees).
 pub fn list_worktrees_bounded(
     repo_root: &Path,

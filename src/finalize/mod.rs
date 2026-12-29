@@ -724,27 +724,18 @@ impl Run<'_, '_> {
         // step pending and the next executor simply re-runs them.
         let repo_root = self.env.repo_root;
         let branch = change.branch.clone();
-        let valid = wt.is_absolute()
-            && wt != repo_root
-            && wt != Path::new(&change.checkout_path)
-            && (!wt.try_exists()?
-                || (wt.canonicalize()? != repo_root.canonicalize()?
-                    && git::list_worktrees_bounded(repo_root, opts)?
-                        .iter()
-                        .any(|w| {
-                            w.path == wt
-                                && !w.bare
-                                && !w.prunable
-                                && (w.detached || w.branch.as_deref() == Some(&branch))
-                        })));
+        let check = change.check_cleanup(repo_root, opts);
+        if self.ctx.stopped() || check.as_ref().is_err_and(git::is_git_stopped) {
+            return Ok(StepResult::Stop(RunStatus::Interrupted));
+        }
         let ops: [&dyn Fn() -> Result<()>; 2] = [
             &|| git::remove_worktree_bounded(repo_root, &wt, opts),
             &|| git::delete_branch_bounded(repo_root, &branch, opts),
         ];
-        if !valid {
-            errors.push("worktree binding changed, cleanup skipped".into());
+        if let Err(err) = &check {
+            errors.push(format!("{err:#}, cleanup skipped"));
         }
-        for op in ops.into_iter().filter(|_| valid) {
+        for op in ops.into_iter().filter(|_| check.is_ok()) {
             if self.ctx.stopped() {
                 return Ok(StepResult::Stop(RunStatus::Interrupted));
             }

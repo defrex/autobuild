@@ -554,7 +554,9 @@ impl TuiDataLoader {
                         };
 
                         if let Some(build) = resolved_build {
-                            let receipt = if let Some(rid) = build.verify_receipt_id.as_deref() {
+                            let receipt = if build.branch.is_none() {
+                                None
+                            } else if let Some(rid) = build.verify_receipt_id.as_deref() {
                                 match board.get_verify_receipt(rid)? {
                                     Some(r) => Some(r),
                                     None => {
@@ -1903,6 +1905,19 @@ mod tests {
         assert!(loaded.log_error.is_none());
         assert_eq!(loaded.log_lines.len(), 3);
         assert_eq!(loaded.log_lines[0], "==> $ cargo test");
+
+        // An existing receipt still belongs to its change after a second is added.
+        let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        board.conn().execute(
+            "INSERT INTO changes(id,build_id,name,repository_id,checkout_path,worktree_path,owns_worktree,branch,target_branch)
+             VALUES ('second',?,'second','/other/.git','/other','/other',0,'topic','main')",
+            [&b_with.id],
+        ).unwrap();
+        let multi = loader
+            .load_full(Some(&FeedLoadTarget::Channel(b_with.slug)))
+            .unwrap();
+        assert!(multi.loaded_channel_build.unwrap().branch.is_none());
+        assert!(multi.loaded_channel_receipt.is_none());
     }
 
     #[test]

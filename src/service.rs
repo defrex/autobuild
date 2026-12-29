@@ -2818,7 +2818,7 @@ impl Service {
         let mut sync_warnings = Vec::new();
         let mut start_point = None;
         if self.config.forge.is_enabled() && git::branch_exists(&self.repo_root, target)? {
-            let integration_target = board.get_active_build_by_branch(target, None)?.is_some();
+            let integration_target = board.has_active_branch(&self.repo_root, target)?;
             if !integration_target {
                 match git::sync_target_from_origin(
                     &self.repo_root,
@@ -3466,10 +3466,23 @@ impl Service {
         // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
         // `warnings` with explicit context rather than returning an ambiguous generic error.
         let mut warnings = Vec::new();
-        let (worktree_removed, branch_deleted) = if let [c] = changes.as_slice()
-            && c.owns_worktree
-            && c.safe_cleanup(&self.repo_root).unwrap_or(false)
-        {
+        let owned = changes.first().filter(|c| c.owns_worktree);
+        let safe = owned.filter(|c| {
+            match c.check_cleanup(
+                &self.repo_root,
+                git::BoundedGit::new(git::LOCAL_GIT_TIMEOUT),
+            ) {
+                Ok(()) => true,
+                Err(err) => {
+                    warnings.push(format!(
+                        "worktree and branch cleanup skipped for `{}`: {err:#}",
+                        c.worktree_path
+                    ));
+                    false
+                }
+            }
+        });
+        let (worktree_removed, branch_deleted) = if let Some(c) = safe {
             let wt_path = PathBuf::from(&c.worktree_path);
             let wt_existed = wt_path.exists();
             let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {

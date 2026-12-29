@@ -4606,3 +4606,48 @@ fn finalize_ticket_refuses_rebound_tracker_or_superseded_attempt() {
         assert_eq!(before, fs::read(state).unwrap());
     }
 }
+
+#[test]
+fn stopped_cleanup_listing_leaves_worktree_for_retry() -> anyhow::Result<()> {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::{
+        CliGate, FinalizeCtx, FinalizeEnv, FinalizePoint, RunStatus, run_finalization,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (_tmp, root) = repo_with_build("feat");
+    let d = svc(&root, "director", None);
+    commit_and_verify(&d, "feat");
+    merge_with_hooks(&root, "feat", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
+    let mut b = board(&root);
+    let wt = PathBuf::from(b.get_build_by_slug("feat")?.unwrap().worktree_path.unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut ctx = FinalizeCtx::cli(&CliGate);
+    ctx.stop = Some(stop.clone());
+    ctx.hooks = Some(Arc::new(move |point| {
+        if *point == FinalizePoint::BeforeDestructiveGit(FinalizeStep::Cleanup) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    let config = autobuild::config::Config::load(&root)?;
+    let out = run_finalization(
+        &mut b,
+        FinalizeEnv {
+            repo_root: &root,
+            config: &config,
+        },
+        "feat",
+        &ctx,
+    )?;
+    assert_eq!(out.status, RunStatus::Interrupted);
+    assert_eq!(journal(&root, "feat").cleanup_state, "pending");
+    assert!(wt.exists());
+    d.merge_complete("feat", true)?;
+    assert!(!wt.exists());
+    assert!(journal(&root, "feat").is_complete());
+    Ok(())
+}

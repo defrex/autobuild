@@ -4766,6 +4766,8 @@ fn build_header_line_1(
         spans
     };
 
+    let branch = build.branch.as_deref().unwrap_or("—");
+    let target = build.target_branch.as_deref().unwrap_or("—");
     let make_left = |branch: String, target: String| -> Vec<Span<'static>> {
         vec![
             Span::styled(
@@ -4782,10 +4784,7 @@ fn build_header_line_1(
     // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
     if pr.is_some() {
         let (mut tier0, link) = make_ticket_prefix(true);
-        tier0.extend(make_left(
-            build.branch.clone().unwrap_or_default(),
-            build.target_branch.clone().unwrap_or_default(),
-        ));
+        tier0.extend(make_left(branch.to_owned(), target.to_owned()));
         tier0.extend(with_pr(make_right(true, false)));
         let line0 = Line::from(tier0);
         if line0.width() <= max_width {
@@ -4795,10 +4794,7 @@ fn build_header_line_1(
 
     // Tier 1: Full issue + branch -> target + labeled stage & turns
     let (mut tier1, link1) = make_ticket_prefix(true);
-    tier1.extend(make_left(
-        build.branch.clone().unwrap_or_default(),
-        build.target_branch.clone().unwrap_or_default(),
-    ));
+    tier1.extend(make_left(branch.to_owned(), target.to_owned()));
     tier1.extend(make_right(true, false));
     let line1 = Line::from(tier1);
     if line1.width() <= max_width {
@@ -4807,10 +4803,7 @@ fn build_header_line_1(
 
     // Tier 2: Drop word labels ("ticket: " / "stage: " / "turns: ") first
     let (mut tier2, link2) = make_ticket_prefix(false);
-    tier2.extend(make_left(
-        build.branch.clone().unwrap_or_default(),
-        build.target_branch.clone().unwrap_or_default(),
-    ));
+    tier2.extend(make_left(branch.to_owned(), target.to_owned()));
     tier2.extend(make_right(false, false));
     let line2 = Line::from(tier2);
     if line2.width() <= max_width {
@@ -4839,24 +4832,24 @@ fn build_header_line_1(
     };
 
     let mut branch_spans = Vec::new();
-    let target_w = display_width(build.target_branch.as_deref().unwrap_or("—"));
+    let target_w = display_width(target);
     let arrow_w = display_width(" → ");
     if left_budget >= target_w + arrow_w + 4 {
         let branch_budget = left_budget - target_w - arrow_w;
         branch_spans.extend(make_left(
-            truncate_display_width(build.branch.as_deref().unwrap_or("—"), branch_budget),
-            build.target_branch.clone().unwrap_or_default(),
+            truncate_display_width(branch, branch_budget),
+            target.to_owned(),
         ));
     } else if left_budget >= arrow_w + 6 {
         let target_budget = ((left_budget - arrow_w) / 3).max(4);
         let branch_budget = left_budget.saturating_sub(arrow_w + target_budget).max(2);
         branch_spans.extend(make_left(
-            truncate_display_width(build.branch.as_deref().unwrap_or("—"), branch_budget),
-            truncate_display_width(build.target_branch.as_deref().unwrap_or("—"), target_budget),
+            truncate_display_width(branch, branch_budget),
+            truncate_display_width(target, target_budget),
         ));
     } else if left_budget >= 4 {
         branch_spans.push(Span::styled(
-            truncate_display_width(build.branch.as_deref().unwrap_or("—"), left_budget),
+            truncate_display_width(branch, left_budget),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -6024,6 +6017,14 @@ mod tests {
             rendered.contains("ending_marker_xyz"),
             "follow_bottom clipped the tail of the final wrapped block:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn unresolved_build_header_marks_both_missing_refs() {
+        let mut b = sample_build("feat", "active", "coding", None, None, "none");
+        b.branch = None;
+        b.target_branch = None;
+        assert!(line_text(&build_header_line_1(&b, 120).0).contains("— → —"));
     }
 
     #[test]
