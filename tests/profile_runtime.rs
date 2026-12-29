@@ -1538,7 +1538,16 @@ project_lead = "shop-lead"
     let ctx = RuntimeContext::profile(&path).unwrap();
     let trackers = &ctx.current().trackers;
     assert_eq!(trackers["api"].source_id(), trackers["web"].source_id());
-    assert_eq!(trackers["api"].project_lead.as_deref(), Some("shop-lead"));
+    assert_eq!(
+        ctx.current()
+            .tracker_config("api")
+            .unwrap()
+            .1
+            .tickets
+            .project_lead
+            .as_deref(),
+        Some("shop-lead")
+    );
 }
 
 #[test]
