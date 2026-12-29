@@ -1,6 +1,6 @@
 # ADR 021: Update Alerts, Agent-Led Upgrades, and Self-Restart
 
-- **Status:** Decided
+- **Status:** Decided (amended by [ADR 030](030-tiered-deterministic-upgrades.md))
 - **Date:** 2026-12-09
 - **Hat:** Product
 

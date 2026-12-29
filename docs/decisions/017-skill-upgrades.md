@@ -1,6 +1,6 @@
 # ADR 017: Skill Upgrades with a Pristine Baseline and Three-Way Merge
 
-- **Status:** Decided
+- **Status:** Decided (amended by [ADR 023](023-personal-by-default.md), [ADR 026](026-ticket-authoring-and-external-skill-discovery.md), and [ADR 030](030-tiered-deterministic-upgrades.md))
 - **Date:** 2026-12-06
 - **Hat:** Product
 
