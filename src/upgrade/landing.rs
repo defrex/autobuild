@@ -550,7 +550,13 @@ impl Landing<'_> {
     }
     fn complete(&mut self, p: &mut Pr, changed: bool) -> Result<Outcome> {
         if changed {
-            return self.escalate(p, "PR merged at an unexpected revision or destination");
+            // Record an observed external landing without authorizing sync or restart.
+            let notice = Notice::Quiet(format!(
+                "Merged {} externally at a different head or destination. Check the landing manually.",
+                label(p)
+            ));
+            self.advance(p, "merged", Some(notice))?;
+            return Ok(Outcome::ManualRequired);
         }
         let n = Notice::Quiet(format!("Merged {}", label(p)));
         if p.pm.is_some() {

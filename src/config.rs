@@ -1861,9 +1861,8 @@ fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
     )
 }
 
-/// Validates `.autobuild/local.toml` bytes on their own (parse, allowlist, types), independently
-/// of the primary, reporting every disallowed key at once. Primary-only keys are told to move to
-/// `primary_label`. Used by `ab doctor`.
+/// Validate the local layer for `ab doctor`. Versioned checkouts use the primary roster
+/// and its migration marker to determine which launch settings may be overridden.
 pub(crate) fn check_local_layer(
     bytes: &[u8],
     primary_label: &str,
