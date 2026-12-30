@@ -7637,6 +7637,10 @@ fn dismiss_failed_checkout_start_preserves_files_and_unlocks_ticket() -> anyhow:
         "{hint}"
     );
     let inspect = ["build", "pending-start", "stuck"];
+    // Admission persists a Board identity even for later unmanaged CLI calls.
+    let mut context = autobuild::context::RuntimeContext::legacy_for_up(root)?;
+    let _admission = context.admit(&[])?;
+    let child = context.identity.child(root.into(), Some("default".into()));
     let text = run(&inspect, true);
     assert!(text.contains("cleanup_failed") && !text.contains("secret-stderr"));
     let json = run(&["--json", "build", "pending-start", "stuck"], true);
@@ -7654,6 +7658,15 @@ fn dismiss_failed_checkout_start_preserves_files_and_unlocks_ticket() -> anyhow:
         "--json",
     ];
     for args in [&inspect[..], &dismiss[..]] {
+        let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+        child.apply(&mut cmd);
+        let out = cmd.env("AB_ACTOR", "user").args(args).output()?;
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains("permission denied"),
+            "{out:?}"
+        );
         for (key, value) in [
             ("AB_ACTOR", "lead:other"),
             ("AB_HOOK", "setup"),

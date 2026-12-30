@@ -57,6 +57,7 @@ pub struct Service {
     identity: Option<crate::context::Identity>,
     managed_role: Option<String>,
     hook: bool,
+    managed_context: bool,
     interactive_holder: Option<String>,
     pub repo_root: PathBuf,
     pub config: Config,
@@ -855,7 +856,8 @@ impl Service {
     }
 
     fn from_env_with_actor(cwd: &Path, resolve: impl FnOnce() -> Result<String>) -> Result<Self> {
-        let (repo_root, context) = if crate::context::managed() {
+        let managed_context = crate::context::managed();
+        let (repo_root, context) = if managed_context {
             crate::context::RuntimeContext::managed_checkout(cwd, None)?
         } else {
             let root = git::resolve_main_repo_root(cwd)?;
@@ -885,6 +887,7 @@ impl Service {
             actor,
             build_context,
             turn_id: env_nonempty("AB_TURN_ID"),
+            managed_context,
             hook: std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE"),
             briefing_channel: "general".into(),
@@ -937,6 +940,7 @@ impl Service {
             actor,
             build_context: None,
             turn_id: env_nonempty("AB_TURN_ID"),
+            managed_context: crate::context::managed(),
             hook: std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE"),
             interactive_holder: None,
@@ -974,6 +978,7 @@ impl Service {
             actor,
             build_context,
             turn_id: env_nonempty("AB_TURN_ID").filter(|_| local),
+            managed_context: local && crate::context::managed(),
             hook: local && std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE").filter(|_| local),
             briefing_channel: "general".into(),

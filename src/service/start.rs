@@ -268,7 +268,11 @@ pub(super) fn lock(board: &Board, attempt: &str) -> Result<WorktreeLock> {
 impl Service {
     fn start_owner(&self, board: &Board) -> Result<Option<String>> {
         ensure!(!self.hook, "permission denied: hook");
-        if self.human() && self.identity.is_none() {
+        ensure!(
+            !self.profile_tracker(),
+            "start recovery requires a checkout"
+        );
+        if self.human() && !self.managed_context {
             return Ok(None);
         }
         let i = self.verified_instance_on(board)?;
