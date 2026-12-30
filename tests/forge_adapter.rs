@@ -4651,3 +4651,37 @@ fn stopped_cleanup_listing_leaves_worktree_for_retry() -> anyhow::Result<()> {
     assert!(journal(&root, "feat").is_complete());
     Ok(())
 }
+
+#[test]
+fn pending_change_blocks_writer_admission_launch_and_finalization() -> anyhow::Result<()> {
+    use autobuild::board::{finalize::FinalizeCommit, lifecycle::LaunchRefusal};
+    let (_tmp, root) = repo_with_build("feat");
+    let mut b = board(&root);
+    let id = b.get_build_by_slug("feat")?.unwrap().id;
+    // Simulate a stale queued launch racing a new reservation. Normal admission
+    // prevents this combination, but launch must independently refuse it.
+    let job = b.enqueue_specialist_job(&id, "coder", None, "work", true, false)?;
+    b.conn().execute("INSERT INTO change_intents(attempt,token,build_id,name,repository_id,branch,physical_path,request,phase)
+        VALUES('attempt','token',?,'extra','repo','branch','path','{}','reserved')",[&id])?;
+    assert_eq!(
+        launch_coder(&root, "feat", &job.id, "trn_pending"),
+        Err(LaunchRefusal::WriteLeaseBusy)
+    );
+    assert!(b.get_turn_run("trn_pending")?.is_none());
+    assert!(
+        b.enqueue_specialist_job(&id, "coder", None, "more", true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("pending worktree")
+    );
+    b.enqueue_specialist_job(&id, "tester", None, "inspect", false, false)?;
+    let commit = FinalizeCommit::local_merge(&id, "director", "sha");
+    assert!(
+        b.commit_build_finalization(None, &commit)
+            .unwrap_err()
+            .to_string()
+            .contains("pending worktree")
+    );
+    assert!(b.get_build_finalization(&id)?.is_none());
+    Ok(())
+}

@@ -1196,3 +1196,112 @@ fn coordination_only_parent_does_not_select_child_targets() -> anyhow::Result<()
     assert!(board.list_changes(&started.build.id)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn interactive_worktree_grants_and_commit_lease_are_checked() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let (tmp, s) = setup();
+    let root = tmp.path();
+    let mut ctx = autobuild::context::RuntimeContext::legacy(root)?;
+    let _admission = ctx.admit(&[])?;
+    let mut board = s.open_board()?;
+    let build = board.create_build_with_owner(
+        "active",
+        None,
+        "main",
+        "ab/active",
+        "/tmp/active",
+        None,
+        10,
+        Some("shop-lead"),
+        None,
+    )?;
+    let holder = format!("{:x}", Sha256::digest(b"session"));
+    let lease = "shop-lead:interactive";
+    assert!(board.acquire_lease(lease, &holder, 60)?);
+    let run = |token: &str, name: &str| {
+        let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+        autobuild::context::legacy_child(&mut cmd, root, root)?;
+        Ok::<_, anyhow::Error>(
+            cmd.env("AB_ACTOR", "shop-lead")
+                .env("AB_ROLE", "shop-lead")
+                .env("AB_INTERACTIVE_TOKEN", token)
+                .args([
+                    "worktree", "create", name, "--build", "active", "--target", "main",
+                ])
+                .output()?,
+        )
+    };
+    assert!(!run("wrong", "bad")?.status.success());
+    fs::write(
+        root.join("autobuild.toml"),
+        checkout_config().replace("\"builds\", \"merge\"", "\"merge\""),
+    )?;
+    let out = run("session", "bad")?;
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("builds required"),
+        "{out:?}"
+    );
+    fs::write(root.join("autobuild.toml"), checkout_config())?;
+    let out = run("session", "valid")?;
+    assert!(out.status.success(), "{out:?}");
+    board.conn().execute_batch("CREATE TRIGGER expire_session AFTER UPDATE OF phase ON change_intents
+        WHEN NEW.phase='setup_done' BEGIN UPDATE leases SET expires_at='2000' WHERE resource='shop-lead:interactive'; END;")?;
+    let out = run("session", "late")?;
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("invalid interactive session"),
+        "{out:?}"
+    );
+    assert!(board.get_change(&build.id, "late")?.is_none());
+    assert!(
+        board
+            .conn()
+            .prepare("SELECT 1 FROM change_intents WHERE name='late' AND phase='setup_done'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn worktree_project_lead_needs_assignment_and_turn_grant() -> anyhow::Result<()> {
+    let (tmp, s) = setup();
+    let mut b = s.open_board()?;
+    b.create_build_with_owner(
+        "active",
+        None,
+        "main",
+        "ab/active",
+        "/tmp/active",
+        None,
+        10,
+        Some("shop-lead"),
+        None,
+    )?;
+    for (actor, grants, allowed) in [
+        ("docs-lead", r#"["*"]"#, false),
+        ("shop-lead", "[]", false),
+        ("shop-lead", r#"["builds"]"#, true),
+    ] {
+        let turn = b.start_turn_run(None, actor, None, "sh:true", None, None)?;
+        b.conn().execute("INSERT INTO turn_bindings(turn_id,home,requested,initial,grants) VALUES(?1,?2,?2,0,?3)",
+            rusqlite::params![turn.id,tmp.path().to_str(),grants])?;
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+            .env("AB_ACTOR", actor)
+            .env("AB_ROLE", actor)
+            .env("AB_TURN_ID", &turn.id)
+            .args([
+                "worktree", "create", "extra", "--build", "active", "--target", "main",
+            ])
+            .output()?;
+        assert_eq!(out.status.success(), allowed, "{out:?}");
+        if !allowed {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("permission denied"),
+                "{out:?}"
+            );
+        }
+        b.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    }
+    Ok(())
+}

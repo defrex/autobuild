@@ -2005,3 +2005,40 @@ fn profile_worktree_requires_the_named_change_schema() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("up to upgrade this Board"));
 }
+
+#[test]
+fn profile_hook_can_inspect_but_cannot_mutate_worktrees() {
+    let (tmp, slug) = shop();
+    let root = tmp.path();
+    let file = root.join("profile.toml");
+    let mut config = fs::read_to_string(&file).unwrap();
+    config.push_str("\n[inline.hooks.check]\nevents=['message.general']\ncommand='true'\n");
+    fs::write(&file, config).unwrap();
+    let mut ctx = RuntimeContext::profile(&file).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    let hook = ctx.hook_child("check").unwrap();
+    let cmd = |args: &[&str]| {
+        let mut c = ab(root);
+        hook.apply(&mut c);
+        c.env("AB_HOOK", "check")
+            .env("XDG_STATE_HOME", root.join("xdg"));
+        if args[0] != "dismiss" {
+            c.args(["--repo", "api"]);
+        }
+        c.arg("worktree").args(args).args(["--build", &slug]);
+        c
+    };
+    ok(&mut cmd(&["list"]));
+    for args in [
+        &["create", "bad"][..],
+        &["register", "bad", "--path", "api"],
+        &["dismiss", "bad", "--attempt", "stale"],
+    ] {
+        let out = cmd(args).output().unwrap();
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("permission denied: hook"),
+            "{out:?}"
+        );
+    }
+}

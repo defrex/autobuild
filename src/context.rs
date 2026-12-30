@@ -499,21 +499,9 @@ impl RuntimeContext {
                         &home,
                         Some(&slug),
                     )?;
-                    let default = id.checkouts.get("default");
-                    let registered_path:Option<String> = db.query_row(
-                        "SELECT worktree_path FROM build_compat WHERE slug=? AND repository_id=?",
-                        rusqlite::params![slug,default.and_then(|b|b.common_dir.to_str())],
-                        |row|row.get(0),
-                    ).optional()?;
-                    let expected = id.legacy.is_some()
-                        && registered_path
-                            .and_then(|path| fs::canonicalize(path).ok())
-                            .as_ref()
-                            == Some(&home);
-                    ensure!(
-                        inside && bound == expected,
-                        "conflicting Lead home or checkout binding"
-                    );
+                    ensure!(inside, "conflicting Lead home or checkout binding");
+                    // The pinned launch home stays fixed while the change count can
+                    // cross the single-change compatibility boundary in either direction.
                     if !bound {
                         ensure!(!checkout && repo.is_none(), "unbound Lead");
                         ensure!(
@@ -522,9 +510,32 @@ impl RuntimeContext {
                         );
                         return Ok(());
                     }
+                    let default = id
+                        .checkouts
+                        .get("default")
+                        .context("missing default checkout")?;
+                    ensure!(
+                        id.legacy.is_some(),
+                        "conflicting Lead home or checkout binding"
+                    );
+                    let mut paths = db.prepare(
+                        "SELECT c.worktree_path FROM changes c JOIN builds b ON b.id=c.build_id
+                             WHERE b.slug=? AND c.repository_id=?",
+                    )?;
+                    let mut registered = false;
+                    for path in paths.query_map(
+                        rusqlite::params![slug, default.common_dir.to_str()],
+                        |row| row.get::<_, String>(0),
+                    )? {
+                        if fs::canonicalize(path?).ok().as_ref() == Some(&home) {
+                            registered = true;
+                            break;
+                        }
+                    }
+                    ensure!(registered, "conflicting Lead home or checkout binding");
                     ensure!(
                         field("AB_REPO")? == "default"
-                            && Some(&board::changes::registered(&home)?) == default,
+                            && &board::changes::registered(&home)? == default,
                         "invalid Lead checkout"
                     );
                 }

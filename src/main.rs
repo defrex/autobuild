@@ -4157,7 +4157,7 @@ fn render_worktrees(value: serde_json::Value, json: bool) -> Result<()> {
     }
     if let Some(warnings) = value["warnings"].as_array() {
         for w in warnings {
-            eprintln!("warning: {w}")
+            eprintln!("warning: {}", w.as_str().unwrap_or("unknown warning"))
         }
     }
     Ok(())

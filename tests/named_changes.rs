@@ -338,5 +338,59 @@ fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Resu
             .to_string()
             .contains("ab_change_writer_v4")
     );
+    // Replay the v3 migrator's guard removal and channel backfill. Even a
+    // zero-row backfill must fail at prepare time and roll back the DDL.
+    {
+        let tx = old.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER guard_build_channels_INSERT; DROP TRIGGER guard_builds_INSERT;",
+        )?;
+        let err = tx
+            .execute_batch(
+                "INSERT INTO build_channels SELECT build_id,id FROM channels
+          WHERE kind='build' AND build_id IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM build_channels WHERE build_id=channels.build_id);",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("ab_change_writer_v4"), "{err}");
+    }
+    assert_eq!(old.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('guard_builds_INSERT','guard_build_channels_INSERT')",[],|r|r.get::<_,i64>(0))?,2);
+    Ok(())
+}
+
+#[test]
+fn incomplete_finalization_blocks_reuse_until_settled() -> anyhow::Result<()> {
+    use autobuild::board::finalize::FinalizeCommit;
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let binding = checkout(&home.join("repo"));
+    let mut board = Board::open_and_init(&home.join("board.db"))?;
+    let old = board.create_build_with_changes(coord("old", home), &[change("first", &binding)])?;
+    let next = board.create_build_with_changes(coord("next", home), &[])?;
+    board.commit_build_finalization(
+        None,
+        &FinalizeCommit::local_merge(&old.id, "director", "sha"),
+    )?;
+    assert!(
+        board
+            .get_build_finalization(&old.id)?
+            .unwrap()
+            .completed_at
+            .is_none()
+    );
+    assert!(
+        board
+            .add_change(&next.id, change("second", &binding))
+            .unwrap_err()
+            .to_string()
+            .contains("already taken")
+    );
+    assert_eq!(
+        board
+            .conn()
+            .execute("UPDATE build_finalizations SET completed_at='done'", [])?,
+        1
+    );
+    board.add_change(&next.id, change("second", &binding))?;
     Ok(())
 }

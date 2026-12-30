@@ -21,6 +21,7 @@ struct Session<'a> {
     actor: &'a str,
     repos: &'a BTreeMap<String, CheckoutBinding>,
     config: &'a Config,
+    service: Option<&'a Service>,
 }
 pub fn checkout(svc: &Service, key: Option<&str>, cmd: WorktreeCmd) -> Result<Value> {
     svc.check_message_identity()?;
@@ -29,6 +30,7 @@ pub fn checkout(svc: &Service, key: Option<&str>, cmd: WorktreeCmd) -> Result<Va
         actor: &svc.actor,
         repos: &repos,
         config: &svc.config,
+        service: Some(svc),
     }
     .run(&mut svc.open_board()?, key, cmd)
 }
@@ -57,6 +59,7 @@ pub fn profile(
         actor,
         repos: &ctx.identity.checkouts,
         config: &config,
+        service: None,
     }
     .run(&mut ctx.open_existing()?, key, cmd)
 }
@@ -78,7 +81,17 @@ fn select<'a>(
 impl Session<'_> {
     fn authorize(&self, db: &Connection, b: &Build, dismiss: bool) -> Result<()> {
         let turn = env_nonempty("AB_TURN_ID");
-        if self.actor == "user" && turn.is_none() && env_nonempty("AB_ROLE").is_none() {
+        let interactive = std::env::var_os("AB_INTERACTIVE_TOKEN").is_some();
+        ensure!(
+            std::env::var_os("AB_HOOK").is_none(),
+            "permission denied: hook"
+        );
+        if self.actor == "user"
+            && !crate::context::managed()
+            && !interactive
+            && turn.is_none()
+            && env_nonempty("AB_ROLE").is_none()
+        {
             return Ok(());
         }
         let i = crate::board::instances::lookup(db, self.actor)?
@@ -92,9 +105,30 @@ impl Session<'_> {
             && db
                 .prepare("SELECT 1 FROM builds WHERE id=? AND lead_instance_id=?")?
                 .exists(params![b.id, i.id])?;
-        let owner = i.kind == "director" && i.id == b.project_lead_instance_id;
+        let owner = i.kind == "director"
+            && db
+                .prepare("SELECT 1 FROM builds WHERE id=? AND project_lead_instance_id=?")?
+                .exists(params![b.id, i.id])?;
         ensure!(lead || owner, "permission denied: assigned Lead required");
-        if let Some(t) = turn {
+        if interactive {
+            let token =
+                env_nonempty("AB_INTERACTIVE_TOKEN").context("missing interactive token")?;
+            ensure!(
+                owner
+                    && turn.is_none()
+                    && env_nonempty("AB_ROLE").as_ref() == Some(&i.role)
+                    && db
+                        .prepare(
+                            "SELECT 1 FROM leases WHERE resource=? AND holder=? AND expires_at>?"
+                        )?
+                        .exists(params![
+                            format!("{}:interactive", i.id),
+                            crate::runner::interactive_holder(&token),
+                            crate::board::now_rfc3339()
+                        ])?,
+                "permission denied: invalid interactive session"
+            );
+        } else if let Some(t) = turn {
             ensure!(db.prepare("SELECT 1 FROM turn_runs WHERE id=? AND actor=? AND instance_id=? AND ended_at IS NULL AND build_id IS ?")?.exists(params![t,self.actor,i.id,i.build_id])?,"stale turn");
             if owner && self.config.roster.is_some() {
                 ensure!(db.prepare("SELECT 1 FROM turn_bindings,json_each(grants) WHERE turn_id=? AND value IN ('builds','*')")?.exists([t])?,"permission denied: builds grant required");
@@ -272,7 +306,10 @@ impl Session<'_> {
             );
             (path.clone(), branch, path)
         } else {
-            let dir = config::isolated_worktrees_root(root, &config::state_home()?);
+            let dir = match self.service {
+                Some(svc) => svc.build_worktrees_root()?,
+                None => config::isolated_worktrees_root(root, &config::state_home()?),
+            };
             let leaf = format!("{}-{name}", b.slug);
             let path = path.unwrap_or_else(|| dir.join(&leaf));
             let physical_root = destination(&dir)?;
