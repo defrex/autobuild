@@ -439,7 +439,7 @@ impl Run<'_, '_> {
         }
         let opts = git::BoundedGit::new(CLEANUP_GIT_TIMEOUT).with_stop(self.ctx.stop.as_deref());
         let cleanup = (|| -> Result<()> {
-            check_removal(self.board, c, root, opts)?;
+            check_removal(self.board, c, root, opts).context("cleanup skipped")?;
             let existed = path.exists();
             git::remove_worktree_bounded(root, path, opts)?;
             result.removed = existed;
