@@ -27,7 +27,9 @@ CREATE TRIGGER IF NOT EXISTS instance_job AFTER INSERT ON specialist_jobs BEGIN
    WHEN NEW.launch_home IS NULL AND NEW.change_id IS NULL AND NEW.write_access
    THEN (SELECT change_id FROM build_compat WHERE id=NEW.build_id)
    ELSE NEW.change_id END WHERE id=NEW.id;
- UPDATE specialist_jobs SET instance_id=CASE WHEN NEW.retry_of_job_id IS NULL
+ -- A restored job can already name its turn at insertion. Route it through
+ -- the same linkage check as a queued job starting a new turn.
+ UPDATE specialist_jobs SET turn_id=NEW.turn_id, instance_id=CASE WHEN NEW.retry_of_job_id IS NULL
  THEN NEW.role||':'||NEW.id ELSE (SELECT instance_id FROM specialist_jobs
  WHERE id=NEW.retry_of_job_id AND role=NEW.role AND build_id=NEW.build_id
  AND change_id IS (SELECT change_id FROM specialist_jobs WHERE id=NEW.id)
@@ -45,7 +47,13 @@ CREATE TRIGGER instance_job_fixed BEFORE UPDATE ON specialist_jobs WHEN
 BEGIN SELECT RAISE(ABORT,'cannot rebind specialist'); END;
 CREATE TRIGGER IF NOT EXISTS instance_job_turn AFTER UPDATE OF turn_id ON specialist_jobs
 WHEN NEW.turn_id IS NOT NULL BEGIN
- UPDATE turn_runs SET instance_id=NEW.instance_id WHERE id=NEW.turn_id;
+ UPDATE turn_runs SET instance_id=NEW.instance_id
+ WHERE id=NEW.turn_id AND instance_id IS NULL AND build_id=NEW.build_id
+ AND actor=NEW.role||':'||(SELECT slug FROM builds WHERE id=NEW.build_id);
+ SELECT RAISE(ABORT,'mismatched specialist turn') WHERE NOT EXISTS(
+ SELECT 1 FROM turn_runs t JOIN builds b ON b.id=t.build_id
+ WHERE t.id=NEW.turn_id AND t.instance_id=NEW.instance_id
+ AND t.build_id=NEW.build_id AND t.actor=NEW.role||':'||b.slug);
 END;
 DROP TRIGGER IF EXISTS instance_chat;
 -- Home and ownership are part of session identity. Legacy checkout homes
