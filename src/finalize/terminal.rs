@@ -551,7 +551,7 @@ pub(super) fn cleanup_lock(
         board.path().parent().context("missing state directory")?,
         key.as_deref(),
         legacy,
-        std::time::Duration::ZERO,
+        crate::worktree_lock::FORK_WINDOW_GRACE,
     )
 }
 
@@ -586,4 +586,32 @@ pub(super) fn check_removal(
         );
     }
     c.check_cleanup(root, opts)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cleanup_lock_waits_for_fork_window_before_deferring() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut board = Board::open_and_init(&root.join("board.db"))?;
+    let build = board.create_build(
+        "pair",
+        None,
+        "main",
+        "ab/pair",
+        root.to_str().unwrap(),
+        None,
+        10,
+    )?;
+    let change = board.single_change(&build.id)?;
+    let legacy = Some((root, "pair"));
+
+    // Keep the shared slug locked through the entire grace to avoid racing a timed release.
+    let held = WorktreeLock::try_acquire(root, "pair")?.unwrap();
+    let start = std::time::Instant::now();
+    assert!(cleanup_lock(&board, &change, legacy)?.is_none());
+    assert!(start.elapsed() >= crate::worktree_lock::FORK_WINDOW_GRACE);
+    drop(held);
+    assert!(cleanup_lock(&board, &change, legacy)?.is_some());
+    Ok(())
 }
