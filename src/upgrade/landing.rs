@@ -189,24 +189,46 @@ impl Landing<'_> {
     fn client(&self) -> Result<ForgeAdapterClient> {
         Ok(ForgeAdapterClient::for_config(self.root, self.config)?.with_stop(self.stop.clone()))
     }
+    fn policy_notice(&self, notice: Option<Notice>) -> Option<Notice> {
+        match notice {
+            Some(Notice::General(body)) if self.config.forge.merge_policy == "human" => {
+                Some(Notice::Quiet(body))
+            }
+            other => other,
+        }
+    }
     fn advance(&mut self, p: &mut Pr, status: &str, n: Option<Notice>) -> Result<()> {
         self.guard()?;
+        let n = self.policy_notice(n);
         let from = std::mem::replace(&mut p.status, status.into());
         if let Some(b) = self.board.as_deref_mut() {
-            done(b.advance_upgrade(self.holder, &from, p, n)?)?;
+            done(b.advance_upgrade(
+                self.holder,
+                &from,
+                p,
+                n,
+                self.config.tickets.project_lead.as_deref(),
+            )?)?;
         }
         p.revision += 1;
         Ok(())
     }
     pub fn record(&mut self, p: &Pr, n: Option<Notice>) -> Result<()> {
         self.guard()?;
+        let n = self.policy_notice(n);
         if let Some(b) = self.board.as_deref_mut() {
             let key = if p.pm.is_some() {
                 format!("pin:{}:{}", p.version, p.fingerprint)
             } else {
                 p.fingerprint.clone()
             };
-            done(b.record_landing(self.holder, &key, &p.version, n)?)?;
+            done(b.record_landing(
+                self.holder,
+                &key,
+                &p.version,
+                n,
+                self.config.tickets.project_lead.as_deref(),
+            )?)?;
         }
         Ok(())
     }
@@ -801,4 +823,59 @@ pub fn target_manifest(dir: &Path, v: &str) -> Result<bool> {
             .as_str()
             .is_some_and(|spec| spec.strip_prefix(['^', '~']).unwrap_or(spec) == v)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landing_policy_quiets_human_fyi_but_preserves_escalations() -> Result<()> {
+        for policy in ["human", "director"] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let lock = lock(root, Duration::ZERO)?.unwrap();
+            let mut board = Board::open_and_init(&root.join("board.db"))?;
+            board.seed_reactive("helper");
+            let mut config = Config::default();
+            config.forge.merge_policy = policy.into();
+            let mut p = Pr {
+                kind: "skills_only".into(),
+                status: "opening".into(),
+                auto_merged_skills: vec!["@helper".into()],
+                pr_number: Some(1),
+                pr_url: Some("https://example.org/pull/1".into()),
+                ..Default::default()
+            };
+            p.id = done(board.reserve_upgrade(None, &p)?)?;
+            let mut landing = Landing {
+                route: crate::upgrade::EscalationRoute::Intake,
+                escalation_reason: None,
+                shared: true,
+                root,
+                board: Some(&mut board),
+                config: &config,
+                holder: None,
+                stop: Arc::default(),
+                lock: &lock,
+            };
+            landing.notify(&mut p, false)?;
+            landing.notify(&mut p, false)?;
+            let b = landing.board.as_deref().unwrap();
+            let msgs = b.read_messages(Some("general"), None, None, 10)?;
+            assert_eq!(msgs.len(), 1);
+            assert!(msgs[0].body.contains("FYI auto-merged skills: @helper"));
+            assert_eq!(msgs[0].body.contains("NEEDS YOUR INPUT"), policy == "human");
+            assert_eq!(
+                b.list_pending_wakes(None)?.len(),
+                usize::from(policy == "director")
+            );
+            landing.escalate(&mut p, "failed")?;
+            assert_eq!(
+                board.list_pending_wakes(Some("director"))?.len(),
+                1 + usize::from(policy == "director")
+            );
+        }
+        Ok(())
+    }
 }

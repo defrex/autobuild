@@ -572,12 +572,20 @@ impl Board {
         }
 
         let direct = commit.approval != ApprovalContext::default();
+        // A completion can learn the number before the first PR observation.
+        // Only a URL-only link permits this, and a recognizable URL must agree.
+        let number_matches = match (change.pr_number, commit.pr_number) {
+            (None, Some(n)) => change.pr_url.as_deref().is_some_and(|url| {
+                crate::forge::parse_pr_number(url).is_none_or(|linked| linked == n)
+            }),
+            (stored, supplied) => stored == supplied,
+        };
         let queued = if !direct
             && commit.pr_backed
             && commit.sha_kind != ShaKind::Forced
             && commit.approved_sha.is_some()
             && commit.approved_sha == change.merge_approved_sha
-            && commit.pr_number == change.pr_number
+            && number_matches
         {
             super::forge::queued_for_change(&tx, &change)?
         } else {

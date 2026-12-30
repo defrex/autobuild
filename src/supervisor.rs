@@ -1641,12 +1641,12 @@ impl Supervisor {
         }
         if let Some(ctx) = &mut self.profile {
             let mut board = ctx.open_existing()?;
-            match ctx.reload() {
+            match ctx.reload_candidate() {
                 Err(e) => self
                     .log_sink
                     .log(format!("[ab up] keeping previous profile: {e:#}")),
-                Ok(true) => {
-                    let p = ctx.current();
+                Ok(Some(candidate)) => {
+                    let p = candidate.current();
                     if self.fenced.load(Ordering::SeqCst) {
                         self.stop_ticket_watch();
                         self.stop_forge_watch();
@@ -1656,23 +1656,25 @@ impl Supervisor {
                     board
                         .conn()
                         .commit_hook(Some(move || fence.load(Ordering::SeqCst)));
-                    board.sync_profile(p)?;
-                    self.config.runtime = p.runtime.clone();
-                    board.ensure_custom_channels(&p.channels)?;
-                    self.hooks.children = p
+                    let children = p
                         .hooks
                         .keys()
-                        .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
+                        .map(|n| Ok((n.clone(), candidate.hook_child(n)?)))
                         .collect::<Result<_>>()?;
+                    board.sync_profile(p)?;
+                    board.ensure_custom_channels(&p.channels)?;
+                    self.hooks.children = children;
+                    self.config.runtime = p.runtime.clone();
                     self.config.hooks = p.hooks.clone();
                     self.config.channels = p.channels.clone();
+                    *ctx = candidate;
                     if let Some(worker) = self.finalizer.take() {
                         worker.stop_and_join();
                         self.start_finalizer();
                         self.stop_forge_watch();
                     }
                 }
-                Ok(false) => {}
+                Ok(None) => {}
             }
             self.sync_ticket_watch();
             self.sync_forge_watch();
@@ -4384,6 +4386,83 @@ mod tests {
         s.begin_tick(["b1", "b2"]);
         assert!(s.refused("b2"));
         assert!(!s.refused("b1"));
+    }
+
+    #[test]
+    fn profile_reload_publishes_only_after_board_writes() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let path = tmp.path().join("profile.toml");
+        let original = r#"profile_version=1
+state_dir="state"
+[runtime]
+max_concurrent_turns=2
+[inline]
+role_version=1
+[inline.roles.helper]
+kind="reactive"
+home="admin"
+prompt="Help."
+[inline.channels.feedback]
+description="before"
+[inline.hooks.check]
+command="true"
+events=["message.general"]
+"#;
+        std::fs::create_dir(tmp.path().join("admin"))?;
+        std::fs::write(&path, original)?;
+        let mut ctx = crate::context::RuntimeContext::profile(&path)?;
+        let admission = ctx.admit(&[])?;
+        let board = ctx.open_existing()?;
+        let fingerprint = ctx.fingerprint.clone();
+        let mut sup = Supervisor::for_profile(ctx, admission);
+        sup.startup()?;
+        board
+            .conn()
+            .execute("DELETE FROM channels WHERE id='feedback'", [])?;
+        let child_home = sup.hooks.children["check"].home.clone();
+        std::fs::write(
+            &path,
+            original
+                .replace("turns=2", "turns=1")
+                .replace("before", "after")
+                .replace("command=\"true\"", "command=\"echo check\""),
+        )?;
+        for table in ["instances", "channels"] {
+            let op = if table == "instances" {
+                "UPDATE"
+            } else {
+                "INSERT"
+            };
+            board.conn().execute_batch(&format!(
+                "CREATE TRIGGER reject BEFORE {op} ON {table}
+                BEGIN SELECT RAISE(ABORT,'blocked write'); END;"
+            ))?;
+            let err = sup.tick_once().unwrap_err();
+            assert!(format!("{err:#}").contains("blocked write"), "{err:#}");
+            let ctx = sup.profile.as_ref().unwrap();
+            assert_eq!(ctx.fingerprint, fingerprint);
+            assert_eq!(ctx.current().runtime.max_concurrent_turns, 2);
+            assert_eq!(sup.config.runtime.max_concurrent_turns, 2);
+            assert_eq!(
+                sup.config.channels["feedback"].description.as_deref(),
+                Some("before")
+            );
+            assert_eq!(sup.config.hooks["check"].command.as_deref(), Some("true"));
+            assert_eq!(sup.hooks.children["check"].home, child_home);
+            board.conn().execute_batch("DROP TRIGGER reject")?;
+        }
+        sup.tick_once()?;
+        assert_ne!(sup.profile.as_ref().unwrap().fingerprint, fingerprint);
+        assert_eq!(sup.config.runtime.max_concurrent_turns, 1);
+        assert_eq!(
+            sup.config.channels["feedback"].description.as_deref(),
+            Some("after")
+        );
+        assert_eq!(
+            sup.config.hooks["check"].command.as_deref(),
+            Some("echo check")
+        );
+        Ok(())
     }
 
     #[test]

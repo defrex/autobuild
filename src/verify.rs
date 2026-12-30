@@ -579,6 +579,29 @@ mod tests {
     }
 
     #[test]
+    fn queued_waiver_requires_known_number_and_approved_head() {
+        use crate::board::finalize::{ApprovalContext, FinalizeCommit, FinalizeSource, ShaKind};
+        for (number, wrong_head) in [(Some(43), false), (None, false), (Some(42), true)] {
+            let (mut f, b, _, head) = queued_waiver();
+            let mut commit = FinalizeCommit::local_merge(&b.id, "forge:octo", &head);
+            commit.source = FinalizeSource::ForgeEvent;
+            commit.sha_kind = ShaKind::ForgeMergeCommit;
+            commit.pr_backed = true;
+            commit.pr_number = number;
+            if wrong_head {
+                commit.approved_sha = Some("different".into());
+            }
+            f.board.commit_build_finalization(None, &commit).unwrap();
+            let journal = f.board.get_build_finalization(&b.id).unwrap().unwrap();
+            assert_eq!(journal.approval, ApprovalContext::default());
+            let landed = f.board.single_change(&b.id).unwrap();
+            assert_eq!(landed.merge_approved_by.as_deref(), Some("forge:octo"));
+            assert!(landed.merge_approved_sha.is_none());
+            assert!(landed.merge_approved_at.is_none());
+        }
+    }
+
+    #[test]
     fn finalization_retires_queue_and_forced_completion_gets_no_waiver() {
         use crate::board::finalize::{ApprovalContext, FinalizeCommit, FinalizeSource, ShaKind};
         for forced in [false, true] {

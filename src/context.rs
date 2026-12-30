@@ -477,11 +477,25 @@ impl RuntimeContext {
         self.snapshot.as_ref().unwrap().current()
     }
     pub fn reload(&mut self) -> Result<bool> {
+        let Some(candidate) = self.reload_candidate()? else {
+            return Ok(false);
+        };
+        *self = candidate;
+        Ok(true)
+    }
+
+    /// Cache rejected edits, but let the caller publish valid inputs only after Board sync.
+    pub(crate) fn reload_candidate(&mut self) -> Result<Option<Self>> {
         let next = fingerprint(&self.watched);
         if next == self.fingerprint {
-            return Ok(false);
+            return Ok(None);
         }
-        self.fingerprint = next;
+        self.load_edit()
+            .map(Some)
+            .inspect_err(|_| self.fingerprint = next)
+    }
+
+    fn load_edit(&self) -> Result<Self> {
         let path = self.identity.profile.clone().unwrap();
         let snapshot = ProfileSnapshot::live(&path, &self.current().live_bindings())?;
         let candidate = Self::from_snapshot(path, snapshot, false)?;
@@ -489,8 +503,7 @@ impl RuntimeContext {
             candidate.identity == self.identity,
             "changed Board bindings require a stopped restart"
         );
-        *self = candidate;
-        Ok(true)
+        Ok(candidate)
     }
 
     pub fn validate(&mut self, cwd: &Path, repo: Option<&str>, checkout: bool) -> Result<()> {

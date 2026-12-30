@@ -1737,6 +1737,68 @@ fn profile_roster_sync_only_on_startup_and_change() {
     assert_eq!(count(), after);
 }
 
+#[test]
+fn profile_roster_sync_retries_unchanged_candidate_after_abort() {
+    let tmp = setup();
+    let path = tmp.path().join("profile.toml");
+    let original = format!(
+        r#"{}
+[runtime]
+max_concurrent_turns=2
+[inline.channels.feedback]
+responder="helper"
+description="before"
+[inline.hooks.check]
+events=["message.general"]
+command="true"
+"#,
+        recipe("```toml-live\n")
+    );
+    fs::write(&path, &original).unwrap();
+    let mut ctx = RuntimeContext::profile(&path).unwrap();
+    let admission = ctx.admit(&[]).unwrap();
+    let b = ctx.open_existing().unwrap();
+    let mut sup = autobuild::supervisor::Supervisor::for_profile(ctx, admission);
+    sup.startup().unwrap();
+    b.conn()
+        .execute_batch(
+            "DELETE FROM channels WHERE id='feedback'; CREATE TABLE synced(id TEXT);
+        CREATE TRIGGER track_sync AFTER UPDATE ON instances BEGIN INSERT INTO synced VALUES(NEW.id); END;
+        CREATE TRIGGER reject_sync AFTER UPDATE ON instances
+        BEGIN SELECT RAISE(ABORT, 'injected sync failure'); END;",
+        )
+        .unwrap();
+    let edited = original
+        .replace("Help maintain", "Please help maintain")
+        .replace("turns=2", "turns=1")
+        .replace("before", "after")
+        .replace("command=\"true\"", "command=\"echo check\"");
+    fs::write(&path, edited).unwrap();
+    let error = sup.tick_once().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected sync failure"),
+        "{error:#}"
+    );
+    let synced = || {
+        b.conn()
+            .query_row("SELECT count(*) FROM synced", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(synced(), 0);
+    assert!(b.get_channel("feedback").unwrap().is_none());
+    b.conn().execute_batch("DROP TRIGGER reject_sync").unwrap();
+    sup.tick_once().unwrap();
+    assert!(synced() > 0);
+    assert!(b.get_channel("feedback").unwrap().is_some());
+    b.conn()
+        .execute_batch(
+            "CREATE TRIGGER unexpected_sync BEFORE UPDATE ON instances
+        BEGIN SELECT RAISE(ABORT, 'duplicate sync'); END;",
+        )
+        .unwrap();
+    sup.tick_once().unwrap();
+}
+
 fn planning_profile() -> tempfile::TempDir {
     let tmp = plain();
     let root = tmp.path();

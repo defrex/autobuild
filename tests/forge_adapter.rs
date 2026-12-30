@@ -2328,10 +2328,29 @@ fn merge_approve_unknown_or_missing_status_fails_closed() {
 /// `event.pr_merged` and `ab merge complete` paths.
 #[test]
 fn queued_approval_context_survives_restart_into_journal() {
-    for via_event in [true, false] {
+    for mode in [
+        "known-event",
+        "known-complete",
+        "url-event",
+        "url-complete",
+        "number-only",
+        "branch-only",
+    ] {
+        let via_event = !mode.ends_with("complete");
         let (_tmp, root, state, _trace, head) = forge_build_with_pr(&["--merge-mode", "queued"]);
         let d = svc(&root, "director", None);
         let feat = d.build_show(Some("feat")).unwrap().build;
+        if !mode.starts_with("known") {
+            board(&root)
+                .set_build_pr(
+                    "feat",
+                    autobuild::board::forge::PrLinkUpdate::Set {
+                        url: feat.pr_url.clone(),
+                        number: None,
+                    },
+                )
+                .unwrap();
+        }
         let receipt = board(&root)
             .latest_clean_passing_receipt(
                 &feat.id,
@@ -2360,12 +2379,31 @@ fn queued_approval_context_survives_restart_into_journal() {
         assert_eq!(res.outcome, "queued");
         drop(d);
 
+        let queued = board(&root).single_change(&feat.id).unwrap();
+        assert_eq!(queued.pr_number, mode.starts_with("known").then_some(42));
+        assert_eq!(queued.pr_url, feat.pr_url);
         // "Restart": everything below opens fresh services / a fresh Supervisor.
         mark_queued_pr_merged(&state);
         if via_event {
             let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
             let _sup = RunningSupervisor::start(&root);
-            append_jsonl(&events, &pr_merged_event("ab/feat", "f00df00df00d"));
+            let mut event = pr_merged_event("ab/feat", "f00df00df00d");
+            if mode.ends_with("-only") {
+                event["params"]["pr_url"] = Value::Null;
+                event["params"]["head_sha"] = json!(head);
+                let mut conflict = event.clone();
+                conflict["params"]["pr_number"] = json!(43);
+                append_jsonl(&events, &conflict);
+                if mode == "branch-only" {
+                    event["params"]["pr_number"] = Value::Null;
+                }
+                conflict = event.clone();
+                conflict["params"]["head_sha"] = json!("other");
+                append_jsonl(&events, &conflict);
+                sentinel(&root, &events, "rejected-conflicts");
+                assert!(journal_opt(&root, "feat").is_none());
+            }
+            append_jsonl(&events, &event);
             assert!(wait_until(Duration::from_secs(20), || {
                 journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
             }));
@@ -2376,6 +2414,10 @@ fn queued_approval_context_survives_restart_into_journal() {
             assert!(out.finalization_complete);
         }
         let j = journal(&root, "feat");
+        assert_eq!(j.pr_number, Some(42));
+        let landed = board(&root).single_change(&feat.id).unwrap();
+        assert_eq!(landed.merge_approved_sha, Some(head));
+        assert_eq!(landed.merge_approved_by, queued.merge_approved_by);
         assert_eq!(j.approval.receipt_id.as_deref(), Some(receipt.as_str()));
         assert_eq!(
             j.approval.waived_reason.as_deref(),
