@@ -108,13 +108,13 @@ impl Env {
     fn init_healthy(&self) {
         self.fake_bin("claude", "exit 0");
         self.fake_bin("codex", "exit 0");
+        self.write_config(HEALTHY);
         let out = self.ab(&["init", "--shared"]);
         assert!(
             out.status.success(),
             "ab init: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        self.write_config(HEALTHY);
     }
 }
 

@@ -2253,7 +2253,7 @@ impl Config {
             .as_ref()
             .is_some_and(|t| t.contains_key("role_version") || t.contains_key("director_migration"))
         {
-            bail!("{label}: role_version is a preview and cannot be used in live configuration");
+            bail!("{label}: role_version requires the versioned configuration loader");
         }
         let mut cfg: Self = match toml::from_str(raw) {
             Ok(cfg) => cfg,
@@ -2327,7 +2327,11 @@ impl Config {
                 .ancestors()
                 .nth(src.primary_label.split('/').count())
                 .unwrap_or(Path::new("."));
-            let snapshot = roster::resolve_sources(src, root)?;
+            // An inherited checkout root may be an alias of the main checkout.
+            // Keep role homes stable across such calls without following a role's
+            // own home symlink (its requested path is pinned independently).
+            let physical = root.canonicalize().ok();
+            let snapshot = roster::resolve_sources(src, physical.as_deref().unwrap_or(root))?;
             let mut cfg = snapshot.policy;
             cfg.roles.clear();
             // Disabled responders remain addressable for recovery. The launch
@@ -2871,6 +2875,14 @@ impl Config {
         base_branch: &str,
         verify_commands: &[&str],
     ) -> String {
+        let mut starter = roster::RosterDocument::generated("project-lead")
+            .expect("valid built-in roster")
+            .0;
+        starter.insert("base_branch".into(), base_branch.into());
+        let roster = toml::to_string(&starter).expect("serializable starter").replace(
+            "[roles.project-lead]\n",
+            "[roles.project-lead]\n# fallback_after_seconds = 600\n# fallback_cooldown_seconds = 1800\n# health_check_interval_seconds = 1800\n",
+        );
         let personal_note = match kind {
             LayoutKind::Personal => "# Personal setup: Git ignores this file; it is yours alone.\n",
             LayoutKind::Shared => "",
@@ -2890,23 +2902,15 @@ impl Config {
 {personal_note}# Tickets and the forge default to local (the `.autobuild` Board and local merges); add a
 # tickets or forge section only when you choose an integration.
 
-base_branch = "{base_branch}"
-
-[director]
-mode = "reactive" # "reactive" | "interactive"
-runner = "claude"
-# fallback_after_seconds = 600     # liveness deadline for reactive Director turns
-# fallback_cooldown_seconds = 1800 # auto-failover override TTL (from first fallback launch)
-# health_check_interval_seconds = 1800 # periodic Director health-check wake while builds are active or unblocked work is queued; 0 disables (ADR 016)
-
-# Optional deterministic Director fallback (ADR 009), ideally on a different provider:
-# [director.fallback]
+{roster}
+# Optional fallback for the Project Lead
+# [roles.project-lead.fallback]
 # runner = "codex"
 
 [runtime]
 max_concurrent_turns = 4   # IC (specialist) turns only; coordinators are uncapped (ADR 016)
 default_turns_budget = 75   # hard runaway backstop (ADR 013)
-review_turns_interval = 25  # soft @director review notice, no pause; 0 disables
+review_turns_interval = 25  # soft @project-lead review notice, no pause; 0 disables
 turn_timeout_seconds = 1800
 
 [ui]
@@ -2914,15 +2918,6 @@ tui = true
 
 [verify]
 {verify_block}
-
-[roles.default]
-runner = "claude"
-
-[roles.plan-reviewer]
-runner = "codex"
-
-[roles.code-reviewer]
-runner = "codex"
 "#
         )
     }
@@ -3247,12 +3242,21 @@ mod tests {
         assert!(config_warnings_from_bytes(raw).is_empty());
     }
 
+    fn load_starter(text: &str) -> Config {
+        let src = ConfigSources {
+            base: Some(text.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        assert!(config_warnings_from_sources(&src).is_empty());
+        Config::from_sources_at(&src, Path::new("./autobuild.toml")).unwrap()
+    }
+
     #[test]
     fn default_toml_template_sets_budget_and_review_interval() {
         let raw = Config::default_toml("main", &[]);
         assert!(raw.contains("default_turns_budget = 75"));
         assert!(raw.contains("review_turns_interval = 25"));
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let cfg = load_starter(&raw);
         assert_eq!(cfg.runtime.default_turns_budget, 75);
         assert_eq!(cfg.runtime.review_turns_interval, 25);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
@@ -3269,7 +3273,7 @@ mod tests {
                 .lines()
                 .any(|l| l == LINE)
         );
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let cfg = load_starter(&raw);
         assert_eq!(cfg.runtime.max_concurrent_turns, 4);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
     }
@@ -3343,8 +3347,7 @@ mod tests {
 
         // default_toml includes a TUI-only [ui] section and parses cleanly.
         let default_raw = Config::default_toml("main-v2", &["cargo test"]);
-        let parsed_default =
-            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let parsed_default = load_starter(&default_raw);
         assert_eq!(parsed_default.ui, UiConfig::default());
         assert!(config_warnings_from_bytes(default_raw.as_bytes()).is_empty());
         let ui_section: &str = default_raw
@@ -3427,9 +3430,19 @@ mod tests {
         // default_toml emits mode = "reactive" and parses to Reactive.
         let default_raw = Config::default_toml("main-v2", &["cargo test"]);
         assert!(default_raw.contains("mode = \"reactive\""));
-        let parsed_default =
-            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-        assert_eq!(parsed_default.director.mode, DirectorMode::Reactive);
+        let parsed_default = load_starter(&default_raw);
+        assert_eq!(
+            parsed_default
+                .roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .mode,
+            DirectorMode::Reactive
+        );
 
         // Explicit interactive override still parses cleanly.
         let interactive_raw = b"base_branch = \"main\"\n[director]\nmode = \"interactive\"\n";
@@ -4685,9 +4698,41 @@ health_check_interval_seconds = 60
     #[test]
     fn default_toml_parses_cleanly_with_commented_fallback_example() {
         let raw = Config::default_toml("main", &["cargo test"]);
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-        assert!(cfg.director.fallback.is_none());
+        let cfg = load_starter(&raw);
+        assert!(
+            cfg.roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .fallback
+                .is_none()
+        );
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+        let enabled = load_starter(
+            &raw.replace(
+                "# [roles.project-lead.fallback]",
+                "[roles.project-lead.fallback]",
+            )
+            .replace("# runner =", "runner ="),
+        );
+        assert_eq!(
+            enabled
+                .roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .fallback
+                .as_ref()
+                .unwrap()
+                .runner,
+            "codex"
+        );
     }
 
     fn parse_cfg(raw: &str) -> Result<Config> {
@@ -4712,7 +4757,7 @@ health_check_interval_seconds = 60
         assert!(!personal.contains("[forge]") && !personal.contains("[tickets]"));
         assert!(personal.contains("Personal setup: Git ignores this file"));
         assert!(!Config::default_toml("main", &[]).contains("Personal setup"));
-        let cfg = parse_cfg(&personal).unwrap();
+        let cfg = load_starter(&personal);
         assert_eq!(cfg.forge, ForgeConfig::default());
         assert!(config_warnings_from_bytes(personal.as_bytes()).is_empty());
     }

@@ -170,6 +170,7 @@ impl RosterDocument {
             project_lead.into(),
             toml::toml! {
                 kind = "project-lead"
+                mode = "reactive"
                 skill = "director"
                 allow = ["briefing", "builds", "merge", "spawn", "runners", "timezone"]
             }

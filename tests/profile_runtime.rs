@@ -2815,6 +2815,8 @@ esac
             assert_eq!(status["activity"]["builds"][0], list[0]);
             let frame = inspection_recipe(root, "```sh-inspection\n", 2, "");
             assert!(frame.contains(state), "{frame}");
+            let narrow = ok(profile(root).args(["ui", "--dump-frame", "80x24", "--keys", "I"]));
+            assert!(narrow.contains(state), "{narrow}");
             b.clone()
         };
         assert_eq!(inspect("planning")["changes"], serde_json::json!([]));
@@ -3593,10 +3595,35 @@ fn profile_integration_children_and_coordination() -> anyhow::Result<()> {
             result["id"].as_str().unwrap().to_owned()
         };
         let create = |slug: &str, id: &str, repo: &str, target: &str| {
-            ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
-                "--repo", repo, "worktree", "create", repo, "--build", slug, "--base", target,
-                "--target", target,
-            ]));
+            let mut cmd = ab(root);
+            cmd.env("XDG_STATE_HOME", root.join("xdg"));
+            if matches!(slug, "consumer" | "sibling") {
+                let line = COOKBOOK
+                    .lines()
+                    .find(|line| {
+                        line.starts_with("ab --profile profile.toml --repo ")
+                            && line.contains(&format!("--build {slug} "))
+                    })
+                    .unwrap();
+                cmd.args(line.replace("BRANCH", target).split_whitespace().skip(1));
+            } else {
+                cmd.args([
+                    "--profile",
+                    "profile.toml",
+                    "--repo",
+                    repo,
+                    "worktree",
+                    "create",
+                    repo,
+                    "--build",
+                    slug,
+                    "--base",
+                    target,
+                    "--target",
+                    target,
+                ]);
+            }
+            ok(&mut cmd);
             let c = board.get_change(id, repo).unwrap().unwrap();
             let wt = Path::new(&c.worktree_path);
             fs::write(wt.join(slug), slug).unwrap();
@@ -3663,12 +3690,12 @@ fn generated_checkout_import_is_selective() -> anyhow::Result<()> {
     let tmp = cookbook_profile(false, 2);
     let root = tmp.path();
     let docs = root.join("docs");
-    let roster = autobuild::config::roster::RosterDocument::generated("project-lead")?;
+    let starter = autobuild::config::Config::default_toml("main", &["./check-docs"]);
     fs::write(
         docs.join("autobuild.toml"),
         format!(
             "{}\n[channels.private]\nresponder='project-lead'\n[hooks.audit]\ncommand='touch unexpected'\n[schedules.check]\ncron='* * * * *'\nchannel='private'\nmessage='unexpected'\n",
-            toml::to_string(&roster.0)?
+            starter
         ),
     )?;
     let path = root.join("profile.toml");

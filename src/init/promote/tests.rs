@@ -12,7 +12,8 @@ use crate::config::resolve_layout;
 use crate::init::{InitOptions, run_mechanical};
 
 const CODEX_PRIMARY: &str = "base_branch = \"main\"\n\n[director]\nrunner = \"codex\"\n\n[roles.default]\nrunner = \"codex\"\n";
-const CODEX_LOCAL: &str = "[director]\nrunner = \"codex\"\n\n[roles.default]\nrunner = \"codex\"\n";
+const CODEX_LOCAL: &str =
+    "[roles.project-lead]\nrunner = \"codex\"\n\n[roles.default]\nrunner = \"codex\"\n";
 const CLAUDE_LOCAL: &str = "[roles.default]\nrunner = \"claude\"\n";
 const CUSTOM: &str = "\n## Repository Customizations\n\nAlways run the linter first.\n";
 

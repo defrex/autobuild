@@ -438,6 +438,11 @@ fn first_up_prepares_runs_setup_and_starts() {
         .unwrap_or_else(|| panic!("{}", run.output));
     let tui = run.output.find(ALT_SCREEN).expect("TUI started");
     assert!(done < tui, "setup completes before the TUI starts");
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .contains("project-lead=Reactive")
+    );
     assert!(!env.marker().exists(), "marker cleared");
     assert!(!env.root().join("autobuild.toml").exists());
     assert!(!env.root().join(".agents").exists());
@@ -669,6 +674,7 @@ fn non_tty_fresh_rust_checkout_starts_when_already_healthy() {
     let (status, out, err) = Background::spawn(&env, &["up", "--no-ui"]).supervise_then_stop();
     assert!(status.success(), "{err}");
     assert!(out.contains("Autobuild doctor: healthy"), "{out}");
+    assert!(err.contains("project-lead=Reactive"), "{err}");
     assert!(
         err.contains("[ab up] setup complete; starting Autobuild."),
         "{err}"
@@ -865,14 +871,14 @@ fn first_run_then_external_worktree_work_and_verify() {
         CODER_SKILL,
         &format!("{coder}\nPERSONAL CODER CUSTOMIZATION\n"),
     );
-    let primary = env
-        .read(PRIMARY)
-        .replace("mode = \"reactive\"", "mode = \"interactive\"")
-        .replace(
-            "[roles.default]\nrunner = \"claude\"",
-            &format!("[roles.default]\nrunner = \"cmd:{}\"", script.display()),
-        );
-    env.write(PRIMARY, &primary);
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM instances WHERE id='director'"),
+        0
+    );
+    let mut primary = env.read(PRIMARY).parse::<toml::Table>().unwrap();
+    primary["roles"]["project-lead"]["mode"] = "interactive".into();
+    primary["roles"]["default"]["runner"] = format!("cmd:{}", script.display()).into();
+    env.write(PRIMARY, &toml::to_string(&primary).unwrap());
 
     // A build in an external worktree.
     let out = env.ab(&["--json", "ticket", "create", "Say hello"]);
@@ -941,6 +947,18 @@ fn first_run_then_external_worktree_work_and_verify() {
     assert!(!wt.join(PRIMARY).exists());
     assert!(!wt.join(".autobuild/skills").exists());
     assert!(!wt.join("autobuild.toml").exists());
+    let out = env.ab(&["merge", "approve", "work", "--local"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.read("hello.txt"), "hello\n");
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM builds WHERE status='merged'"),
+        1
+    );
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM tickets WHERE status='done'"),
+        1
+    );
+    assert_eq!(env.git_status(), "");
 }
 
 #[cfg(feature = "desktop-launcher")]

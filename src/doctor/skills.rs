@@ -56,7 +56,14 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     if let Some(config) = &ctx.config {
         for (name, role) in &config.roles {
             if role.kind.is_some() && role.enabled.unwrap_or(true) {
-                if let Ok(Some(path)) = crate::skills::custom_skill_path(&layout, name, role)
+                // Built-in skill keys resolve through load_skill (ab-<key>), not a
+                // custom directory. Installation and drift are checked below.
+                let builtin = role
+                    .skill
+                    .as_deref()
+                    .is_some_and(|s| crate::skills::ALL_ROLES.contains(&s));
+                if !builtin
+                    && let Ok(Some(path)) = crate::skills::custom_skill_path(&layout, name, role)
                     && let Err(err) = fs::read_to_string(&path)
                 {
                     checks.push(Check::new(
@@ -67,6 +74,9 @@ pub(super) fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
                     ));
                 }
                 let result = crate::skills::load_custom_skill(&layout, name, role);
+                if builtin && result.is_ok() {
+                    continue;
+                }
                 checks.push(Check::new(
                     CAT,
                     format!("skills.custom.{name}"),

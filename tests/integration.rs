@@ -4109,7 +4109,7 @@ commands = ["true"]
 }
 
 #[test]
-fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
+fn init_defaults_to_reactive_project_lead_and_briefing_cli_end_to_end() {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -4117,11 +4117,15 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let root = tmp.path().to_path_buf();
     let ab_bin = env!("CARGO_BIN_EXE_ab");
 
+    let turn = std::cell::OnceCell::<String>::new();
     let run_ab = |args: &[&str], actor: Option<&str>, stdin_bytes: Option<&[u8]>| {
         let mut cmd = support::ab_command(Path::new(ab_bin), &root);
         cmd.args(args);
         if let Some(a) = actor {
             cmd.env("AB_ACTOR", a);
+            if a == "project-lead" {
+                cmd.env("AB_ROLE", a).env("AB_TURN_ID", turn.get().unwrap());
+            }
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_bytes.is_some() {
@@ -4163,6 +4167,16 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["director_mode"], "reactive");
 
+    assert_eq!(status_json["project_leads"][0]["address"], "project-lead");
+    let mut board = autobuild::board::Board::open(&root.join(".autobuild/board.db")).unwrap();
+    turn.set(
+        board
+            .start_turn_run(None, "project-lead", None, "sh:true", None, None)
+            .unwrap()
+            .id,
+    )
+    .unwrap();
+
     // 2. Empty `ab briefing show` (human and --json).
     let show_empty = run_ab(&["briefing", "show"], None, None);
     assert!(show_empty.status.success());
@@ -4179,9 +4193,9 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
         serde_json::json!({"channel": "general", "briefing": null})
     );
 
-    // 3. Inline `ab briefing set` as `director` (human + --json) and leading-hyphen inline text.
+    // 3. Inline `ab briefing set` as `project-lead` (human + --json) and leading-hyphen inline text.
     let brief_v1 = "NEEDS YOUR INPUT\n1. auth — choose OAuth vs PAT\n\nFYI\n- T-10 landed";
-    let set_inline = run_ab(&["briefing", "set", brief_v1], Some("director"), None);
+    let set_inline = run_ab(&["briefing", "set", brief_v1], Some("project-lead"), None);
     assert!(
         set_inline.status.success(),
         "briefing set failed: {}",
@@ -4219,7 +4233,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     fs::write(&brief_file, "FYI\n- loaded from file\n").unwrap();
     let set_file = run_ab(
         &["briefing", "set", "--file", brief_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(set_file.status.success());
@@ -4231,7 +4245,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let missing_file = root.join("does-not-exist.md");
     let err_missing = run_ab(
         &["briefing", "set", "--file", missing_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(!err_missing.status.success());
@@ -4240,7 +4254,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     fs::write(&bad_utf8_file, [0xffu8, 0xfe, 0x00]).unwrap();
     let err_utf8_file = run_ab(
         &["briefing", "set", "--file", bad_utf8_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(!err_utf8_file.status.success());
@@ -4252,7 +4266,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     // 5. `--stdin` (valid and non-UTF-8).
     let set_stdin = run_ab(
         &["briefing", "set", "--stdin", "--json"],
-        Some("director"),
+        Some("project-lead"),
         Some(b"NEEDS YOUR INPUT\n1. Ship v2?\n"),
     );
     assert!(set_stdin.status.success());
@@ -4264,7 +4278,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
 
     let err_stdin_utf8 = run_ab(
         &["briefing", "set", "--stdin"],
-        Some("director"),
+        Some("project-lead"),
         Some(&[0xffu8, 0xfe]),
     );
     assert!(!err_stdin_utf8.status.success());
@@ -4319,7 +4333,11 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     assert_eq!(intact["briefing"], "NEEDS YOUR INPUT\n1. Ship v2?");
 
     // 7. Whitespace-only input and `--clear` clear to SQL NULL.
-    let ws_clear = run_ab(&["briefing", "set", "   \n\t  "], Some("director"), None);
+    let ws_clear = run_ab(
+        &["briefing", "set", "   \n\t  "],
+        Some("project-lead"),
+        None,
+    );
     assert!(ws_clear.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ws_clear.stdout).trim(),
@@ -4356,7 +4374,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     // 8. Interop with `ab msg pin-summary general`.
     let pin_out = run_ab(
         &["msg", "pin-summary", "general", "FYI\n- pinned via msg"],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(pin_out.status.success());
@@ -4367,7 +4385,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
 
     let pin_blank = run_ab(
         &["msg", "pin-summary", "general", "   "],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(pin_blank.status.success());
@@ -5511,6 +5529,7 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
 fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
+    write_config(&root, "base_branch='main-v2'\n[director]");
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     // Shared: the test writes `autobuild.toml` below.
     user.init_with(&autobuild::init::InitOptions {
@@ -6037,6 +6056,7 @@ commands = ["true"]
 fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
+    write_config(&root, "base_branch='main-v2'\n[director]");
     let init_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     init_svc.init(false).unwrap();
     let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
@@ -6559,6 +6579,8 @@ fn worktree_commands_read_main_checkout_local_toml() {
     let tmp = init_temp_repo("main");
     let root = fs::canonicalize(tmp.path()).unwrap();
 
+    // Legacy overlays warn about unknown roles. Explicit rosters reject them.
+    write_config(&root, "base_branch='main'");
     let init = support::ab_command(ab_bin, &root)
         .args(["init", "--shared"])
         .output()

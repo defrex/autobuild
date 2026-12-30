@@ -280,6 +280,15 @@ fn opt_in_scratch(live: &LiveFixture) -> (TempDir, Vec<(OsString, OsString)>) {
         vec!["msg", "post", "general", "hi"],
     ] {
         if args[0] == "msg" {
+            // The explicit roster provisions its default instances on first sync.
+            let mut board =
+                autobuild::board::Board::open(&scratch_root.join(".autobuild/board.db")).unwrap();
+            board
+                .sync_instances(
+                    &autobuild::config::Config::load(&scratch_root).unwrap(),
+                    &scratch_root,
+                )
+                .unwrap();
             support::managed_turn(&scratch_root, "planner", "x", "trn_x");
         }
         let mut cmd = support::leaky_ab_command(&bin, &scratch_root, &env);

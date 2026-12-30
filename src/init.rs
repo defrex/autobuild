@@ -792,7 +792,7 @@ impl SetupCli {
     }
 }
 
-/// The CLI to launch and its resolved executable: `preferred` (the configured `[director].runner`)
+/// The CLI to launch and its resolved executable: `preferred` (the configured intake or Project Lead runner)
 /// when it is `claude` / `codex` / `agy` and on `path`, else the first of [`SetupCli::ORDER`] on
 /// `path`.
 pub fn select_setup_cli(
@@ -853,6 +853,9 @@ pub fn setup_prompt(repo_root: &Path, report: &DoctorReport, repair: bool) -> St
         out.push_str(&format!(
             "Read `{guide}` (and the references it points to) first.\n\n"
         ));
+        if layout.kind() == LayoutKind::Shared && !repair {
+            out.push_str("Before first use, suggest a stable team address such as shop-lead for the generated project-lead role.\n\n");
+        }
     }
     let rerun = if layout.claude_links() {
         "- Re-run `ab doctor` after each fix; re-run `ab init` after config changes so `.claude/skills` links sync.\n"

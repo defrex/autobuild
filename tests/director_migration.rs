@@ -699,14 +699,14 @@ fn upgrade_pending(personal: bool, retained: bool) {
         );
         &review
     };
-    run(
-        root,
-        cwd,
-        "skills upgrade --migrate-roles --plan --json",
-        true,
-    );
+    let apply = if retained {
+        "skills upgrade --migrate-roles --project-lead director"
+    } else {
+        APPLY
+    };
+    run(root, cwd, &format!("{apply} --plan --json"), true);
     assert_eq!(fs::read_to_string(&file).unwrap(), initial);
-    run(root, cwd, APPLY, true);
+    run(root, cwd, apply, true);
     if !personal {
         git(cwd, &["commit", "-qam", "reviewed migration"]);
         git(root, &["merge", "--ff-only", "review"]);
@@ -723,6 +723,7 @@ fn upgrade_pending(personal: bool, retained: bool) {
     );
     let s = service(root);
     let name = s.config.migrated_name().unwrap();
+    assert_eq!(name, if retained { "director" } else { "project-lead" });
     let lead = s.config.roster.as_ref().unwrap().get(name).unwrap();
     assert_eq!(lead.launch.runner, "codex");
     assert!(lead.launch.args.is_empty() && lead.launch.model.is_none());
@@ -742,6 +743,15 @@ fn upgrade_pending(personal: bool, retained: bool) {
     let mut board = s.open_board().unwrap();
     assert_eq!(board.project_leads().unwrap(), [name]);
     assert_eq!(board.instance(name).unwrap().unwrap().id, "director");
+    assert_eq!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .iter()
+            .filter(|w| w.channel_id.as_deref() == Some("ops"))
+            .count(),
+        1
+    );
     assert_eq!(
         board.read_messages(Some(&dm.id), None, None, 10).unwrap()[0].body,
         "remember this"

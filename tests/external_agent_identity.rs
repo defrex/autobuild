@@ -34,6 +34,9 @@ impl Repo {
             .status()
             .unwrap();
         assert!(st.success());
+        // These tests exercise legacy Director addressing and actor permissions.
+        std::fs::create_dir(root.join(".autobuild")).unwrap();
+        std::fs::write(root.join(".autobuild/autobuild.toml"), "[director]").unwrap();
         let repo = Self { _dir: dir, root };
         let out = repo.ab(&[], &["init"]);
         assert!(out.status.success(), "init: {}", stderr(&out));

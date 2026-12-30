@@ -147,7 +147,7 @@ const PERSONAL_PRIMARY: &str = ".autobuild/autobuild.toml";
 // --- A. Exclusion before personal writes ---
 
 #[test]
-fn both_init_layouts_keep_the_live_unversioned_roster() {
+fn both_init_layouts_generate_explicit_rosters() {
     for primary in [PERSONAL_PRIMARY, "autobuild.toml"] {
         let env = Env::new();
         let mut args = vec!["--json", "init", "--no-agent"];
@@ -157,12 +157,27 @@ fn both_init_layouts_keep_the_live_unversioned_roster() {
         env.ok_json(&args);
         let raw = fs::read_to_string(env.root().join(primary)).unwrap();
         let config: toml::Table = toml::from_str(&raw).unwrap();
-        assert!(!config.contains_key("role_version"));
-        assert!(config.contains_key("director"));
+        assert_eq!(config["role_version"].as_integer(), Some(1));
+        assert!(!config.contains_key("director") && !config.contains_key("director_migration"));
+        let cfg = autobuild::config::Config::load(env.root()).unwrap();
+        assert_eq!(cfg.intake_responder.as_deref(), Some("project-lead"));
+        assert!(cfg.schedules.is_empty() && cfg.hooks.is_empty());
+        assert!(
+            autobuild::board::Board::open(&env.root().join(".autobuild/board.db"))
+                .unwrap()
+                .instance("director")
+                .unwrap()
+                .is_none()
+        );
         let sources = autobuild::config::ConfigSources::read(env.root()).unwrap();
         let roster =
             autobuild::config::roster::ResolvedRoster::from_sources(&sources, env.root()).unwrap();
-        roster.validate_for_build("director").unwrap();
+        roster.validate_for_build("project-lead").unwrap();
+        let expected = autobuild::config::roster::RosterDocument::generated("project-lead")
+            .unwrap()
+            .resolve(env.root())
+            .unwrap();
+        assert_eq!(roster, expected);
         assert_eq!(roster.iter().count(), 8);
     }
 }
@@ -639,6 +654,17 @@ fn broken_personal_config_still_installs_and_reports() {
     fs::write(root.join(PERSONAL_PRIMARY), "baseBranch = \"main\"\n").unwrap();
     let json = env.ok_json(&["--json", "init"]);
     assert_eq!(json["doctor"]["state"], "legacy_1x");
+    fs::write(root.join(PERSONAL_PRIMARY), "[director]").unwrap();
+    env.ok_json(&["--json", "init"]);
+    assert_eq!(
+        autobuild::board::Board::open(&root.join(".autobuild/board.db"))
+            .unwrap()
+            .intake_instance()
+            .unwrap()
+            .unwrap()
+            .id,
+        "director"
+    );
 }
 
 #[test]
@@ -710,6 +736,17 @@ fn explicit_checkout_delivery_and_intake() -> anyhow::Result<()> {
         let mut ui = TuiDataLoader::new(root.into());
         ui.set_harness_probe(HarnessProbe::AllBuiltIn);
         let mut board = svc.open_board()?;
+        let hold = "project-lead:fallback-hold";
+        assert!(board.acquire_lease(hold, "test", 300)?);
+        let held = ui.load_full(None)?;
+        assert!(held.director_fallback_hold.is_none());
+        assert!(held.project_leads[0].fallback_hold.is_some());
+        assert_eq!(
+            held.project_leads[0].recovery,
+            "ab runner clear project-lead"
+        );
+        board.release_lease(hold, Some("test"))?;
+        assert!(ui.load_full(None)?.project_leads[0].fallback_hold.is_none());
         let channels = ["general", "intake", "merges", "escalations"];
         for ch in channels {
             svc.msg_post(ch, "@project-lead review", None, &[])?;
@@ -718,7 +755,7 @@ fn explicit_checkout_delivery_and_intake() -> anyhow::Result<()> {
             for ch in channels {
                 let snap = ui.load_full(Some(&FeedLoadTarget::Channel(ch.into())))?;
                 assert_eq!(snap.loaded_channel_reply_state, state, "{ch}");
-                assert_eq!(snap.intake.unwrap().label, "project-lead");
+                assert_eq!(snap.intake.as_ref().unwrap().label, "project-lead");
                 assert!(
                     snap.dm_harnesses
                         .iter()
@@ -726,6 +763,28 @@ fn explicit_checkout_delivery_and_intake() -> anyhow::Result<()> {
                 );
                 if state == ChannelReplyState::Idle {
                     assert!(snap.director_last_seen_at.is_some());
+                }
+                if ch == "general" {
+                    let mut app = autobuild::tui::app::App::new(None);
+                    app.apply_snapshot(snap);
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48))?;
+                    term.draw(|f| {
+                        autobuild::tui::ui::render(f, &app);
+                    })?;
+                    let screen: String = term
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .map(|c| c.symbol())
+                        .collect();
+                    let label = match state {
+                        ChannelReplyState::Idle => "Pinned · ",
+                        ChannelReplyState::Queued => "waiting for project-lead",
+                        ChannelReplyState::Replying => "project-lead is replying",
+                    };
+                    assert!(screen.contains(label), "{label}: {screen}");
                 }
             }
             Ok(())
@@ -747,15 +806,44 @@ fn explicit_checkout_delivery_and_intake() -> anyhow::Result<()> {
                 .all(|a| a["address"] != "director")
         );
         let t = svc.ticket_create("Deliver", "demo", "ready", None)?;
-        let build = svc.build_start(&t.id, Some("demo"), None)?;
+        let mut commands = include_str!("../skills/guide/references/cookbook.md")
+            .split_once("## One checkout")
+            .unwrap()
+            .1
+            .split_once("```sh\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+            .lines();
+        let mut next = |slug: &str| {
+            let line = commands
+                .next()
+                .unwrap()
+                .replace("<id>", &t.id)
+                .replace("<slug>", slug);
+            let out = env.ab(&line.split_whitespace().skip(1).collect::<Vec<_>>());
+            assert!(out.status.success(), "{line}: {}", stderr(&out));
+            out
+        };
+        let started: Value = serde_json::from_slice(&next("").stdout)?;
+        let slug = started["slug"].as_str().unwrap();
+        let build = board.get_build_by_slug(slug)?.unwrap();
+        assert_eq!(build.change_count, 1);
         let wt = Path::new(build.worktree_path.as_deref().unwrap());
+        next(slug);
         fs::write(wt.join("delivered"), "ok")?;
         git(wt, &["add", "delivered"]);
         git(wt, &["commit", "-qm", "deliver"]);
-        let receipt = svc.verify_build(Some("demo"))?;
+        next(slug);
+        let verified = board.get_build_by_slug(slug)?.unwrap();
+        let receipt = board
+            .get_verify_receipt(verified.verify_receipt_id.as_deref().unwrap())?
+            .unwrap();
         assert!(receipt.clean && receipt.passed);
-        svc.merge_approve("demo", None, false)?;
-        assert_eq!(board.get_build_by_slug("demo")?.unwrap().status, "merged");
+        next(slug);
+        assert_eq!(board.get_build_by_slug(slug)?.unwrap().status, "merged");
         assert_eq!(fs::read_to_string(root.join("delivered"))?, "ok");
     }
     Ok(())

@@ -457,6 +457,20 @@ mod tests {
     }
 
     #[test]
+    fn parent_lock_rechecks_the_bound_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let board = crate::board::Board::open_and_init(&dir.path().join("board.db"))?;
+        let wt = dir.path().join("parent");
+        std::fs::create_dir(&wt)?;
+        let pin = crate::board::assignments::Pin::resolve(&wt)?;
+        std::fs::rename(&wt, dir.path().join("old"))?;
+        std::fs::create_dir(&wt)?;
+        assert!(WorktreeLock::parent(&board, &pin, None, "test").is_err());
+        assert!(!wt.join(".autobuild").exists());
+        Ok(())
+    }
+
+    #[test]
     fn second_open_in_same_process_conflicts_and_drop_releases() {
         let dir = tempfile::tempdir().unwrap();
         let a = WorktreeLock::try_acquire(dir.path(), "p").unwrap().unwrap();
