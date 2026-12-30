@@ -544,6 +544,41 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_legacy_queue_migrates_waiver_into_forge_event_journal() {
+        use crate::board::finalize::{FinalizeCommit, FinalizeSource, ShaKind};
+        let (mut f, b, approval, head) = queued_waiver();
+        // Run the v4/v5 unsigned evidence migration on a waiver-only queue.
+        let db = f.board.conn();
+        let triggers = db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%ab_change_writer_v6%'").unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        for trigger in triggers {
+            db.execute_batch(&format!("DROP TRIGGER {trigger}"))
+                .unwrap();
+        }
+        db.execute_batch("DROP TABLE evidence; DELETE FROM change_pins")
+            .unwrap();
+        f.board.migrate().unwrap();
+        let mut commit = FinalizeCommit::local_merge(&b.id, "forge:octo", &head);
+        commit.source = FinalizeSource::ForgeEvent;
+        commit.sha_kind = ShaKind::ForgeMergeCommit;
+        commit.pr_backed = true;
+        commit.pr_number = b.pr_number;
+        f.board.commit_build_finalization(None, &commit).unwrap();
+        assert_eq!(
+            f.board
+                .get_build_finalization(&b.id)
+                .unwrap()
+                .unwrap()
+                .approval,
+            approval
+        );
+        assert_eq!(
+            f.board.single_change(&b.id).unwrap().merge_approved_sha,
+            Some(head)
+        );
+    }
+
+    #[test]
     fn finalization_retires_queue_and_forced_completion_gets_no_waiver() {
         use crate::board::finalize::{ApprovalContext, FinalizeCommit, FinalizeSource, ShaKind};
         for forced in [false, true] {

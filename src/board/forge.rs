@@ -751,7 +751,7 @@ pub(crate) fn queued_for_change(
     if c.landing_state != "queued" {
         return Ok(None);
     }
-    let tree = super::evidence::check(conn, "queue", &c.id)?;
+    let (version, tree) = super::evidence::checked_version(conn, "queue", &c.id)?;
     let raw = c
         .merge_approval_json
         .as_deref()
@@ -761,13 +761,20 @@ pub(crate) fn queued_for_change(
         number: c.pr_number,
         url: c.pr_url.clone(),
     };
+    let legacy_waiver = version == 0
+        && record.approval.receipt_id.is_none()
+        && record
+            .approval
+            .waived_reason
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     if !record.queued_pr.is_some_and(|p| p.still_names(&pr))
         || c.pr_head_sha != c.merge_approved_sha
         || c.merge_approved_sha.is_none()
         || c.merge_approved_by
             .as_deref()
             .is_none_or(|a| a.trim().is_empty())
-        || tree.is_none()
+        || (tree.is_none() && !legacy_waiver)
     {
         return Ok(None);
     }

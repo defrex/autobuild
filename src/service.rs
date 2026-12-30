@@ -5228,7 +5228,7 @@ impl Service {
         let requested = crate::board::forge::PrIdentity::of(build);
         let pr_label = requested.label();
         let (res, merge_timeout) = match self.forge_merge_client() {
-            Ok(client) => (client.pr_merge(&params), client.merge_timeout()),
+            Ok(client) => (client.merge_checked(&params), client.merge_timeout()),
             Err(err) => (Err(err), crate::forge::client::PR_MERGE_RPC_TIMEOUT),
         };
         let res = match res {

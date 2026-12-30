@@ -681,7 +681,10 @@ impl Landing<'_> {
         {
             return Ok(());
         }
-        let result = client.pr_merge(&PrMergeParams {
+        let result = client.merge_checked(&PrMergeParams {
+            expected_head_branch: Some(p.branch.clone()),
+            expected_base_branch: Some(p.target_branch.clone()),
+            pr_url: p.pr_url.clone(),
             pr_number: p.pr_number,
             head_sha: p.head_sha.clone(),
             auto_merge: Some(auto),

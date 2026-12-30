@@ -266,6 +266,7 @@ pub enum PrMergeStatus {
 #[serde(default)]
 pub struct PrMergeResult {
     pub status: PrMergeStatus,
+    pub head_sha: Option<String>,
     pub merge_commit_sha: Option<String>,
     pub message: Option<String>,
     pub diagnostics: Vec<String>,
@@ -665,6 +666,7 @@ mod tests {
         });
         round_trip_result(&PrMergeResult {
             status: PrMergeStatus::AlreadyMerged,
+            head_sha: Some("abc".into()),
             merge_commit_sha: Some("def".to_string()),
             message: None,
             diagnostics: vec!["d".to_string()],

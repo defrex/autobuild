@@ -84,6 +84,37 @@ impl ForgeAdapterClient {
     }
 
     /// Session deadline: `initialize` plus the operation (`pr.get`, `pr.create`,
+    /// A pre-existing landing can only inherit authority for the exact requested head.
+    pub(crate) fn merge_checked(&self, params: &PrMergeParams) -> Result<PrMergeResult> {
+        use ab_forge_protocol::PrMergeStatus;
+        let result = self.pr_merge(params)?;
+        if result.status == PrMergeStatus::AlreadyMerged && result.head_sha.is_none() {
+            // Older adapters report only the landing commit. Confirm the same PR and branches.
+            let got = self.pr_get(&PrGetParams {
+                pr_number: params.pr_number,
+                pr_url: params.pr_url.clone(),
+                ..Default::default()
+            })?;
+            anyhow::ensure!(
+                got.pr.is_some_and(|pr| pr.merged
+                    && params.pr_number.is_none_or(|n| n == pr.number)
+                    && params.pr_url.as_ref().is_none_or(|u| u == &pr.url)
+                    && params.expected_head_branch.as_ref() == Some(&pr.head_branch)
+                    && params.expected_base_branch.as_ref() == Some(&pr.base_branch)
+                    && !pr.head_sha.is_empty()
+                    && pr.head_sha == params.head_sha),
+                "cannot confirm merged PR at approved head"
+            );
+        } else if result
+            .head_sha
+            .as_ref()
+            .is_some_and(|h| h.is_empty() || h != &params.head_sha)
+        {
+            bail!("forge reported a different head than the approved head");
+        }
+        Ok(result)
+    }
+
     /// `forge.validate`), or only
     /// `initialize` for `pr.merge`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

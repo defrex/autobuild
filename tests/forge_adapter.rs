@@ -4869,3 +4869,22 @@ fn automatic_child_invalidates_only_its_bound_parent_change() -> anyhow::Result<
     );
     Ok(())
 }
+
+#[test]
+fn approval_refuses_an_already_merged_different_or_unknown_head() {
+    let (_tmp, root, state, _, _) = forge_build_with_pr(&[]);
+    let mut data: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    let d = svc(&root, "director", None);
+    for head in ["different", ""] {
+        data["prs"]["42"]["merged"] = json!(true);
+        data["prs"]["42"]["state"] = json!("merged");
+        data["prs"]["42"]["head_sha"] = json!(head);
+        data["prs"]["42"]["merge_commit_sha"] = json!("other-landing");
+        fs::write(&state, data.to_string()).unwrap();
+        let err = d
+            .merge_approve_with("feat", &approve_opts(None, false, false))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("approved head"), "{err:#}");
+        assert!(journal_opt(&root, "feat").is_none());
+    }
+}

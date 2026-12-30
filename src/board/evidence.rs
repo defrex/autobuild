@@ -99,6 +99,14 @@ pub(super) fn seal(db: &Connection, kind: &str, id: &str, tree: Option<&str>) ->
     sign(db, kind, id, if kind == "journal" { 2 } else { 1 }, tree)
 }
 pub(super) fn check(db: &Connection, kind: &str, id: &str) -> Result<Option<String>> {
+    Ok(checked_version(db, kind, id)?.1)
+}
+
+pub(super) fn checked_version(
+    db: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<(i64, Option<String>)> {
     let (version, tree, tag): (i64, Option<String>, Vec<u8>) = db
         .query_row(
             "SELECT version,tree_sha,tag FROM evidence WHERE kind=? AND subject=?",
@@ -116,7 +124,7 @@ pub(super) fn check(db: &Connection, kind: &str, id: &str) -> Result<Option<Stri
         &tag,
     )
     .map_err(|_| anyhow::anyhow!("invalid {kind} signature"))?;
-    Ok(tree)
+    Ok((version, tree))
 }
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {

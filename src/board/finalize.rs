@@ -583,6 +583,8 @@ impl Board {
         } else {
             None
         };
+        // A signed legacy queue can preserve a waiver without a recorded tree.
+        let authorized = direct || queued.is_some();
         let (approval, tree, actor, at) = if let Some(a) = queued {
             (
                 a,
@@ -615,7 +617,7 @@ impl Board {
                 None,
             )
         };
-        let approved = tree.as_ref().and(commit.approved_sha.as_deref());
+        let approved = commit.approved_sha.as_deref().filter(|_| authorized);
         if terminal {
             Self::drain_build_work_tx(
                 &tx,
@@ -736,7 +738,7 @@ impl Board {
                 change.target_branch,
                 parent_build_id,
                 now,
-                if tree.is_some() {
+                if authorized {
                     serde_json::to_string(&approval)?
                 } else {
                     "{}".to_owned()

@@ -256,6 +256,7 @@ fn reconcile(pr: &PullInfo, head_sha: &str, precheck: bool) -> Result<(), Outcom
     if w.merged {
         let mut res = PrMergeResult {
             status: PrMergeStatus::AlreadyMerged,
+            head_sha: Some(w.head_sha.clone()),
             merge_commit_sha: w.merge_commit_sha.clone(),
             message: None,
             diagnostics: Vec::new(),
@@ -401,6 +402,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
             }
             return Ok(PrMergeResult {
                 status: PrMergeStatus::Merged,
+                head_sha: Some(head_sha),
                 merge_commit_sha,
                 message: None,
                 diagnostics,
@@ -452,6 +454,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
     match repo.client.graphql(AUTO_MERGE_MUTATION, variables) {
         Ok(_) => Ok(PrMergeResult {
             status: PrMergeStatus::Queued,
+            head_sha: Some(head_sha),
             merge_commit_sha: None,
             message: Some(format!(
                 "auto-merge enabled for PR #{number}; it lands when GitHub's requirements pass"
