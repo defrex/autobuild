@@ -613,7 +613,7 @@ Each verification runs the API repository's commands in its worktree. An assignm
 
 ## Landing named changes
 
-For a Shop Build with API and web changes, link the verified API PR and have the assigned Project Lead approve it under director policy.
+For a Shop Build with API and web changes, add `--profile PATH` after `ab` when using a profile. Then link the verified API PR and have the assigned Project Lead approve it under director policy.
 
 ```sh
 ab build update --build shop --change api --pr-number 42

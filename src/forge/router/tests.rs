@@ -501,6 +501,59 @@ fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()>
         }
     }
     assert_eq!(bodies(&db, "shop").len(), 2);
+    use crate::board::finalize::ApprovalContext;
+    use crate::board::forge::{PrIdentity, PrObservation, QueuedMergeRequest};
+    let url = "https://example.org/api/pull/42";
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    db.observe(
+        None,
+        &b.id,
+        &PrObservation {
+            url: Some(url),
+            ..Default::default()
+        },
+        Some(&api),
+    )?;
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    crate::git::git_stdout(
+        &repos[0].main_root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    )?;
+    let old = crate::git::head_sha(&repos[0].main_root)?;
+    let approval = ApprovalContext {
+        waived_by: Some("director".into()),
+        waived_reason: Some("old revision only".into()),
+        ..Default::default()
+    };
+    db.queue_change(
+        &QueuedMergeRequest {
+            build_id: &b.id,
+            actor: "director",
+            head_sha: &old,
+            approval: &approval,
+            requested: &PrIdentity {
+                number: Some(42),
+                url: Some(url.into()),
+            },
+            notices: &[],
+        },
+        Some("abc"),
+        Some(&api),
+    )?;
+    let queued = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(
+        crate::board::forge::queued_for_change(db.conn(), &queued)?,
+        Some(approval)
+    );
     let mut merged = EventPrMerged {
         build_id: Some(api.id.clone()),
         branch: "feature".into(),
@@ -514,7 +567,14 @@ fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()>
         (
             0,
             EventPrMerged {
-                head_sha: Some("stale".into()),
+                branch: "different".into(),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                pr_url: Some("https://example.org/other/pull/42".into()),
                 ..merged.clone()
             },
         ),
@@ -545,6 +605,7 @@ fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()>
             RouteOutcome::Dropped
         );
     }
+    merged.head_sha = Some("newer".into());
     merged.merge_commit_sha = Some("landed".into());
     for _ in 0..2 {
         assert_eq!(
@@ -561,6 +622,10 @@ fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()>
         "active"
     );
     let j = Board::journal_for(db.conn(), &api.id)?.unwrap();
-    assert!(j.approval.receipt_id.is_none() && j.is_complete());
+    assert_eq!(j.approval, ApprovalContext::default());
+    assert!(j.is_complete());
+    let landed = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(landed.pr_head_sha.as_deref(), Some("newer"));
+    assert_eq!(landed.merge_approved_sha, None);
     Ok(())
 }

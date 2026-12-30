@@ -207,11 +207,7 @@ pub(crate) fn insert(
             "unselected change repository"
         );
     }
-    ensure!(
-        !db.prepare("SELECT 1 FROM leases WHERE resource=? AND expires_at>?")?
-            .exists(params![source_fence(repo, c.target_branch), now_rfc3339()])?,
-        "integration target is landing"
-    );
+    check_target(db, repo, c.target_branch)?;
     let inferred = if legacy {
         active_parent(db, build, repo, c.target_branch)?
     } else {
@@ -725,6 +721,14 @@ impl Board {
 pub(crate) fn by_id(db: &Connection, id: &str) -> Result<Change> {
     Ok(db.query_row("SELECT * FROM changes WHERE id=?", [id], row)?)
 }
+pub(crate) fn check_target(db: &Connection, repo: &str, target: &str) -> Result<()> {
+    ensure!(
+        !db.prepare("SELECT 1 FROM leases WHERE resource=? AND expires_at>?")?
+            .exists(params![source_fence(repo, target), now_rfc3339()])?,
+        "integration target is landing"
+    );
+    Ok(())
+}
 pub(crate) fn source_fence(repo: &str, branch: &str) -> String {
     format!("landing-source:{}:{repo}:{branch}", repo.len())
 }
@@ -800,12 +804,22 @@ impl Change {
         }
         anyhow::bail!("integration destination changed")
     }
+    pub(super) fn same_binding(&self, c: &Change) -> bool {
+        c.id == self.id
+            && c.build_id == self.build_id
+            && c.repository_id == self.repository_id
+            && c.name == self.name
+            && c.checkout_path == self.checkout_path
+            && c.integration_change_id == self.integration_change_id
+            && c.worktree_path == self.worktree_path
+            && c.owns_worktree == self.owns_worktree
+            && c.branch == self.branch
+            && c.target_branch == self.target_branch
+    }
     pub(crate) fn current(&self, db: &Connection) -> Result<Change> {
         let c = by_id(db, &self.id)?;
         ensure!(
-            c.build_id == self.build_id
-                && c.integration_change_id == self.integration_change_id
-                && c.worktree_path == self.worktree_path
+            self.same_binding(&c)
                 && c.landing_state == self.landing_state
                 && c.pr_number == self.pr_number
                 && c.pr_url == self.pr_url
@@ -854,8 +868,7 @@ impl Change {
                 && self.pr_url.as_ref().is_none_or(|s| s == &p.url)
                 && p.head_branch == self.branch
                 && p.base_branch == self.target_branch
-                && !p.head_sha.is_empty()
-                && self.pr_head_sha.as_ref().is_none_or(|s| s == &p.head_sha),
+                && !p.head_sha.is_empty(),
             "PR identity, branches or revision mismatch"
         );
         Ok(())

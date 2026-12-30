@@ -1257,6 +1257,118 @@ mod tests {
     }
 
     #[test]
+    fn landing_commit_distinguishes_observation_from_relink() -> anyhow::Result<()> {
+        use crate::board::finalize::{FinalizeCommit, FinalizeSource, ShaKind};
+        use FinalizeSource::*;
+        for (source, observed, number, allowed) in [
+            (LocalMerge, "other", 42, true),
+            (ForgeMerge, "approved", 42, true),
+            (ForgeMerge, "other", 42, false),
+            (ForgeMerge, "approved", 43, false),
+            (MergeComplete, "other", 42, true),
+            (ForgeEvent, "other", 42, true),
+            (MergeComplete, "approved", 43, false),
+            (ForgeEvent, "approved", 43, false),
+        ] {
+            let (_tmp, mut db) = board();
+            build(&mut db, "a");
+            let b = link(&mut db, "a", None, Some(42));
+            let selected = db.single_change(&b.id)?;
+            let mut commit = FinalizeCommit::local_merge(&b.id, "user", "landed");
+            commit.source = source;
+            commit.approved_sha = Some("approved".into());
+            if source != LocalMerge {
+                commit.pr_backed = true;
+                commit.pr_number = Some(42);
+                commit.sha_kind = ShaKind::ForgeMergeCommit;
+            }
+            if matches!(source, LocalMerge | ForgeMerge) {
+                db.record_verify_receipt(
+                    &b.id,
+                    "receipt",
+                    "approved",
+                    "tree",
+                    true,
+                    true,
+                    &[],
+                    "log",
+                )?;
+                commit.approval.receipt_id = Some("receipt".into());
+            }
+            if commit.pr_backed {
+                db.set_build_pr("a", PrLinkUpdate::Clear)?;
+                assert!(db.commit_change(None, &commit, Some(&selected)).is_err());
+                assert!(Board::journal_for(db.conn(), &selected.id)?.is_none());
+                link(&mut db, "a", None, Some(42));
+            }
+            // The adapter returns after a watch poll has completed the PR link.
+            if number != 42 {
+                link(&mut db, "a", None, Some(number));
+            }
+            db.apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    url: Some(&format!("https://example.org/project/pull/{number}")),
+                    number: Some(number),
+                    head_sha: Some(observed),
+                    state: Some("open"),
+                },
+            )?;
+            let outcome = db.commit_change(None, &commit, Some(&selected));
+            assert_eq!(
+                outcome.is_ok(),
+                allowed,
+                "{source:?} {observed} {number}: {outcome:?}"
+            );
+            let journal = Board::journal_for(db.conn(), &selected.id)?;
+            assert_eq!(journal.is_some(), allowed);
+            if let Some(j) = journal {
+                assert_eq!(j.approval, commit.approval);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_landing_survives_watch_invalidating_queue() -> anyhow::Result<()> {
+        use crate::board::finalize::{FinalizeCommit, FinalizeSource, ShaKind};
+        let (_tmp, mut db) = board();
+        build(&mut db, "a");
+        let b = link(&mut db, "a", None, Some(42));
+        db.record_verify_receipt(&b.id, "old", "before", "tree", true, true, &[], "log")?;
+        let approval = ApprovalContext {
+            receipt_id: Some("old".into()),
+            ..Default::default()
+        };
+        record(&mut db, &b, &PrIdentity::of(&b), "before", &approval, &[]);
+        let selected = db.single_change(&b.id)?;
+        assert_eq!(selected.landing_state, "queued");
+        let commit = FinalizeCommit {
+            source: FinalizeSource::MergeComplete,
+            sha_kind: ShaKind::ForgeMergeCommit,
+            approved_sha: Some("after".into()),
+            pr_backed: true,
+            pr_number: Some(42),
+            ..FinalizeCommit::local_merge(&b.id, "user", "landed")
+        };
+        db.apply_forge_pr_observation(
+            None,
+            &b.id,
+            &PrObservation {
+                head_sha: Some("after"),
+                ..Default::default()
+            },
+        )?;
+        let active = db.single_change(&b.id)?;
+        assert_eq!(active.landing_state, "active");
+        db.commit_change(None, &commit, Some(&selected))?;
+        let journal = Board::journal_for(db.conn(), &selected.id)?.unwrap();
+        assert_eq!(journal.approval, ApprovalContext::default());
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_pr_head_refuses_queue_and_edited_queue_is_untrusted() {
         let (_tmp, mut board) = board();
         build(&mut board, "a");

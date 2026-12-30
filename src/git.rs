@@ -1958,6 +1958,25 @@ bare
     }
 
     #[test]
+    fn merge_approved_rejects_moved_source_before_mutating_target() {
+        let repo = init_repo();
+        let root = repo.path();
+        let approved = head_sha(root).unwrap();
+        git_ok(root, &["switch", "-c", "feature"]);
+        git_ok(root, &["commit", "--allow-empty", "-m", "move"]);
+        git_ok(root, &["switch", "main-v2"]);
+        let error = merge_approved(root, "main-v2", "feature", &approved, "land", None, &|| {
+            panic!("checked out target")
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("source revision changed"),
+            "{error}"
+        );
+        assert_eq!(head_sha(root).unwrap(), approved);
+    }
+
+    #[test]
     fn merge_case3_resolver_error_leaves_no_temp_worktree() {
         let tmp = repo_with_unchecked_out_target();
         let root = tmp.path();

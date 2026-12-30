@@ -134,6 +134,10 @@ fn fixture() -> Fx {
 
 /// [`fixture`] with an explicit config, optionally with a second verified child (`child2`).
 fn fixture_with(config: &str, second_child: bool) -> Fx {
+    parent_fixture(config, second_child, false)
+}
+
+fn parent_fixture(config: &str, second_child: bool, multi_parent: bool) -> Fx {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     git(&root, &["init", "-q", "-b", "main"]);
@@ -204,6 +208,27 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
         assert!(r.clean && r.passed);
     }
 
+    if multi_parent {
+        let web = root.join(".autobuild/integration-web");
+        autobuild::git::create_worktree(&root, "main", "integration-web", &web).unwrap();
+        board(&root)
+            .add_change(
+                &parent.id,
+                autobuild::board::NewChange {
+                    name: "web",
+                    checkout: &autobuild::context::CheckoutBinding::new(&root).unwrap(),
+                    worktree_path: &web,
+                    owns_worktree: false,
+                    branch: "integration-web",
+                    target_branch: "main",
+                    head_sha: None,
+                    integration_change_id: None,
+                },
+            )
+            .unwrap();
+        d.verify_selected(Some("parent"), None, Some("web"), None)
+            .unwrap();
+    }
     let res = d.merge_complete_with_hooks(
         "child",
         true,
@@ -1451,4 +1476,28 @@ fn admission_lock_success_resets_escalation_gate() {
     assert_eq!(job_status(&root, &job_b), "queued");
     sup.tick_once().unwrap();
     assert_eq!(escalations(&root, pid), 1, "tick 4: second-tick refusal");
+}
+
+#[test]
+fn remote_sync_fast_forwards_only_the_bound_parent_change() -> anyhow::Result<()> {
+    let fx = parent_fixture(VERIFY_TOML, false, true);
+    let db = board(&fx.root);
+    let parent = db.get_build_by_slug("parent")?.unwrap();
+    let web = db.get_change(&parent.id, "web")?.unwrap();
+    assert!(web.verify_receipt_id.is_some());
+    assert_eq!(run_exec(&fx.root, None)?.status, RunStatus::Completed);
+    assert_eq!(git(&fx.parent_wt, &["rev-parse", "HEAD"]), fx.tip);
+    let api = db
+        .list_changes(&parent.id)?
+        .into_iter()
+        .find(|c| c.branch == "ab/parent")
+        .unwrap();
+    assert_eq!(api.head_sha, Some(fx.tip));
+    assert_eq!(api.verify_status, "none");
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().verify_receipt_id,
+        web.verify_receipt_id
+    );
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+    Ok(())
 }

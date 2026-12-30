@@ -549,9 +549,6 @@ fn route_pr_merged(
         selected.validate_pr(&pr)?;
         head = Some(pr.head_sha);
     }
-    if head.is_some() && selected.pr_head_sha.is_some() && head != selected.pr_head_sha {
-        return unmatched(ctx, "event.pr_merged", &ev.branch);
-    }
     if (build.change_count > 1 || build.completion_mode == "explicit")
         && ev.pr_number.is_none()
         && ev.pr_url.as_deref().is_none_or(str::is_empty)

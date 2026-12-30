@@ -1051,6 +1051,67 @@ fn verification_respects_live_specialist_assignments() -> anyhow::Result<()> {
             ..change("web", &binding)
         },
     )?;
+    let assigned = launch(&mut db, "coder", true, Some("api"))?;
+    for (args, success) in [
+        (
+            vec!["build", "update", "--change", "api", "--pr-number", "42"],
+            true,
+        ),
+        (
+            vec!["build", "update", "--change", "web", "--pr-number", "43"],
+            false,
+        ),
+        (
+            vec![
+                "build",
+                "update",
+                "--change",
+                "api",
+                "--pr",
+                "https://example.org/pull/44",
+                "--status",
+                "active",
+            ],
+            false,
+        ),
+        (
+            vec![
+                "merge",
+                "approve",
+                "shop",
+                "--change",
+                "api",
+                "--waive-verify",
+                "override",
+            ],
+            false,
+        ),
+        (
+            vec!["merge", "complete", "shop", "--change", "api", "--force"],
+            false,
+        ),
+    ] {
+        let out = sanitized_command(env!("CARGO_BIN_EXE_ab"))
+            .current_dir(root)
+            .env("AB_ACTOR", "coder:shop")
+            .env("AB_ROLE", "coder")
+            .env("AB_BUILD", "shop")
+            .env("AB_TURN_ID", &assigned)
+            .args(&args)
+            .output()?;
+        assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{out:?}"
+        );
+    }
+    assert_eq!(db.get_change(&b.id, "api")?.unwrap().pr_number, Some(42));
+    assert_eq!(db.get_change(&b.id, "web")?.unwrap().pr_number, None);
+    db.finish_turn_run(&assigned, Some(0), 1, None, None)?;
+    db.conn().execute(
+        "UPDATE specialist_jobs SET status='completed' WHERE turn_id=?",
+        [&assigned],
+    )?;
     let reader = launch(&mut db, "tester", false, None)?;
     run("tester", &reader, &[], Some("--change NAME"));
     assert_eq!(counts(&db)?, (1, 1));

@@ -2373,3 +2373,155 @@ while ! test -f "$s/release"; do sleep .05; done
     assert!(state.join("duplicate").exists());
     up.stop();
 }
+
+#[test]
+fn shop_landing_cookbook_and_repository_watches() -> anyhow::Result<()> {
+    use serde_json::json;
+    let tmp = planning_profile();
+    let root = tmp.path();
+    let file = root.join("profile.toml");
+    let mut config = fs::read_to_string(&file)?;
+    config.push_str("\n[checkouts]\napi='api'\nweb='web'\n");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_forge_adapter.py");
+    for repo in ["api", "web"] {
+        let path = root.join(repo);
+        fs::create_dir(&path)?;
+        support::init_quiet_git_repo(&path);
+        fixture_git(
+            &path,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ],
+        );
+        let command = json!([
+            "python3",
+            adapter,
+            "--state-file",
+            root.join(format!("{repo}.json")),
+            "--trace-file",
+            root.join(format!("{repo}.trace")),
+            "--merge-mode",
+            "queued"
+        ]);
+        config.push_str(&format!(
+            "
+[inline.repos.{repo}]
+base_branch='main'
+[inline.repos.{repo}.verify]
+commands=['echo {repo}']
+[inline.repos.{repo}.forge]
+provider='command'
+command={command}
+"
+        ));
+    }
+    fs::write(&file, config)?;
+    let mut ctx = RuntimeContext::profile(&file)?;
+    drop(ctx.admit(&[])?);
+    let db = ctx.open_existing()?;
+    ok(profile(root).args(["--source", "shop", "ticket", "create", "Shop"]));
+    ok(profile(root).args([
+        "--source",
+        "shop",
+        "build",
+        "start",
+        "25",
+        "--slug",
+        "shop",
+        "--plan-first",
+    ]));
+    for repo in ["api", "web"] {
+        ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
+            "--repo", repo, "worktree", "create", repo, "--build", "shop",
+        ]));
+    }
+    let b = db.get_build_by_slug("shop")?.unwrap();
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    let web = db.get_change(&b.id, "web")?.unwrap();
+    let head = autobuild::git::head_sha(Path::new(&api.worktree_path))?;
+    let state = root.join("api.json");
+    let mut data = json!({"prs":{"42":{"number":42,"url":"https://example.org/api/pull/42",
+        "title":"API","state":"open","head_branch":api.branch,"base_branch":"main",
+        "head_sha":head,"mergeable":true,"merged":false}}});
+    fs::write(&state, data.to_string())?;
+    let section = COOKBOOK.split_once("## Landing named changes").unwrap().1;
+    let run =
+        |line: &str| ok(profile(root).args(line.strip_prefix("ab ").unwrap().split_whitespace()));
+    for line in section
+        .split("```sh\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap()
+        .lines()
+    {
+        run(line);
+    }
+    let queued = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(queued.landing_state, "queued");
+    assert_eq!(queued.merge_approved_sha.as_deref(), Some(head.as_str()));
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    for (repo, change) in [("api", &api), ("web", &web)] {
+        let trace = root.join(format!("{repo}.trace"));
+        up.wait(|_| {
+            fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| {
+                    let Ok(request) = serde_json::from_str::<Value>(line) else {
+                        return false;
+                    };
+                    let tracked = &request["params"]["tracked"];
+                    request["method"] == "watch.start"
+                        && tracked.as_array().unwrap().len() == 1
+                        && tracked[0]["build_id"] == change.id
+                        && tracked[0]["branch"] == change.branch
+                })
+        });
+    }
+    up.stop();
+    let pr = &mut data["prs"]["42"];
+    pr["merged"] = json!(true);
+    pr["state"] = json!("merged");
+    pr["head_sha"] = json!("newer");
+    pr["merge_commit_sha"] = json!("landed");
+    fs::write(&state, data.to_string())?;
+    let complete = section
+        .split('`')
+        .find(|s| s.starts_with("ab merge complete"))
+        .unwrap();
+    run(complete);
+    run(complete); // reopens and verifies the signed journal
+    let landed = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(landed.landing_state, "merged");
+    assert_eq!(landed.pr_head_sha.as_deref(), Some("newer"));
+    assert_eq!(landed.merge_approved_sha, None);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM build_finalizations j JOIN evidence e ON e.kind='journal' AND e.subject=j.change_id WHERE j.source='merge_complete' AND j.approval_context_json='{}' AND j.merged_sha='landed' AND j.ticket_state='not_applicable'"
+        ),
+        1
+    );
+    assert_eq!(
+        db.get_change(&b.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    assert_ne!(db.get_build_by_slug("shop")?.unwrap().status, "merged");
+    assert_ne!(
+        db.get_ticket(b.ticket_id.as_deref().unwrap())?
+            .unwrap()
+            .status,
+        "done"
+    );
+    Ok(())
+}

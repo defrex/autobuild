@@ -1188,6 +1188,45 @@ fn coordination_only_parent_does_not_select_child_targets() -> anyhow::Result<()
         assert!(change.integration_change_id.is_none());
         assert_eq!(change.target_branch, "main");
     }
+    // Ticket ancestry does not turn the branchless node into a Git target.
+    for (name, target) in [
+        ("api-feature", "ab/api"),
+        ("docs-feature", "ab/docs"),
+        ("direct", "main"),
+    ] {
+        let ticket = svc.ticket_create_with_options(
+            name,
+            "Spec",
+            "ready",
+            Some(target),
+            autobuild::board::CreateTicketOptions {
+                parent_id: Some(parent.id.clone()),
+                ..Default::default()
+            },
+        )?;
+        let child =
+            svc.build_start_detailed(&ticket.id, Some(name), Some(target), &Default::default())?;
+        let db = svc.open_board()?;
+        let change = db.single_change(&child.build.id)?;
+        let expected = if target == "main" {
+            None
+        } else {
+            let integration = db
+                .get_build_by_slug(target.strip_prefix("ab/").unwrap())?
+                .unwrap();
+            let error = svc
+                .merge_approve(&integration.slug, Some("test"), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(name) && error.contains("1 active child"),
+                "{error}"
+            );
+            Some(db.single_change(&integration.id)?.id)
+        };
+        assert_eq!(change.integration_change_id, expected);
+        assert_eq!(change.target_branch, target);
+    }
     let board = svc.open_board()?;
     assert_eq!(
         board.get_build_by_slug("coordinate")?.unwrap().change_count,
@@ -1363,5 +1402,56 @@ fn reactive_worktree_grants_require_a_binding_only_for_pinned_homes() -> anyhow:
         "{out:?}"
     );
     board.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    Ok(())
+}
+
+#[test]
+fn named_landing_requires_both_owner_and_live_merge_grant() -> anyhow::Result<()> {
+    let (tmp, s) = setup();
+    let mut db = s.open_board()?;
+    let build = db.create_build_with_owner(
+        "active",
+        None,
+        "main",
+        "ab/active",
+        "/tmp/active",
+        None,
+        10,
+        Some("shop-lead"),
+        None,
+    )?;
+    let change = db.single_change(&build.id)?;
+    for (actor, reason) in [
+        ("docs-lead", "assigned Project Lead"),
+        ("shop-lead", "merge grant required"),
+    ] {
+        let turn = db.start_turn_run(None, actor, None, "sh:true", None, None)?;
+        db.conn().execute(r#"INSERT INTO turn_bindings(turn_id,home,requested,initial,grants) VALUES(?1,?2,?2,0,'["*"]')"#,rusqlite::params![turn.id,tmp.path().to_str()])?;
+        if actor == "shop-lead" {
+            db.conn().execute(
+                "UPDATE turn_bindings SET grants='[]' WHERE turn_id=?",
+                [&turn.id],
+            )?;
+        }
+        for args in [
+            vec!["approve", "active", "--waive-verify", "override"],
+            vec!["complete", "active", "--force"],
+        ] {
+            let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+                .env("AB_ACTOR", actor)
+                .env("AB_ROLE", actor)
+                .env("AB_TURN_ID", &turn.id)
+                .arg("merge")
+                .args(args)
+                .args(["--change", &change.name])
+                .output()?;
+            assert!(
+                !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{out:?}"
+            );
+        }
+        db.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    }
+    assert_eq!(db.single_change(&build.id)?.landing_state, "active");
     Ok(())
 }

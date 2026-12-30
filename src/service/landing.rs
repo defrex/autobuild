@@ -124,3 +124,143 @@ impl Service {
         Ok(c)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::board::{BuildCoordination, NewChange, assignments::Pin, changes::source_fence};
+    use crate::context::CheckoutBinding;
+    use crate::worktree_lock::WorktreeLock;
+
+    #[test]
+    fn partial_landing_fences_registration_and_parent_writers() -> Result<()> {
+        for remote in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git::git_stdout(root, &["init", "-qb", "main"])?;
+            git::git_stdout(root, &["config", "user.name", "Test"])?;
+            git::git_stdout(root, &["config", "user.email", "test@example.org"])?;
+            git::git_stdout(root, &["commit", "--allow-empty", "-qm", "initial"])?;
+            fs::write(
+                root.join("autobuild.toml"),
+                "base_branch='main'\n[verify]\ncommands=['true']\n",
+            )?;
+            let service = Service::for_repo(root.into(), "user".into(), None)?;
+            let mut board = service.open_board()?;
+            let checkout = CheckoutBinding::new(root)?;
+            let coord = |slug| BuildCoordination {
+                slug,
+                lead_home: root,
+                ticket_id: None,
+                owner: None,
+                inherited: None,
+                turns_budget: 10,
+            };
+            let parent = board.create_build_with_changes(coord("parent"), &[])?;
+            let child = board.create_build_with_changes(coord("child"), &[])?;
+            let api = root.join("api");
+            let web = root.join("web");
+            let feature = root.join("feature");
+            for (name, path) in [("api", &api), ("web", &web), ("feature", &feature)] {
+                git::create_worktree(root, "main", name, path)?;
+            }
+            let change = |name, worktree_path| NewChange {
+                name,
+                checkout: &checkout,
+                worktree_path,
+                owns_worktree: false,
+                branch: name,
+                target_branch: "main",
+                head_sha: None,
+                integration_change_id: None,
+            };
+            let target = board.add_change(&parent.id, change("api", &api))?;
+            board.add_change(&parent.id, change("web", &web))?;
+            let registration = || NewChange {
+                target_branch: "api",
+                integration_change_id: Some(&target.id),
+                ..change("feature", &feature)
+            };
+            let fence = LandingLease::take(
+                &board,
+                source_fence(&target.repository_id, "api"),
+                "landing",
+                300,
+            )?
+            .unwrap();
+            let error = board.add_change(&child.id, registration()).unwrap_err();
+            assert!(
+                error.to_string().contains("integration target is landing"),
+                "{error}"
+            );
+            assert!(board.list_changes(&child.id)?.is_empty());
+            drop(fence);
+            board.add_change(&child.id, registration())?;
+            git::git_stdout(&feature, &["commit", "--allow-empty", "-qm", "feature"])?;
+            let before = git::head_sha(&api)?;
+            let verify = |name| service.verify_selected(Some("parent"), None, Some(name), None);
+            verify("api")?;
+            let sibling = verify("web")?.receipt.id;
+            let selected = Service::for_repo(root.into(), "user".into(), None)?.select_landing(
+                None,
+                Some("child"),
+                Some("feature"),
+                None,
+            )?;
+            let approve = || selected.merge_approve("child", Some("local test"), false);
+            if remote {
+                selected.merge_complete("child", true)?;
+            } else {
+                let key = Pin::resolve(&api)?.resource();
+                let writer = LandingLease::take(&board, key.clone(), "writer", 300)?.unwrap();
+                assert!(
+                    approve()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("worktree write lease")
+                );
+                drop(writer);
+                let lock = WorktreeLock::writer(
+                    board.path().parent().unwrap(),
+                    Some(&key),
+                    None,
+                    Duration::ZERO,
+                )?
+                .unwrap();
+                assert!(approve().unwrap_err().to_string().contains("worktree lock"));
+                drop(lock);
+                assert_eq!(git::head_sha(&api)?, before);
+                assert!(
+                    board
+                        .get_change(&parent.id, "api")?
+                        .unwrap()
+                        .verify_receipt_id
+                        .is_some()
+                );
+                approve()?;
+            }
+            let after = git::head_sha(&api)?;
+            assert_eq!(after == before, remote);
+            let updated = board.get_change(&parent.id, "api")?.unwrap();
+            assert_eq!(updated.head_sha, Some(after));
+            assert_eq!(updated.verify_receipt_id, None);
+            assert_eq!(
+                board
+                    .get_change(&parent.id, "web")?
+                    .unwrap()
+                    .verify_receipt_id,
+                Some(sibling)
+            );
+            assert_ne!(board.get_build_by_slug("child")?.unwrap().status, "merged");
+            let messages = board.read_messages(Some("parent"), None, None, 50)?;
+            let notices: Vec<_> = messages
+                .iter()
+                .filter(|m| m.body.contains("Re-verify --change api"))
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].body.contains("git pull --ff-only"), remote);
+            assert_eq!(notices[0].body.contains("verify waived by"), !remote);
+        }
+        Ok(())
+    }
+}

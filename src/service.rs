@@ -5051,9 +5051,7 @@ impl Service {
                     pr.head_sha == head_sha,
                     "remote head differs from approved revision"
                 );
-                let mut expected = change.clone();
-                expected.pr_head_sha = Some(head_sha.clone());
-                expected.validate_pr(&pr)?;
+                change.validate_pr(&pr)?;
                 change.current(board.conn())?;
                 self.require_landing_authority(slug, "approve and execute a merge")?;
             }

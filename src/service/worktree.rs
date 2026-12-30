@@ -297,6 +297,7 @@ impl Session<'_> {
             }
             self.authorize(db, b, false)?;
             changes::available(db, &b.id)?;
+            changes::check_target(db, repo, target)?;
             ensure!(
                 changes::active_parent(db, &b.id, repo, target)? == parent,
                 "integration destination changed"

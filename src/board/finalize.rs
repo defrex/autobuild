@@ -526,14 +526,37 @@ impl Board {
             }));
         }
         if let Some(c) = selected {
-            c.current(&tx)?;
-            change.check_destination(
-                &tx,
-                matches!(
-                    commit.source,
-                    FinalizeSource::MergeComplete | FinalizeSource::ForgeEvent
-                ),
-            )?;
+            let external = matches!(
+                commit.source,
+                FinalizeSource::MergeComplete | FinalizeSource::ForgeEvent
+            );
+            // A watch may invalidate a queue while reporting a newer external landing.
+            anyhow::ensure!(
+                c.same_binding(&change)
+                    && (c.landing_state == change.landing_state
+                        || (external
+                            && c.landing_state == "queued"
+                            && change.landing_state == "active")),
+                "change binding or landing state changed"
+            );
+            if commit.pr_backed {
+                let identity = |row: &super::Change| super::forge::PrIdentity {
+                    number: row.pr_number,
+                    url: row.pr_url.clone(),
+                };
+                let requested = identity(c);
+                let current = identity(&change);
+                // Legacy branch discovery can have no link at either snapshot.
+                anyhow::ensure!(
+                    (requested == current || requested.still_names(&current))
+                        && !matches!((commit.pr_number, current.number), (Some(a), Some(b)) if a != b)
+                        && (external
+                            || c.pr_head_sha == change.pr_head_sha
+                            || change.pr_head_sha == commit.approved_sha),
+                    "change or PR binding changed"
+                );
+            }
+            change.check_destination(&tx, external)?;
         }
         let terminal = build.completion_mode == "automatic" && build.change_count == 1;
         match build.status.as_str() {
@@ -751,11 +774,12 @@ impl Board {
                 params![(!change.owns_worktree).then_some("external"),
                         if parent_active {STEP_DONE}else{STEP_NOT_APPLICABLE},now,change.id])?;
             let body = format!(
-                "Landed {}/{} into {} at {}. Build remains open.",
+                "Landed {}/{} into {} at {}. Build remains open.{}",
                 build.slug,
                 crate::forge::ForgeText(&change.name),
                 crate::forge::ForgeText(&change.target_branch),
-                crate::forge::ForgeText(commit.merged_sha.as_deref().unwrap_or("unknown"))
+                crate::forge::ForgeText(commit.merged_sha.as_deref().unwrap_or("unknown")),
+                crate::forge::neutralize_mentions(&crate::finalize::approval_notes(&approval))
             );
             let quiet = super::PostOptions {
                 build_id: Some(&build.id),
