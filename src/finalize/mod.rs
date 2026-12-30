@@ -19,10 +19,10 @@ use uuid::Uuid;
 
 use crate::board::finalize::{
     ApprovalContext, BuildFinalization, ClaimOutcome, CommitOutcome, FinalizeClaim, FinalizeCommit,
-    FinalizeSource, FinalizeStep, NOTICES_DEFERRED_POSTED, STEP_DONE, STEP_PENDING, ShaKind,
-    StepPost, StepTx, TicketFailure, TicketFailureOutcome, append_last_error_tx, cas_step_tx,
-    complete_if_settled_tx, get_finalization_tx, post_all_tx, record_cleanup_done_tx,
-    record_ticket_failure_tx, run_intake_step_tx,
+    FinalizeSource, FinalizeStep, NOTICES_DEFERRED_POSTED, STEP_DONE, STEP_NOT_APPLICABLE,
+    STEP_PENDING, ShaKind, StepPost, StepTx, TicketFailure, TicketFailureOutcome,
+    append_last_error_tx, cas_step_tx, complete_if_settled_tx, get_finalization_tx, post_all_tx,
+    record_cleanup_done_tx, record_ticket_failure_tx, run_intake_step_tx,
 };
 use crate::board::forge::Guarded;
 use crate::board::queries::channel_for_build_conn;
@@ -498,7 +498,10 @@ fn base_outcome(build: Build, journal: Option<BuildFinalization>) -> FinalizeOut
         } else {
             RunStatus::Pending
         },
-        cleanup: journal.as_ref().map(cleanup_report_from_journal),
+        cleanup: journal
+            .as_ref()
+            .filter(|j| j.cleanup_state != STEP_NOT_APPLICABLE)
+            .map(cleanup_report_from_journal),
         ticket: journal.as_ref().map(|j| j.ticket_state.clone()),
         parent_build_slug: parent.as_ref().map(|p| p.slug.clone()),
         parent_verify_invalidated: parent.as_ref().is_some_and(|p| p.verify_invalidated),

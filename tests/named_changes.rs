@@ -1212,3 +1212,66 @@ fn unsigned_v5_upgrade_keeps_specialist_binding_and_receipt() -> anyhow::Result<
     assert!(repaired.conn().prepare("SELECT 1 FROM sqlite_schema WHERE name='specialist_migration_fence' AND sql LIKE '%ab_change_writer_v6%'")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn upgraded_board_binds_siblings_created_together_in_reverse_order() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path();
+    let path = home.join("board.db");
+    let db = Board::open_and_init(&path)?;
+    // Simulate the previous schema, whose triggers prohibited sibling destinations.
+    db.conn().execute_batch(
+        "DROP TRIGGER change_check_v2_INSERT;
+         DROP TRIGGER change_check_v2_UPDATE;
+         CREATE TRIGGER change_check_INSERT BEFORE INSERT ON changes
+         WHEN NEW.integration_change_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'old insert'); END;
+         CREATE TRIGGER change_check_UPDATE BEFORE UPDATE ON changes
+         WHEN NEW.integration_change_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'old update'); END;",
+    )?;
+    drop(db);
+    let mut db = Board::open_and_init(&path)?;
+    let repo = checkout(&home.join("repo"));
+    assert!(
+        Command::new("git")
+            .current_dir(&repo.main_root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial"
+            ])
+            .status()?
+            .success()
+    );
+    let feature = home.join("feature");
+    assert!(
+        Command::new("git")
+            .current_dir(&repo.main_root)
+            .args(["branch", "-M", "core"])
+            .status()?
+            .success()
+    );
+    autobuild::git::create_worktree(&repo.main_root, "core", "feature", &feature)?;
+    let build = db.create_build_with_changes(
+        coord("stack", home),
+        &[
+            NewChange {
+                worktree_path: &feature,
+                target_branch: "core",
+                ..change("feature", &repo)
+            },
+            NewChange {
+                branch: "core",
+                ..change("core", &repo)
+            },
+        ],
+    )?;
+    let target = db.get_change(&build.id, "core")?.unwrap();
+    let child = db.get_change(&build.id, "feature")?.unwrap();
+    assert_eq!(child.integration_change_id, Some(target.id));
+    Ok(())
+}

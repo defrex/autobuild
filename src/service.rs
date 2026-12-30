@@ -589,6 +589,8 @@ pub struct BuildStartOutcome {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeCompleteResponse {
+    pub parent_build_slug: Option<String>,
+    pub parent_verify_invalidated: bool,
     pub already_finalized: bool,
     pub resumed: bool,
     pub finalization_complete: bool,
@@ -4976,7 +4978,13 @@ impl Service {
             // Already merged and finalized: a successful no-op (no posts, lease or
             // finalization), matching `ab merge complete` (forge.md §5.2).
             let journal = Board::journal_for(board.conn(), &change.id)?;
-            return Ok(Self::already_finalized_response(build, journal));
+            let path = match journal.as_ref().and_then(|j| j.source_kind()) {
+                Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
+                None if build.pr_number.is_none() => "local",
+                _ => "forge",
+            };
+            let out = crate::finalize::already_finalized_outcome(build, journal);
+            return Ok(self.merge_response_from_outcome(out, &change.target_branch, None, path));
         }
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
@@ -5576,6 +5584,8 @@ impl Service {
             );
         }
         Ok(MergeCompleteResponse {
+            parent_build_slug: out.parent_build_slug,
+            parent_verify_invalidated: out.parent_verify_invalidated,
             already_finalized: out.already_finalized,
             resumed,
             finalization_complete: out.finalization_complete,
@@ -5613,58 +5623,6 @@ impl Service {
         crate::finalize::FinalizeEnv {
             repo_root: &self.repo_root,
             config: &self.config,
-        }
-    }
-
-    /// `ab merge approve` on a build that is already merged with a complete (or absent) journal.
-    /// Facts come from the journal; a pre-journal row reports no SHA and infers the path from
-    /// its PR linkage.
-    fn already_finalized_response(
-        build: Build,
-        journal: Option<crate::board::finalize::BuildFinalization>,
-    ) -> MergeApproveResponse {
-        let (merged_sha, merged_sha_kind, path, pr_number, approval) = match journal {
-            Some(j) => {
-                let path = match j.source_kind() {
-                    Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
-                    _ => "forge",
-                };
-                (
-                    j.merged_sha,
-                    Some(j.sha_kind),
-                    path,
-                    j.pr_number.or(build.pr_number),
-                    j.approval,
-                )
-            }
-            None => (
-                None,
-                None,
-                if build.pr_number.is_some() {
-                    "forge"
-                } else {
-                    "local"
-                },
-                build.pr_number,
-                crate::board::finalize::ApprovalContext::default(),
-            ),
-        };
-        MergeApproveResponse {
-            target_branch: build.target_branch.clone().unwrap_or_default(),
-            build,
-            merged_sha,
-            receipt_id: approval.receipt_id,
-            waived_reason: approval.waived_reason,
-            parent_build_slug: None,
-            parent_verify_invalidated: false,
-            parent_update_error: None,
-            cleanup_deferred: false,
-            resumed: false,
-            path: path.to_string(),
-            outcome: "already_merged".to_string(),
-            pr_number,
-            merged_sha_kind,
-            warnings: Vec::new(),
         }
     }
 

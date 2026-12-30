@@ -813,6 +813,15 @@ impl Board {
                     known_merged_sha
                 };
                 let update = Self::record_integration_child_merged_tx(&tx, id, head, &now)?;
+                let result = crate::finalize::ParentResult {
+                    slug: update.parent.slug.clone(),
+                    verify_invalidated: update.verify_invalidated,
+                    ..Default::default()
+                };
+                tx.execute(
+                    "UPDATE build_finalizations SET parent_result=? WHERE change_id=?",
+                    params![serde_json::to_string(&result)?, change.id],
+                )?;
                 if let Some(ch) = super::queries::channel_for_build_conn(&tx, parent)? {
                     let instruction = if head.is_none() {
                         "Run git pull --ff-only before verifying."

@@ -4,7 +4,7 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ### Landing a named change
 
-The assigned Project Lead or user approves each change independently. Apply the selected repository’s policy and hand human-policy PRs to the user. Use neutral ticket references on intermediate PRs. Check all live consumers of the selected source in its repository, including unrelated tickets. A node needs no branch. A sibling targeting base does not block a separate integration branch. Only automatic completion with exactly one change finishes a Build on landing.
+The assigned Project Lead or user approves each change independently. Apply the selected repository’s policy and hand human-policy PRs to the user. Use neutral ticket references on intermediate PRs. Check all live consumers of the selected source in its repository, including unrelated tickets. A node needs no branch. A sibling targeting base does not block a separate integration branch. A change targeting an active sibling branch binds to that sibling and uses the same writer locks, verification invalidation and Lead notification as a cross-Build landing. Refuse a landing if an active destination lacks its recorded binding. Only automatic completion with exactly one change finishes a Build on landing.
 
 ### Parallel assignments
 

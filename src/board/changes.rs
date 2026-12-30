@@ -104,14 +104,13 @@ pub fn require_single_change_tx(db: &Connection, build: &str) -> Result<Change> 
     )?)
 }
 
-pub(crate) fn active_parent(
-    db: &Connection,
-    build: &str,
-    repo: &str,
-    target: &str,
-) -> Result<Option<String>> {
-    let mut q=db.prepare("SELECT c.id FROM changes c JOIN builds b ON c.build_id=b.id WHERE b.id<>? AND repository_id=? AND branch=? AND c.landing_state IN ('active','queued') AND status NOT IN ('merged','aborted')")?;
-    let mut rows = q.query_map(params![build, repo, target], |r| r.get(0))?;
+pub(crate) fn active_parent(db: &Connection, repo: &str, target: &str) -> Result<Option<String>> {
+    let mut q = db.prepare(
+        "SELECT c.id FROM changes c JOIN builds b ON c.build_id=b.id
+         WHERE c.repository_id=? AND c.branch=? AND c.landing_state IN ('active','queued')
+           AND b.status NOT IN ('merged','aborted')",
+    )?;
+    let mut rows = q.query_map(params![repo, target], |r| r.get(0))?;
     let id = rows.next().transpose()?;
     ensure!(
         rows.next().is_none(),
@@ -171,7 +170,6 @@ pub(crate) fn insert(
     db: &Connection,
     build: &str,
     c: &NewChange<'_>,
-    legacy: bool,
     origin: (Option<&str>, Option<&str>),
 ) -> Result<String> {
     ensure!(
@@ -208,11 +206,7 @@ pub(crate) fn insert(
         );
     }
     check_target(db, repo, c.target_branch)?;
-    let inferred = if legacy {
-        active_parent(db, build, repo, c.target_branch)?
-    } else {
-        None
-    };
+    let inferred = active_parent(db, repo, c.target_branch)?;
     let id = format!("chg_{}", Uuid::new_v4().simple());
     db.execute("INSERT INTO changes(id,build_id,name,repository_id,checkout_path,worktree_path,owns_worktree,branch,target_branch,head_sha,integration_change_id)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![id,build,c.name,repo,root,path,c.owns_worktree,c.branch,c.target_branch,c.head_sha,c.integration_change_id.or(inferred.as_deref())])?;
@@ -278,7 +272,7 @@ impl Board {
         if let Some(pin) = pin {
             pin.check()?;
         }
-        let id = insert(&tx, build, &c, false, (None, None))?;
+        let id = insert(&tx, build, &c, (None, None))?;
         tx.execute(
             "UPDATE builds SET updated_at=? WHERE id=?",
             params![now_rfc3339(), build],
@@ -307,7 +301,7 @@ impl Board {
 
 pub(super) fn current(db: &Connection) -> Result<bool> {
     Ok(db.prepare("SELECT 1 WHERE
-      (SELECT count(*) FROM sqlite_schema WHERE name IN ('build_compat','changes_branch','changes_target','changes_pr','change_identity','receipt_replacement','receipt_binding','receipt_delete','journal_binding','journal_lineage','change_check_INSERT','change_check_UPDATE'))=12
+      (SELECT count(*) FROM sqlite_schema WHERE name IN ('build_compat','changes_branch','changes_target','changes_pr','change_identity','receipt_replacement','receipt_binding','receipt_delete','journal_binding','journal_lineage','change_check_v2_INSERT','change_check_v2_UPDATE'))=12
       AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
       AND (SELECT count(*) FROM sqlite_schema WHERE name IN ('start_intents','completion_immutable','change_intents','change_origins','immutable_origin','change_history','change_migration_fence'))=7
       AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_forge_events_seen_build' OR name GLOB 'trg_board_events_*_v[123]')
@@ -459,7 +453,7 @@ pub(super) fn convert(db: &Connection, bindings: &[CheckoutBinding]) -> Result<(
         .query_map([], row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for c in unjournaled {
-        let dest = active_parent(db, &c.build_id, &c.repository_id, &c.target_branch)?;
+        let dest = active_parent(db, &c.repository_id, &c.target_branch)?;
         db.execute(
             "UPDATE changes SET integration_change_id=? WHERE id=?",
             params![dest, c.id],
@@ -612,12 +606,7 @@ pub(crate) fn fixture() -> CheckoutBinding {
 impl Board {
     /// An active branch occupant cannot replace a recorded destination.
     pub(crate) fn bound_parent(&self, change: &Change) -> Result<Option<super::Build>> {
-        let active = active_parent(
-            self.conn(),
-            &change.build_id,
-            &change.repository_id,
-            &change.target_branch,
-        )?;
+        let active = active_parent(self.conn(), &change.repository_id, &change.target_branch)?;
         ensure!(
             active == change.integration_change_id,
             "integration destination changed"
@@ -785,7 +774,7 @@ impl Change {
     /// External completion records history even after a parent settles. Never
     /// redirect a landing to a new occupant of the same branch.
     pub(crate) fn check_destination(&self, db: &Connection, observed: bool) -> Result<()> {
-        let live = active_parent(db, &self.build_id, &self.repository_id, &self.target_branch)?;
+        let live = active_parent(db, &self.repository_id, &self.target_branch)?;
         if live == self.integration_change_id {
             return Ok(());
         }
@@ -795,9 +784,9 @@ impl Change {
         {
             let historical=db.prepare(
                 "SELECT 1 FROM changes c JOIN builds b ON b.id=c.build_id
-                 WHERE c.id=? AND c.repository_id=? AND c.branch=? AND c.build_id<>?
+                 WHERE c.id=? AND c.repository_id=? AND c.branch=? AND c.id<>?
                    AND (c.landing_state IN ('merged','aborted') OR b.status IN ('merged','aborted'))")?
-                .exists(params![id,self.repository_id,self.target_branch,self.build_id])?;
+                .exists(params![id,self.repository_id,self.target_branch,self.id])?;
             if historical {
                 return Ok(());
             }

@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn partial_landing_fences_registration_and_parent_writers() -> Result<()> {
-        for remote in [false, true] {
+        for (same_build, remote) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             git::git_stdout(root, &["init", "-qb", "main"])?;
@@ -157,7 +157,11 @@ mod tests {
                 turns_budget: 10,
             };
             let parent = board.create_build_with_changes(coord("parent"), &[])?;
-            let child = board.create_build_with_changes(coord("child"), &[])?;
+            let child = if same_build {
+                parent.clone()
+            } else {
+                board.create_build_with_changes(coord("child"), &[])?
+            };
             let api = root.join("api");
             let web = root.join("web");
             let feature = root.join("feature");
@@ -178,7 +182,6 @@ mod tests {
             board.add_change(&parent.id, change("web", &web))?;
             let registration = || NewChange {
                 target_branch: "api",
-                integration_change_id: Some(&target.id),
                 ..change("feature", &feature)
             };
             let fence = LandingLease::take(
@@ -193,23 +196,54 @@ mod tests {
                 error.to_string().contains("integration target is landing"),
                 "{error}"
             );
-            assert!(board.list_changes(&child.id)?.is_empty());
+            assert_eq!(
+                board.list_changes(&child.id)?.len(),
+                if same_build { 2 } else { 0 }
+            );
             drop(fence);
-            board.add_change(&child.id, registration())?;
+            let source = board.add_change(&child.id, registration())?;
+            assert_eq!(source.integration_change_id.as_ref(), Some(&target.id));
             git::git_stdout(&feature, &["commit", "--allow-empty", "-qm", "feature"])?;
             let before = git::head_sha(&api)?;
             let verify = |name| service.verify_selected(Some("parent"), None, Some(name), None);
-            verify("api")?;
+            let receipt = verify("api")?.receipt.id;
             let sibling = verify("web")?.receipt.id;
             let selected = Service::for_repo(root.into(), "user".into(), None)?.select_landing(
                 None,
-                Some("child"),
+                Some(&child.slug),
                 Some("feature"),
                 None,
             )?;
-            let approve = || selected.merge_approve("child", Some("local test"), false);
+            let approve = || selected.merge_approve(&child.slug, Some("local test"), false);
+            let complete = || selected.merge_complete(&child.slug, true);
+            let check_report = |json: serde_json::Value| {
+                assert_eq!(json["parent_build_slug"], "parent");
+                assert_eq!(json["parent_verify_invalidated"], true);
+                assert_eq!(json["cleanup_deferred"], false);
+            };
+            if same_build {
+                // Simulate an existing Board where sibling targets were left unbound.
+                board.conn().execute(
+                    "UPDATE changes SET integration_change_id=NULL WHERE id=?",
+                    [&source.id],
+                )?;
+                for error in [approve().unwrap_err(), complete().unwrap_err()] {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("integration destination changed"),
+                        "{error}"
+                    );
+                }
+                assert_eq!(git::head_sha(&api)?, before);
+                assert!(Board::journal_for(board.conn(), &source.id)?.is_none());
+                board.conn().execute(
+                    "UPDATE changes SET integration_change_id=? WHERE id=?",
+                    [&target.id, &source.id],
+                )?;
+            }
             if remote {
-                selected.merge_complete("child", true)?;
+                check_report(selected.landing_json(&complete()?)?);
             } else {
                 let key = Pin::resolve(&api)?.resource();
                 let writer = LandingLease::take(&board, key.clone(), "writer", 300)?.unwrap();
@@ -230,15 +264,22 @@ mod tests {
                 assert!(approve().unwrap_err().to_string().contains("worktree lock"));
                 drop(lock);
                 assert_eq!(git::head_sha(&api)?, before);
-                assert!(
+                assert_eq!(
                     board
                         .get_change(&parent.id, "api")?
                         .unwrap()
-                        .verify_receipt_id
-                        .is_some()
+                        .verify_receipt_id,
+                    Some(receipt)
                 );
-                approve()?;
+                assert!(Board::journal_for(board.conn(), &source.id)?.is_none());
+                check_report(selected.landing_json(&approve()?)?);
             }
+            let retry = approve()?;
+            assert_eq!(retry.outcome, "already_merged");
+            check_report(selected.landing_json(&retry)?);
+            let retry = complete()?;
+            assert!(retry.already_finalized);
+            check_report(selected.landing_json(&retry)?);
             let after = git::head_sha(&api)?;
             assert_eq!(after == before, remote);
             let updated = board.get_change(&parent.id, "api")?.unwrap();
@@ -251,7 +292,10 @@ mod tests {
                     .verify_receipt_id,
                 Some(sibling)
             );
-            assert_ne!(board.get_build_by_slug("child")?.unwrap().status, "merged");
+            assert_ne!(
+                board.get_build_by_slug(&child.slug)?.unwrap().status,
+                "merged"
+            );
             let messages = board.read_messages(Some("parent"), None, None, 50)?;
             let notices: Vec<_> = messages
                 .iter()

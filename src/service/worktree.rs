@@ -287,7 +287,7 @@ impl Session<'_> {
             git::branch_exists(root, target)?,
             "target branch does not exist locally"
         );
-        let parent = changes::active_parent(board.conn(), &b.id, repo, target)?;
+        let parent = changes::active_parent(board.conn(), repo, target)?;
         let check = |db: &Connection| -> Result<()> {
             if let Some(identity) = crate::board::read_identity(db)? {
                 ensure!(
@@ -299,7 +299,7 @@ impl Session<'_> {
             changes::available(db, &b.id)?;
             changes::check_target(db, repo, target)?;
             ensure!(
-                changes::active_parent(db, &b.id, repo, target)? == parent,
+                changes::active_parent(db, repo, target)? == parent,
                 "integration destination changed"
             );
             Ok(())
@@ -461,7 +461,7 @@ impl Session<'_> {
         if let Some((r, _, _)) = &creator {
             r.consume(&tx)?;
         }
-        let id = changes::insert(&tx, &b.id, &change, false, (base, base_sha.as_deref()))?;
+        let id = changes::insert(&tx, &b.id, &change, (base, base_sha.as_deref()))?;
         let now = crate::board::now_rfc3339();
         tx.execute(
             "UPDATE builds SET updated_at=? WHERE id=?",

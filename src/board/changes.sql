@@ -56,20 +56,23 @@ CREATE TRIGGER IF NOT EXISTS journal_lineage BEFORE INSERT ON build_finalization
 WHEN NOT EXISTS(SELECT 1 FROM changes c WHERE c.id=NEW.change_id AND c.build_id=NEW.build_id
  AND c.target_branch=NEW.target_branch AND c.integration_change_id IS NEW.parent_change_id)
 BEGIN SELECT RAISE(ABORT,'invalid journal lineage'); END;
-CREATE TRIGGER IF NOT EXISTS change_check_INSERT BEFORE INSERT ON changes BEGIN
+-- Integration destinations must be distinct changes, including within one Build.
+DROP TRIGGER IF EXISTS change_check_INSERT;
+DROP TRIGGER IF EXISTS change_check_UPDATE;
+CREATE TRIGGER IF NOT EXISTS change_check_v2_INSERT BEFORE INSERT ON changes BEGIN
  SELECT RAISE(ABORT,'invalid receipt owner') WHERE NEW.verify_receipt_id IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM verify_receipts WHERE id=NEW.verify_receipt_id AND change_id=NEW.id
  AND build_id=NEW.build_id AND repository_id=NEW.repository_id);
  SELECT RAISE(ABORT,'invalid integration destination') WHERE NEW.integration_change_id IS NOT NULL
- AND NOT EXISTS(SELECT 1 FROM changes WHERE id=NEW.integration_change_id AND build_id<>NEW.build_id
+ AND NOT EXISTS(SELECT 1 FROM changes WHERE id=NEW.integration_change_id AND id<>NEW.id
  AND repository_id=NEW.repository_id AND branch=NEW.target_branch);
 END;
-CREATE TRIGGER IF NOT EXISTS change_check_UPDATE BEFORE UPDATE ON changes BEGIN
+CREATE TRIGGER IF NOT EXISTS change_check_v2_UPDATE BEFORE UPDATE ON changes BEGIN
  SELECT RAISE(ABORT,'invalid receipt owner') WHERE NEW.verify_receipt_id IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM verify_receipts WHERE id=NEW.verify_receipt_id AND change_id=NEW.id
  AND build_id=NEW.build_id AND repository_id=NEW.repository_id);
  SELECT RAISE(ABORT,'invalid integration destination') WHERE NEW.integration_change_id IS NOT NULL
- AND NOT EXISTS(SELECT 1 FROM changes WHERE id=NEW.integration_change_id AND build_id<>NEW.build_id
+ AND NOT EXISTS(SELECT 1 FROM changes WHERE id=NEW.integration_change_id AND id<>NEW.id
  AND repository_id=NEW.repository_id AND branch=NEW.target_branch);
 END;
 

@@ -2549,7 +2549,19 @@ impl Board {
             let origin = reservation
                 .and_then(|r| r.sha.as_deref())
                 .map_or((None, None), |sha| (Some(c.target_branch), Some(sha)));
-            super::changes::insert(&tx, &id, c, legacy, origin)?;
+            super::changes::insert(&tx, &id, c, origin)?;
+        }
+        // The active-parent lookup joins builds, so siblings in this new batch
+        // become visible together. Resolve them independently of input order.
+        if changes.len() > 1 {
+            tx.execute(
+                "UPDATE changes AS child SET integration_change_id=(
+                    SELECT p.id FROM changes p WHERE p.build_id=child.build_id
+                    AND p.id<>child.id AND p.repository_id=child.repository_id
+                    AND p.branch=child.target_branch)
+                 WHERE child.build_id=? AND child.integration_change_id IS NULL",
+                [&id],
+            )?;
         }
         tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id,completion_mode)
           VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6,?7)",params![id,slug,ticket_id,turns_budget,now,owner,mode])?;
