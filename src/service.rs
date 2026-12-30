@@ -3771,23 +3771,47 @@ impl Service {
 
     // --- Direct messages (ADR 025) ---
 
-    /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
-    /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
-    /// read-only, with the reason shown to the user.
+    fn dm_kind(kind: &str) -> bool {
+        matches!(kind, "director" | "lead" | "chat" | "reactive")
+    }
+
+    /// Suggest preferred addresses only. Archived raw chats cannot be reopened.
+    fn dm_choices(board: &Board) -> Result<String> {
+        let mut stmt = board.conn().prepare(
+            "SELECT id, address, kind FROM instances WHERE lifecycle='active' ORDER BY address",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut choices = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(2)?;
+            if Self::dm_kind(&kind)
+                && !(kind == "chat" && board.chat_is_archived(&row.get::<_, String>(0)?)?)
+            {
+                choices.push(row.get::<_, String>(1)?);
+            }
+        }
+        Ok(if choices.is_empty() {
+            "no active DM peers".into()
+        } else {
+            format!("valid peers: {}", choices.join(", "))
+        })
+    }
+
     fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
         if let Some(i) = board.instance(peer)? {
-            if i.lifecycle == "active"
-                && matches!(i.kind.as_str(), "director" | "lead" | "chat" | "reactive")
-            {
+            if i.lifecycle == "active" && Self::dm_kind(&i.kind) {
                 return Ok(DmPeerState::Active);
             }
             if i.kind == "lead" {
                 return Ok(DmPeerState::ReadOnly("build ended"));
             }
-        } else if peer.starts_with("lead:") {
-            return Ok(DmPeerState::ReadOnly("unknown build"));
+            return Ok(DmPeerState::ReadOnly("role removed or disabled"));
         }
-        Ok(DmPeerState::ReadOnly("role removed or disabled"))
+        Ok(DmPeerState::ReadOnly(if peer.starts_with("lead:") {
+            "unknown build"
+        } else {
+            "unknown instance"
+        }))
     }
 
     /// The state of a DM channel: read-only once archived (ADR 027 §4), else its peer's state.
@@ -3815,7 +3839,8 @@ impl Service {
         self.require_user("open a direct message")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
-        let peer = &crate::board::instances::recipient(board.conn(), peer)?;
+        // Generic role suggestions can include job-only instances. Offer DM peers below.
+        let peer = &crate::board::instances::canonical(board.conn(), peer)?;
         let peer = peer.as_str();
         if let Some(agent) = board.chat_agent(peer)?
             && board.chat_is_archived(peer)?
@@ -3829,7 +3854,8 @@ impl Service {
         // DM-able stays archived and refused.
         if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(&board, peer)? {
             bail!(
-                "cannot open a DM with `{peer}` ({reason}); valid peers are `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a chat agent"
+                "cannot open a DM with `{peer}` ({reason}); {}",
+                Self::dm_choices(&board)?
             );
         }
         let id = board.ensure_dm_channel(peer)?;

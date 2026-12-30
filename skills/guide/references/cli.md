@@ -99,7 +99,7 @@ Mission Control shows every time in that stored zone; agent-facing CLI text and 
 ```sh
 ab status --all                     # builds, turns, wakes and tickets (including finished builds)
 ab inbox                            # unread messages and pending wakes (read-only)
-ab wait --for director --timeout 300
+ab wait --for project-lead --timeout 300  # fresh setup, use the address from ab agent list
 ab wait --ack --timeout 0           # an external agent listening, with no deadline, for its own mentions
 ab wait --ack --timeout 600
 ab inbox --as <name>                # an external agent's pending mentions (wake-only)
@@ -326,8 +326,21 @@ identity, durable metadata (`kind`, `peer` for DMs), `description`, `responder`
 
 ### `ab dm open|new|archive|list` (user only)
 
+Use the active instance address from `ab agent list` for both `dm open` and
+`wait --for`. A fresh checkout uses `project-lead`. An unversioned checkout
+uses `director`. After migration the preferred address and the old alias can
+open the same conversation, so always use the channel ID printed by `dm open`.
+
 ```sh
-ab dm open director            # prints dm-director (creates it on first use)
+channel=$(ab dm open project-lead)
+ab msg post "$channel" "hello"
+ab wait --for project-lead --timeout 1
+```
+
+A user post wakes the peer. Its reply wakes nobody. With a running supervisor
+the peer may already have handled the wake by the time you wait.
+
+```sh
 ab dm open feedback            # an enabled reactive custom role
 ab dm open lead:<slug>         # the Lead of a build that is not merged/aborted
 ab dm new claude               # starts chat agent claude-<n>: prints `claude-1 dm-claude-1`
@@ -335,14 +348,12 @@ ab dm new codex --model <m>    # codex | agy too; omit --model for the harness d
 ab dm archive claude-1         # read-only and hidden; drops its wakes, cancels its turn
 ab dm list                     # id, @peer, active | read-only (reason), runner/model
 ab dm list --archived          # archived chats only
-ab msg post dm-director "..."  # a user post wakes the peer; its reply wakes nobody
 ```
 
 A DM is one-to-one: only `user` and the peer may post or pin (plus `system`
-notices), and `@mentions` inside it wake nobody. Ids are `dm-<peer>` with `:`
-replaced by `-`. Once the peer is gone (build ended, role removed or disabled)
+notices), and `@mentions` inside it wake nobody. Once the peer is gone (build ended, role removed or disabled)
 or the chat is archived, the DM is read-only and keeps its history. Reopening
-an archived Director, role or Lead chat with `ab dm open` unarchives it; a chat
+an archived Project Lead, reactive agent or Build Lead chat with `ab dm open` unarchives it; a chat
 agent's archive is final, so start a new one with `ab dm new`.
 
 A chat agent (`<runner>-<n>`, ADR 027) is a raw harness session in the main

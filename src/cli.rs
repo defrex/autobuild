@@ -244,7 +244,7 @@ pub enum Commands {
 
     /// Block until a wake or unread message arrives for an actor (or timeout expires)
     Wait {
-        /// Target actor to wait for (e.g. `director`); defaults to the caller's own identity
+        /// Target address from `ab agent list` (`project-lead` on fresh setups). Defaults to the caller
         /// (an external agent waits for its own mentions)
         #[arg(long = "for")]
         target: Option<String>,
@@ -2242,8 +2242,9 @@ pub enum ChannelCommands {
 pub enum DmCommands {
     /// Open (creating if needed) the DM with a peer and print its channel id
     Open {
-        /// `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a
-        /// chat agent (`claude-1`). Reopens an archived Director, role or Lead chat
+        /// Active Project Lead (`project-lead` on fresh setups), reactive agent, Build Lead
+        /// or unarchived chat agent. Use the address from `ab agent list` and post to
+        /// the returned channel id
         peer: String,
     },
     /// Start a chat with a raw agent harness (`claude`, `codex`, `agy`) on its CLI's default
@@ -2260,7 +2261,7 @@ pub enum DmCommands {
     /// Archive a chat: read-only and hidden, history kept, pending wakes dropped. A chat
     /// agent's archive is final; `ab dm open` reopens any other peer's chat
     Archive {
-        /// The chat peer (`director`, a role, `lead:<slug>` or a chat agent such as `claude-1`)
+        /// The peer address from `ab agent list` (e.g. `project-lead`)
         peer: String,
     },
     /// List DMs with their peer, active/read-only state and last message time

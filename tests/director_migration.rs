@@ -259,6 +259,17 @@ fn shared_landing_and_revert_defer_during_live_turns() {
         assert_eq!(i.address, after);
         assert_eq!(i.id, "director");
         assert_eq!(s.dm_open(after).unwrap().id, dm.id);
+        let error = s.dm_open("unknown-peer").unwrap_err().to_string();
+        let peers = error
+            .split_once("valid peers: ")
+            .unwrap()
+            .1
+            .split(", ")
+            .collect::<Vec<_>>();
+        assert!(
+            peers.contains(&after) && !peers.contains(&before),
+            "{error}"
+        );
         assert_eq!(s.dm_open("director").unwrap().id, dm.id);
         let agents = b.profile_instances().unwrap();
         assert!(

@@ -46,7 +46,7 @@ Only the assigned Project Lead or user may land a change. Check its merge policy
    - Keep `#general` replies concise, direct, and conversational — do not dump raw logs or repeat the full Briefing verbatim in chat.
    - **Only call `ab briefing set` when the Briefing content actually changes** (when a new user question arises, an open question is resolved, a non-obvious high-signal FYI changes, a change ships to the base branch, or a `RECENTLY SHIPPED` entry ages past 24 hours).
      Never rewrite the Briefing identically on turns where nothing in it changed.
-3. **Coordinate across builds:** Monitor `#merges`, `#escalations`, and `#intake` via `ab status`, `ab inbox`, and `ab msg read` (or `ab wait --for director` when running interactively).
+3. **Coordinate across builds:** Monitor `#merges`, `#escalations`, and `#intake` via `ab status`, `ab inbox`, and `ab msg read` (or `ab wait --for "$AB_ACTOR"` when running interactively).
    - Read the actual channel from intake, including when a retry has a different slug. `ab build show <slug>` prints it.
 4. **Own merge authority (prevent merge thrash):**
    - Only the assigned owner with merge authority (or the user) may run `ab merge approve <slug>`.
@@ -342,9 +342,9 @@ When an external agent's request needs a genuine human decision, surface it to t
 
 ## Direct Messages
 
-Use the exact `dm-<address>` supplied for a renamed Project Lead. The following example assumes the legacy address. When the user DMs you, your prompt has a `## Direct Messages` section: answer in the DM with `ab msg post dm-director "..."`, not in `#general`.
+When the user DMs you, use the exact `ab msg post` command in your prompt’s `## Direct Messages` section. The channel ID can survive a change of address.
 Keep a DM one-to-one; `@mentions` there wake nobody. Carry any decision that affects others into the right shared channel (`#general`, the build's channel, `#merges`).
-In a checkout optionally keep notes for later turns with `ab msg pin-summary dm-director "..."`.
+In a checkout you can keep notes for later turns with `ab msg pin-summary <channel> "..."` using that same channel ID.
 
 ## Boundaries
 

@@ -234,13 +234,15 @@ fn dm_open_reopens_role_chats_but_a_chat_agent_archive_is_final() {
 
     new_chat(&root, &bin, "claude", None);
     assert_eq!(user.dm_open("claude-1").unwrap().id, "dm-claude-1");
+    let choices = err_text(user.dm_open("claude-9"));
+    assert!(choices.contains("claude-1"), "{choices}");
     user.dm_archive("claude-1").unwrap();
     let e = err_text(user.dm_open("claude-1"));
     assert!(e.contains("archives are final"), "{e}");
     assert!(e.contains("ab dm new claude"), "{e}");
     assert!(board(&root).chat_is_archived("claude-1").unwrap());
     let e = err_text(user.dm_open("claude-9"));
-    assert!(e.contains("or a chat agent"), "{e}");
+    assert!(e.contains("director") && !e.contains("claude-1"), "{e}");
 }
 
 #[test]

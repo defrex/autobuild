@@ -144,6 +144,80 @@ fn assert_refuses_unchanged(env: &Env, extra: &[&str], exclude_may_change: bool)
 
 const PERSONAL_PRIMARY: &str = ".autobuild/autobuild.toml";
 
+#[test]
+fn dm_and_wait_use_the_installed_address_and_returned_channel() {
+    for (shared, legacy) in [(false, false), (true, false), (true, true)] {
+        let env = Env::new();
+        if legacy {
+            fs::write(env.root().join("autobuild.toml"), "[director]\n").unwrap();
+        }
+        let run = |args: &[&str]| {
+            let out = env.ab(args);
+            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+            stdout(&out).trim().to_owned()
+        };
+        let mut args = vec!["init", "--no-agent"];
+        if shared {
+            args.push("--shared");
+        }
+        run(&args);
+        let (address, absent) = if legacy {
+            ("director", "project-lead")
+        } else {
+            ("project-lead", "director")
+        };
+        for help in [&["dm", "open", "--help"][..], &["wait", "--help"]] {
+            assert!(run(help).contains("project-lead"));
+        }
+        let bad = env.ab(&["dm", "open", absent]);
+        let err = stderr(&bad);
+        assert!(
+            !bad.status.success()
+                && err.contains("unknown instance")
+                && err.contains(&format!("valid peers: {address}")),
+            "{err}"
+        );
+        assert!(
+            !err.split_once("valid peers: ").unwrap().1.contains(absent),
+            "{err}"
+        );
+        // Execute the installed example, including the channel capture. Legacy setups
+        // substitute the address as instructed in the guide.
+        let skills = if shared { ".agents" } else { ".autobuild" };
+        let guide = fs::read_to_string(
+            env.root()
+                .join(skills)
+                .join("skills/ab-guide/references/cli.md"),
+        )
+        .unwrap();
+        let example = guide
+            .split_once("### `ab dm open|")
+            .unwrap()
+            .1
+            .split_once("```sh\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+            .replace("project-lead", address);
+        std::os::unix::fs::symlink(ab_bin(), env.bin.path().join("ab")).unwrap();
+        let out = support::ab_command(&env.bin.path().join("sh"), env.root())
+            .env("PATH", env.bin.path())
+            .env("HOME", env.home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["-ec", &example])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{example}: {}", stderr(&out));
+        let wake = stdout(&out);
+        assert!(
+            wake.contains("hello") && wake.contains(&format!("dm-{address}")),
+            "{wake}"
+        );
+    }
+}
+
 // --- A. Exclusion before personal writes ---
 
 #[test]

@@ -103,6 +103,10 @@ fn dm_open_is_user_only_and_accepts_only_dm_able_peers() {
     ] {
         let e = err_text(user.dm_open(peer));
         assert!(e.contains("cannot open a DM"), "{peer}: {e}");
+        assert!(
+            e.ends_with("valid peers: director, feedback, lead:live"),
+            "{e}"
+        );
     }
     assert!(board(&root).get_channel("dm-quiet").unwrap().is_none());
 }

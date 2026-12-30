@@ -12,7 +12,7 @@ ab skills upgrade --migrate-roles --plan --json
 ab skills upgrade --migrate-roles
 ```
 
-Check `equivalent`, the chosen address and any blockers before applying. Resolve private structural overrides locally. If the proposed address is unsuitable, repeat plan and apply with `--project-lead director`. Review the shared primary diff, verify and land it. Keep local values out of commits. Start `ab up` from the owning checkout. In another terminal check the preferred address and open the existing conversation.
+Check `equivalent`, the chosen address and any blockers before applying. Resolve private structural overrides locally. If the proposed address is unsuitable, repeat plan and apply with `--project-lead director`. Review the shared primary diff, verify and land it. Keep local values out of commits. Start `ab up` from the owning checkout. In another terminal check the preferred address and open the existing conversation. The commands below assume the default migration from `director` to `project-lead`. If you retained `director`, skip the second open. For a custom rename substitute the chosen address.
 
 ```sh
 ab status
@@ -549,7 +549,7 @@ instantiable = true
 prompt = "Inspect the requested folder and report what you find."
 ```
 
-Start `ab --profile profile.toml up --no-tui`. In a second terminal run these commands from the directory containing the profile. Wait for the initial report before sending follow-ups. The second spawn prints a generated address. The DM and timer target the named helper.
+Start `ab --profile profile.toml up --no-tui`. In a second terminal run these commands from the directory containing the profile. Wait for the initial report before sending follow-ups. The second spawn prints a generated address. The DM and timer target the named helper. Use the channel ID printed by `dm open` in the next command (shown here as `dm-helper-audit`).
 
 ```sh-assignments
 ab --profile profile.toml spawn helper --dir ./notes --name audit --prompt Inspect --reply-to general
