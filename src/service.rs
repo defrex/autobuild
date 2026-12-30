@@ -5522,10 +5522,8 @@ impl Service {
                     format!("merge lock `{target}` is currently held by another merge in progress")
                 })?;
         change.current(board.conn())?;
-        Self::refuse_held_turns(&board, &build)?;
-        if let Some(parent) = board.bound_parent(&change)? {
-            Self::refuse_held_turns(&board, &parent)?;
-        }
+        // A12: completion records an existing landing. Held turns defer cleanup and
+        // parent sync in the executor, even when the landing was forced.
         change.check_destination(board.conn(), true)?;
         let mut pr_number = build.pr_number;
         let shas = if force {
