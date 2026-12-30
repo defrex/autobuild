@@ -143,7 +143,10 @@ fn match_event(
       AND (?4='' OR c.branch=?4)
       AND (?5 IS NULL OR c.pr_number IS NULL OR c.pr_number=?5)
       AND (?6 IS NULL OR c.pr_url IS NULL OR c.pr_url=?6)
-      AND (?3 IS NOT NULL OR ?4!='' OR c.pr_number=?5 OR c.pr_url=?6) LIMIT 2",
+      AND (?3 IS NOT NULL OR ?4!='' OR c.pr_number=?5 OR c.pr_url=?6)
+      AND NOT EXISTS (SELECT 1 FROM changes other WHERE other.repository_id=c.repository_id
+        AND other.id<>c.id AND other.landing_state IN ('active','queued')
+        AND (other.pr_number=?5 OR other.pr_url=?6)) LIMIT 2",
     )?;
     let mut rows = q.query_map(
         params![repo.to_str(), merged, id, branch, number, url],

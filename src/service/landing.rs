@@ -33,6 +33,19 @@ impl Service {
         Ok(())
     }
 
+    /// Reject foreign callers before revealing any checkout or change details.
+    /// Admission repeats the check under the landing lease.
+    pub fn select_merge(
+        self,
+        ctx: Option<&crate::context::RuntimeContext>,
+        slug: &str,
+        name: Option<&str>,
+        repo: Option<&str>,
+    ) -> Result<Self> {
+        self.require_landing_authority(slug, "land a change")?;
+        self.select_landing(ctx, Some(slug), name, repo)
+    }
+
     pub fn select_landing(
         mut self,
         ctx: Option<&crate::context::RuntimeContext>,

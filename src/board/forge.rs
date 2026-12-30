@@ -271,6 +271,9 @@ impl Board {
                         )
                     }
                 };
+                if selected.is_some() {
+                    unique_link(tx, &c, new_number, new_url.as_deref())?;
+                }
                 let changed = new_url != existing.pr_url || new_number != existing.pr_number;
                 if changed {
                     tx.execute(
@@ -340,6 +343,9 @@ impl Board {
         let had_pr = build.has_pr();
         let new_url = obs.url.map(str::to_string).or(build.pr_url.clone());
         let new_number = obs.number.or(build.pr_number);
+        if selected.is_some() {
+            unique_link(&tx, &c, new_number, new_url.as_deref())?;
+        }
         let link_changed = new_url != build.pr_url || new_number != build.pr_number;
         let state_changed = match obs.state {
             Some(st) if build.pr_state.as_deref() != Some(st) => {
@@ -697,6 +703,23 @@ impl Board {
         let tx = self.conn.unchecked_transaction()?;
         queued_merge_approval_conn(&tx, build_id)
     }
+}
+
+fn unique_link(
+    tx: &Transaction<'_>,
+    c: &super::Change,
+    number: Option<i64>,
+    url: Option<&str>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !tx.prepare(
+            "SELECT 1 FROM changes WHERE repository_id=? AND id<>?
+         AND landing_state IN ('active','queued') AND (pr_number=? OR pr_url=?)"
+        )?
+        .exists(params![c.repository_id, c.id, number, url])?,
+        "PR already linked to another active change"
+    );
+    Ok(())
 }
 
 fn event_change(

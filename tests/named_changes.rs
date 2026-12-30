@@ -845,7 +845,31 @@ commands=['echo web-sentinel; exit 12']
     }
     run(&["merge", "approve", "shop", "--change", "web"], false);
     run(&["merge", "approve", "shop", "--change", "mobile"], false);
+    run(
+        &[
+            "build",
+            "update",
+            "--build",
+            "shop",
+            "--change",
+            "mobile",
+            "--pr-number",
+            "42",
+        ],
+        false,
+    );
     let fresh = verify("api", true);
+    let target_key = |repo: &str| format!("target:{}:{repo}:main", repo.len());
+    let api_key = target_key(&current.repository_id);
+    let web_key = target_key(w["repository_id"].as_str().unwrap());
+    assert!(db.acquire_lease(&api_key, "other-build", 60)?);
+    run(&["merge", "approve", "shop", "--change", "api"], false);
+    assert_eq!(
+        db.get_active_lease(&api_key)?.unwrap().holder,
+        "other-build"
+    );
+    db.release_lease(&api_key, Some("other-build"))?;
+    assert!(db.acquire_lease(&web_key, "independent-build", 60)?);
     let approve = || -> Value {
         serde_json::from_str(&run(
             &["--json", "merge", "approve", "shop", "--change", "api"],
@@ -854,6 +878,11 @@ commands=['echo web-sentinel; exit 12']
         .unwrap()
     };
     let first = approve();
+    assert_eq!(
+        db.get_active_lease(&web_key)?.unwrap().holder,
+        "independent-build"
+    );
+    db.release_lease(&web_key, Some("independent-build"))?;
     assert_eq!(first["receipt_id"], fresh["id"]);
     assert_eq!(first["change_id"], a["change_id"]);
     assert_eq!(first["landing_state"], "merged");

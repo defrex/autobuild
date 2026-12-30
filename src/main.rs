@@ -1607,12 +1607,17 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     if let Some((slug, name)) = landing_args(&cli.command)? {
         ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
         let _guard = ctx.writer()?;
-        let svc = Service::for_profile_spawn(&ctx, actor).select_landing(
-            Some(&ctx),
-            slug,
-            name,
-            cli.repo.as_deref(),
-        )?;
+        let svc = Service::for_profile_spawn(&ctx, actor);
+        let svc = if matches!(cli.command, Merge { .. }) {
+            svc.select_merge(
+                Some(&ctx),
+                slug.context("missing merge build")?,
+                name,
+                cli.repo.as_deref(),
+            )?
+        } else {
+            svc.select_landing(Some(&ctx), slug, name, cli.repo.as_deref())?
+        };
         return run_repo_command(cli.command, cli.json, svc, None);
     }
     if matches!(
@@ -2435,7 +2440,16 @@ fn main() -> Result<()> {
                 );
             }
             let svc = if let Some((slug, name)) = landing_args(&other)? {
-                svc.select_landing(None, slug, name, cli.repo.as_deref())?
+                if matches!(other, Commands::Merge { .. }) {
+                    svc.select_merge(
+                        None,
+                        slug.context("missing merge build")?,
+                        name,
+                        cli.repo.as_deref(),
+                    )?
+                } else {
+                    svc.select_landing(None, slug, name, cli.repo.as_deref())?
+                }
             } else {
                 svc
             };
