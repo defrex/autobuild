@@ -831,3 +831,30 @@ fn picker_page_down_does_not_scroll_agent_details() {
     keys(&mut app, "PageDown");
     assert!(!render(&app, 80, 24).1.contains("@helper:one"));
 }
+
+#[test]
+fn inspect_scroll_reaches_wrapped_tail() {
+    let mut app = app();
+    app.dashboard_focus = DashboardFocus::Agents;
+    app.inspection.agents = vec![serde_json::json!({"instance_id":"fixed","address":"helper:one"})];
+    // Each line fits the outer width but wraps once inside the border.
+    let history = format!("{}\n", "x".repeat(79)).repeat(16);
+    app.inspection
+        .conversations
+        .insert("fixed".into(), format!("{history}END"));
+    keys(&mut app, "A,Enter");
+    let top = render(&app, 80, 24).1;
+    assert!(!top.contains("END"));
+
+    for _ in 0..10 {
+        keys(&mut app, "PageDown");
+    }
+    let bottom = render(&app, 80, 24).1;
+    let rows: Vec<_> = bottom.lines().collect();
+    assert_eq!(rows[22], format!("│{:<78}│", "END"));
+    assert_eq!(rows[21], format!("│{:<78}│", "x"));
+    keys(&mut app, "PageDown");
+    assert_eq!(render(&app, 80, 24).1, bottom);
+    keys(&mut app, "Home");
+    assert_eq!(render(&app, 80, 24).1, top);
+}

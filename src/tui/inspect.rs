@@ -253,14 +253,17 @@ pub(super) fn render(f: &mut Frame, app: &App) {
             )
         }
     };
-    let mut p = Paragraph::new(body).block(Block::bordered().title(title));
+    let block = Block::bordered().title(title);
+    let mut p = Paragraph::new(body);
     if o.page != Page::Picker {
+        let inner = block.inner(area);
         p = p.wrap(Wrap { trim: false });
+        // Attach the block after measuring because line_count includes its vertical borders.
         let max = p
-            .line_count(area.width)
-            .saturating_sub(area.height as usize);
-        p = p.scroll((o.scroll.min(max as u16), 0));
+            .line_count(inner.width)
+            .saturating_sub(usize::from(inner.height));
+        p = p.scroll((usize::from(o.scroll).min(max) as u16, 0));
     }
     f.render_widget(Clear, area);
-    f.render_widget(p, area);
+    f.render_widget(p.block(block), area);
 }
