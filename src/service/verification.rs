@@ -142,6 +142,11 @@ impl Service {
     }
 }
 
+fn actor_build(actor: &str) -> Option<&str> {
+    let (role, slug) = actor.split_once(':')?;
+    (role != "schedule" && !crate::board::is_external_agent_actor(actor)).then_some(slug)
+}
+
 pub fn profile(
     ctx: &RuntimeContext,
     actor: &str,
@@ -151,7 +156,7 @@ pub fn profile(
 ) -> Result<Output> {
     let slug = slug
         .or_else(|| env_nonempty("AB_BUILD"))
-        .or_else(|| actor.split_once(':').map(|(_, s)| s.to_owned()));
+        .or_else(|| actor_build(actor).map(str::to_owned));
     run(
         Setup::Profile(ctx),
         &mut ctx.open_existing()?,
@@ -183,10 +188,7 @@ fn run(
     let build = board
         .get_build_by_slug(&resolved)?
         .with_context(|| format!("build not found: {resolved}"))?;
-    if let Some((role, owner)) = actor.split_once(':')
-        && !crate::board::is_external_agent_actor(actor)
-        && role != "schedule"
-    {
+    if let Some(owner) = actor_build(actor) {
         ensure!(
             owner == build.slug,
             "verification actor belongs to another Build"
@@ -335,4 +337,17 @@ pub(super) fn merge_evidence(
 
     let receipt_id = receipt.as_ref().map(|r| r.id.clone());
     Ok((head_sha, receipt_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::actor_build;
+
+    #[test]
+    fn only_build_actors_supply_a_slug() {
+        assert_eq!(actor_build("schedule:nightly"), None);
+        assert_eq!(actor_build("external:assistant"), None);
+        assert_eq!(actor_build("lead:shop"), Some("shop"));
+        assert_eq!(actor_build("coder:shop"), Some("shop"));
+    }
 }

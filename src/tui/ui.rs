@@ -4894,7 +4894,9 @@ fn build_header_line_2(
                 .unwrap_or_default()
         ));
     }
-    let verify_style = match build.verify_status.as_deref().unwrap_or("—") {
+    let label = build.verify_status.as_deref().unwrap_or_default();
+    let status = label.strip_suffix(" (stale)").unwrap_or(label);
+    let verify_style = match status {
         "passed" => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -4908,10 +4910,11 @@ fn build_header_line_2(
         .verify_sha
         .as_deref()
         .map(|s| s.chars().take(7).collect());
-    let is_stale = match (build.head_sha.as_deref(), build.verify_sha.as_deref()) {
-        (Some(h), Some(v)) => h != v,
-        _ => false,
-    };
+    let is_stale = label != status
+        || match (build.head_sha.as_deref(), build.verify_sha.as_deref()) {
+            (Some(h), Some(v)) => h != v,
+            _ => false,
+        };
 
     let build_candidate = |verify_label: bool,
                            receipt_label: bool,
@@ -4926,10 +4929,7 @@ fn build_header_line_2(
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        spans.push(Span::styled(
-            build.verify_status.clone().unwrap_or_default(),
-            verify_style,
-        ));
+        spans.push(Span::styled(status.to_owned(), verify_style));
         if let Some(sha) = &short_sha {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(sha.clone(), Style::default().fg(Color::Gray)));
@@ -6121,6 +6121,27 @@ mod tests {
         // No URL and no number: no badge.
         b.pr_url = None;
         assert!(!line_text(&build_header_line_1(&b, 120).0).contains("PR"));
+    }
+
+    #[test]
+    fn stale_status_keeps_color_and_one_badge() {
+        for head in ["same", "other"] {
+            let b = sample_build(
+                "shop",
+                "active",
+                "coding",
+                Some(head),
+                Some("same"),
+                "passed (stale)",
+            );
+            let line = build_header_line_2(&b, None, 100);
+            assert_eq!(line.to_string().matches("(stale)").count(), 1);
+            assert!(
+                line.spans
+                    .iter()
+                    .any(|s| s.content == "passed" && s.style.fg == Some(Color::Green))
+            );
+        }
     }
 
     #[test]

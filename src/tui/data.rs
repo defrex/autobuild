@@ -1162,15 +1162,15 @@ pub(crate) fn compute_channel_reply_state(
 }
 
 /// Loads a bounded, sanitized tail of a Verify Receipt log file strictly inside
-/// `<repo_root>/.autobuild/artifacts/`.
+/// `<board_state>/artifacts/`.
 ///
 /// Always checks `metadata.is_file()` before opening so FIFOs/directories cannot hang
 /// or error the UI thread, and reports missing/invalid logs via `log_error`.
-pub(crate) fn read_receipt_log_excerpt(
-    repo_root: &Path,
+pub fn read_receipt_log_excerpt(
+    board_state: &Path,
     log_path: &str,
 ) -> (Vec<String>, bool, Option<String>) {
-    let full_path = match crate::board::resolve_state_artifact(repo_root, log_path) {
+    let full_path = match crate::board::resolve_state_artifact(board_state, log_path) {
         Ok(p) => p,
         Err(err)
             if err

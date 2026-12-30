@@ -689,6 +689,14 @@ commands=['echo web-sentinel; exit 12']
         ))
         .unwrap()
     };
+    let external = sanitized_command(env!("CARGO_BIN_EXE_ab"))
+        .current_dir(&api)
+        .env("AB_ACTOR", "external:assistant")
+        .arg("--profile")
+        .arg(&profile)
+        .args(["verify", "--change", "api"])
+        .output()?;
+    assert!(external.status.success(), "{external:?}");
     let a = verify("api", true);
     let w = verify("web", false);
     assert_eq!(a["commit_sha"], w["commit_sha"]);
@@ -727,7 +735,15 @@ commands=['echo web-sentinel; exit 12']
         assert_eq!(evidence["integrity"], "valid");
         assert_eq!(evidence["stale"], false);
         let c = db.get_change(&b.id, name)?.unwrap();
-        let receipt = db.get_receipt(id)?.unwrap();
+        let receipt = ctx.open_existing()?.get_receipt(id)?.unwrap();
+        let (lines, _, error) =
+            autobuild::tui::data::read_receipt_log_excerpt(&ctx.identity.state, &receipt.log_path);
+        assert_eq!(error, None);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("{name}-sentinel")))
+        );
         assert_eq!(
             db.latest_clean_passing_for(&c, &receipt.commit_sha, &receipt.tree_sha)?
                 .is_some(),
@@ -793,5 +809,208 @@ commands=['echo web-sentinel; exit 12']
     assert_eq!(list()["changes"][0]["evidence"]["integrity"], "invalid");
     run(&["verify", "--change", "api", "--build", "shop"], false);
     assert!(!root.join("state/evidence.key").exists());
+    Ok(())
+}
+
+#[test]
+fn verification_respects_live_specialist_assignments() -> anyhow::Result<()> {
+    use autobuild::service::Service;
+    use support::{fixture_git, sanitized_command};
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let binding = checkout(root);
+
+    std::fs::write(
+        root.join("autobuild.toml"),
+        "base_branch='main'\n[verify]\ncommands=['true']\n",
+    )?;
+    std::fs::write(root.join(".gitignore"), ".autobuild/\n")?;
+    fixture_git(root, &["add", "."]);
+    fixture_git(
+        root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    fixture_git(root, &["branch", "-M", "main"]);
+    fixture_git(root, &["switch", "-qc", "feature"]);
+    let mut db = Service::for_repo(root.into(), "director".into(), None)?.open_board()?;
+    let b = db.create_build_with_changes(coord("shop", root), &[change("api", &binding)])?;
+    db.create_build_with_changes(coord("other", root), &[])?;
+    let launch =
+        |db: &mut Board, role: &str, write, name: Option<&str>| -> anyhow::Result<String> {
+            let job = db.enqueue_selected(
+                &b.id,
+                role,
+                None,
+                "verify",
+                write,
+                false,
+                None,
+                false,
+                None,
+                autobuild::board::specialists::Selection {
+                    name,
+                    dir: name.map(|_| root),
+                    ..Default::default()
+                },
+            )?;
+            let turn = db.start_turn_run(
+                None,
+                &format!("{role}:shop"),
+                Some(&b.id),
+                "sh:true",
+                None,
+                None,
+            )?;
+            db.conn().execute(
+                "UPDATE specialist_jobs SET turn_id=?,status='running' WHERE id=?",
+                [&turn.id, &job.id],
+            )?;
+            Ok(turn.id)
+        };
+    let run = |role: &str, turn: &str, args: &[&str], error: Option<&str>| {
+        let out = sanitized_command(env!("CARGO_BIN_EXE_ab"))
+            .current_dir(root)
+            .env("AB_ACTOR", format!("{role}:shop"))
+            .env("AB_ROLE", role)
+            .env("AB_TURN_ID", turn)
+            .arg("verify")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), error.is_none(), "{out:?}");
+        if let Some(message) = error {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{out:?}"
+            );
+        }
+    };
+    let counts = |db: &Board| -> anyhow::Result<(usize, usize)> {
+        let logs = root.join(".autobuild/artifacts/verify");
+        Ok((
+            if logs.exists() {
+                logs.read_dir()?.count()
+            } else {
+                0
+            },
+            db.conn()
+                .query_row("SELECT count(*) FROM verify_receipts", [], |r| r.get(0))?,
+        ))
+    };
+    let writer = launch(&mut db, "coder", true, None)?;
+    run(
+        "coder",
+        &writer,
+        &["--change", "web"],
+        Some("conflicting assigned change"),
+    );
+    run(
+        "coder",
+        &writer,
+        &["--build", "other"],
+        Some("another Build"),
+    );
+    let lead = db.start_turn_run(None, "lead:shop", Some(&b.id), "sh:true", None, None)?;
+    run(
+        "lead",
+        &lead.id,
+        &["--build", "other"],
+        Some("another Build"),
+    );
+    assert_eq!(counts(&db)?, (0, 0));
+    run("coder", &writer, &[], None);
+    assert!(db.single_change(&b.id)?.verify_receipt_id.is_some());
+    db.finish_turn_run(&writer, Some(0), 1, None, None)?;
+    run("coder", &writer, &[], Some("permission denied"));
+    db.conn().execute(
+        "UPDATE specialist_jobs SET status='completed' WHERE turn_id=?",
+        [&writer],
+    )?;
+    let web = root.join(".autobuild/web");
+    autobuild::git::create_worktree(root, "main", "web", &web)?;
+    db.add_change(
+        &b.id,
+        NewChange {
+            worktree_path: &web,
+            branch: "web",
+            ..change("web", &binding)
+        },
+    )?;
+    let reader = launch(&mut db, "tester", false, None)?;
+    run("tester", &reader, &[], Some("--change NAME"));
+    assert_eq!(counts(&db)?, (1, 1));
+    run("tester", &reader, &["--change", "web"], None);
+    assert!(
+        db.get_change(&b.id, "web")?
+            .unwrap()
+            .verify_receipt_id
+            .is_some()
+    );
+    assert_eq!(counts(&db)?, (2, 2));
+    let previous = db.get_change(&b.id, "web")?.unwrap().verify_receipt_id;
+    let selected = launch(&mut db, "reviewer", false, Some("web"))?;
+    run(
+        "reviewer",
+        &selected,
+        &["--change", "api"],
+        Some("conflicting assigned change"),
+    );
+    assert_eq!(counts(&db)?, (2, 2));
+    run("reviewer", &selected, &[], None);
+    assert_ne!(
+        db.get_change(&b.id, "web")?.unwrap().verify_receipt_id,
+        previous
+    );
+    Ok(())
+}
+
+#[test]
+fn unsigned_v5_upgrade_keeps_specialist_binding_and_receipt() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("board.db");
+    let api = checkout(&root.join("api"));
+    let mut board = Board::open_and_init(&path)?;
+    let build = board.create_build_with_changes(coord("shop", root), &[change("api", &api)])?;
+    let job = board.enqueue_specialist_job(&build.id, "tester", None, "inspect", false, false)?;
+    let receipt =
+        board.record_verify_receipt(&build.id, "pass", "same", "tree", true, true, &[], "log")?;
+    // Restore the unsigned schema, including the v5 guards and migration fences.
+    let db = board.conn();
+    db.execute_batch("DROP TABLE evidence; DROP TABLE change_pins;")?;
+    let triggers = db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%ab_change_writer_v6%'")?
+        .query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, sql) in triggers {
+        db.execute_batch(&format!(
+            "DROP TRIGGER {name}; {}",
+            sql.replace("ab_change_writer_v6", "ab_change_writer_v5")
+        ))?;
+    }
+    drop(board);
+    std::fs::remove_file(root.join("evidence.key"))?;
+    let board = Board::open_and_init(&path)?;
+    assert_eq!(
+        board.job_target(&job.id)?.change.unwrap().id,
+        receipt.change_id
+    );
+    assert_eq!(
+        board.get_receipt("pass")?.unwrap().change_id,
+        receipt.change_id
+    );
+    assert!(
+        board
+            .conn()
+            .prepare("SELECT 1 FROM change_pins WHERE change_id=?")?
+            .exists([receipt.change_id])?
+    );
     Ok(())
 }

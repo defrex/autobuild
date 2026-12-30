@@ -519,6 +519,7 @@ impl Board {
         let direct = commit.approval != ApprovalContext::default();
         let queued = if !direct
             && commit.pr_backed
+            && commit.sha_kind != ShaKind::Forced
             && commit.approved_sha.is_some()
             && commit.approved_sha == change.merge_approved_sha
             && commit.pr_number == change.pr_number
@@ -579,6 +580,10 @@ impl Board {
                 commit.pr_backed,
                 change.id
             ],
+        )?;
+        tx.execute(
+            "DELETE FROM evidence WHERE kind='queue' AND subject=?",
+            [&change.id],
         )?;
         let changed=tx.execute("UPDATE builds SET status='merged',stage='merged',summary=?,blocked_reason=NULL,updated_at=?
         WHERE id=? AND status NOT IN ('merged','aborted')",params![commit.summary,now,build.id])?;

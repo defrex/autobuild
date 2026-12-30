@@ -126,7 +126,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         ("receipt", "SELECT id,NULL FROM verify_receipts"),
         (
             "queue",
-            "SELECT id,merge_approval_json FROM changes WHERE merge_approval_json IS NOT NULL",
+            "SELECT id,merge_approval_json FROM changes WHERE landing_state='queued' AND merge_approval_json IS NOT NULL",
         ),
         (
             "journal",
@@ -142,7 +142,21 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             if let Some(raw) = raw {
                 let a: super::finalize::ApprovalContext = serde_json::from_str(&raw)?;
                 if let Some(receipt) = a.receipt_id {
-                    tree=Some(db.query_row("SELECT r.tree_sha FROM verify_receipts r JOIN changes c ON c.id=r.change_id AND c.build_id=r.build_id AND c.repository_id=r.repository_id WHERE r.id=? AND c.id=? AND r.clean=1 AND r.passed=1 AND (c.merge_approved_sha IS NULL OR c.merge_approved_sha=r.commit_sha)",[&receipt,&id],|r|r.get::<_,String>(0))?);
+                    // v4 could retain an older queued SHA after a later merge.
+                    // Preserve the journal as history without binding a mismatched tree.
+                    tree = db.query_row(
+                        "SELECT CASE WHEN c.merge_approved_sha IS NULL OR c.merge_approved_sha=r.commit_sha
+                                     THEN r.tree_sha END
+                         FROM verify_receipts r JOIN changes c ON c.id=r.change_id
+                           AND c.build_id=r.build_id AND c.repository_id=r.repository_id
+                         WHERE r.id=? AND c.id=? AND r.clean=1 AND r.passed=1",
+                        [&receipt, &id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?;
+                    ensure!(
+                        kind == "journal" || tree.is_some(),
+                        "legacy queue receipt revision mismatch"
+                    );
                 }
             }
             sign(db, kind, &id, 0, tree.as_deref())?;

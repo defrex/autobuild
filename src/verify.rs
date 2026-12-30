@@ -500,11 +500,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn waiver_is_scoped_to_the_original_queue_source_and_target() {
+    fn queued_waiver() -> (
+        SkillsFx,
+        Build,
+        crate::board::finalize::ApprovalContext,
+        String,
+    ) {
         use crate::board::{
             finalize::ApprovalContext,
-            forge::{PrIdentity, PrLinkUpdate, PrObservation, QueuedMergeRequest},
+            forge::{PrIdentity, PrLinkUpdate, QueuedMergeRequest},
         };
         let mut f = skills_fx("main");
         let b = f
@@ -536,6 +540,59 @@ mod tests {
             f.board.queued_merge_approval(&b.id).unwrap().as_ref(),
             Some(&approval)
         );
+        (f, b, approval, head)
+    }
+
+    #[test]
+    fn finalization_retires_queue_and_forced_completion_gets_no_waiver() {
+        use crate::board::finalize::{ApprovalContext, FinalizeCommit, FinalizeSource, ShaKind};
+        for forced in [false, true] {
+            let (mut f, b, approval, head) = queued_waiver();
+            let mut commit = FinalizeCommit::local_merge(&b.id, "user", &head);
+            commit.source = FinalizeSource::MergeComplete;
+            commit.pr_backed = true;
+            commit.pr_number = b.pr_number;
+            // Even a matching cached source cannot authorize a forced landing.
+            commit.sha_kind = if forced {
+                ShaKind::Forced
+            } else {
+                ShaKind::ForgeMergeCommit
+            };
+            f.board.commit_build_finalization(None, &commit).unwrap();
+            let journal = f.board.get_build_finalization(&b.id).unwrap().unwrap();
+            assert_eq!(
+                journal.approval,
+                if forced {
+                    ApprovalContext::default()
+                } else {
+                    approval
+                }
+            );
+            let change = f.board.single_change(&b.id).unwrap();
+            assert_eq!(change.merge_approved_sha.is_none(), forced);
+            assert!(
+                !f.board
+                    .conn()
+                    .prepare("SELECT 1 FROM evidence WHERE kind='queue' AND subject=?")
+                    .unwrap()
+                    .exists([change.id])
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn waiver_is_scoped_to_the_original_queue_source_and_target() {
+        use crate::board::forge::{PrIdentity, PrObservation, QueuedMergeRequest};
+        let (mut f, b, approval, head) = queued_waiver();
+        let req = QueuedMergeRequest {
+            build_id: &b.id,
+            actor: "director",
+            head_sha: &head,
+            approval: &approval,
+            requested: &PrIdentity::of(&b),
+            notices: &[],
+        };
         f.board
             .apply_forge_pr_observation(
                 None,

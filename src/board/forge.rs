@@ -1129,6 +1129,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_journal_keeps_history_without_sealing_obsolete_queue() -> anyhow::Result<()> {
+        use crate::board::{evidence, finalize::FinalizeCommit};
+        let (_tmp, mut board) = board();
+        let b = build(&mut board, "a");
+        board.record_verify_receipt(&b.id, "pass", "new", "tree", true, true, &[], "log")?;
+        let mut commit = FinalizeCommit::local_merge(&b.id, "director", "new");
+        commit.approval.receipt_id = Some("pass".into());
+        board.commit_build_finalization(None, &commit)?;
+        let id = board.single_change(&b.id)?.id;
+        // Reproduce v4's retained approval columns after unlink and re-verification.
+        let db = board.conn();
+        db.execute_batch(
+            "DELETE FROM evidence; DELETE FROM change_pins;
+            UPDATE changes SET merge_approved_sha='old', merge_approval_json='{}'",
+        )?;
+        evidence::initialize(db)?;
+        assert!(
+            !db.prepare("SELECT 1 FROM evidence WHERE kind='queue'")?
+                .exists([])?
+        );
+        assert_eq!(evidence::check(db, "journal", &id)?, None);
+        assert_eq!(
+            board.get_build_finalization(&b.id)?.unwrap().approval,
+            commit.approval
+        );
+        db.execute_batch(
+            "DELETE FROM evidence; DELETE FROM change_pins; UPDATE verify_receipts SET passed=0",
+        )?;
+        assert!(evidence::initialize(db).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_pr_head_refuses_queue_and_edited_queue_is_untrusted() {
         let (_tmp, mut board) = board();
         build(&mut board, "a");
