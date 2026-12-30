@@ -342,7 +342,7 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
     let ticket = director
         .ticket_create("Resume", "resume test", "ready", None)
         .unwrap();
-    director.build_start(&ticket.id, Some("res"), None).unwrap();
+    let build = director.build_start(&ticket.id, Some("res"), None).unwrap();
 
     let run_supervisor = |root: std::path::PathBuf| {
         let (tx, rx) = mpsc::channel();
@@ -382,6 +382,21 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();
 
+    // Evidence recorded between turns must reach the resumed session.
+    Board::open_and_init(&db)
+        .unwrap()
+        .record_verify_receipt(
+            &build.id,
+            "vfy_between_turns",
+            "sha",
+            "tree",
+            true,
+            true,
+            &[],
+            "log",
+        )
+        .unwrap();
+
     // Second supervisor: the requeued lead wake resumes S1 with a continuation prompt.
     let (signal, handle) = run_supervisor(root.clone());
     let env = wait_for(&side.path().join("resumed.env"), Duration::from_secs(30));
@@ -391,6 +406,10 @@ fn interrupted_lead_resumes_native_session_on_next_startup() {
     let prompt = fs::read_to_string(side.path().join("resumed.prompt")).unwrap();
     assert!(prompt.contains("session resumed"), "{prompt}");
     assert!(prompt.contains(&first_turn));
+    let (_, evidence) = prompt
+        .split_once("## Verification by change")
+        .expect("resumed Lead evidence");
+    assert!(evidence.contains("vfy_between_turns"), "{prompt}");
     let t0 = Instant::now();
     loop {
         let b = Board::open_and_init(&db).unwrap();

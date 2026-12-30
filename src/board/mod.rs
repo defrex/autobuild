@@ -1097,13 +1097,13 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v6%')
-            ) HAVING count(*)=4";
+                OR (name IN ('guard_builds_INSERT','specialist_migration_fence') AND sql LIKE '%ab_change_writer_v6%')
+            ) HAVING count(*)=5";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "specialist_jobs")?.contains("change_id")
             || !Self::table_columns(conn, "wakes")?.contains("specialist_job_id")
             || !conn
-                .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','specialist_migration_fence','wake_specialist') HAVING count(*)=5")?
+                .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','wake_specialist') HAVING count(*)=4")?
                 .exists([])?
             || !Self::table_columns(conn, "change_pins")?.contains("pin")
             || !Self::table_columns(conn, "evidence")?.contains("tag")

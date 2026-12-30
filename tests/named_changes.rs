@@ -1012,5 +1012,35 @@ fn unsigned_v5_upgrade_keeps_specialist_binding_and_receipt() -> anyhow::Result<
             .prepare("SELECT 1 FROM change_pins WHERE change_id=?")?
             .exists([receipt.change_id])?
     );
+    let old = rusqlite::Connection::open(&path)?;
+    assert!(
+        !old.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%ab_change_writer_v5%'"
+        )?
+        .exists([])?
+    );
+    old.create_scalar_function(
+        "ab_change_writer_v5",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    let err = old
+        .execute(
+            "INSERT OR IGNORE INTO build_channels SELECT * FROM build_channels",
+            [],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("ab_change_writer_v6"), "{err}");
+
+    // Repair Boards previously upgraded with only the specialist fence left at v5.
+    drop(board);
+    old.execute_batch(
+        "DROP TRIGGER specialist_migration_fence;
+        CREATE TRIGGER specialist_migration_fence BEFORE INSERT ON build_channels
+        BEGIN SELECT ab_change_writer_v5(); END;",
+    )?;
+    let repaired = Board::open_and_init(&path)?;
+    assert!(repaired.conn().prepare("SELECT 1 FROM sqlite_schema WHERE name='specialist_migration_fence' AND sql LIKE '%ab_change_writer_v6%'")?.exists([])?);
     Ok(())
 }

@@ -2636,6 +2636,7 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        let evidence = crate::runner::evidence_prompt(board, &build);
         let completed = claimed
             .iter()
             .filter_map(|w| w.specialist_job_id.as_deref())
@@ -2689,7 +2690,7 @@ impl Supervisor {
         })()
         .map(|mut p| {
             push_prompt_section(&mut p, &completed);
-            push_prompt_section(&mut p, &crate::runner::evidence_prompt(board, &build));
+            push_prompt_section(&mut p, &evidence);
             push_prompt_section(&mut p, &format!("Lead home: {}", workdir.display()));
             push_prompt_section(
                 &mut p,
@@ -2742,6 +2743,7 @@ impl Supervisor {
                     &crate::runner::custom_specialists_section(&self.config),
                 );
                 push_prompt_section(&mut prompt, &completed);
+                push_prompt_section(&mut prompt, &evidence);
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 if let Some(dm) = &dm {
                     let section = match profile {
