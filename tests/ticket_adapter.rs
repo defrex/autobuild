@@ -1184,7 +1184,7 @@ intake_wake = true
     );
 
     // Tick 1 starts the watch worker; wait for initial snapshot to land.
-    let _ = sup.tick_once().unwrap();
+    let launched_tick1 = sup.tick_once().unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         svc.open_board()
             .unwrap()
@@ -1199,17 +1199,14 @@ intake_wake = true
     assert_eq!(intake_msgs[0].author, "system");
     assert!(intake_msgs[0].body.contains("#10"));
     assert_eq!(intake_msgs[0].attachments[0].reference, "#10");
-    let wakes = svc
-        .open_board()
-        .unwrap()
-        .list_pending_wakes(Some("director"))
-        .unwrap();
-    assert_eq!(wakes.len(), 1);
-    assert_eq!(wakes[0].reason, "ticket_ready");
 
-    // Tick 2 dispatches reactive Director -> verify prompt includes `#10` and EXCLUDES leftover local ticket (NB7)!
-    let launched = sup.tick_once().unwrap();
-    assert_eq!(launched, 1);
+    // The watch worker may commit before or after Tick 1 scans pending wakes.
+    let launched_tick2 = sup.tick_once().unwrap();
+    assert_eq!(
+        launched_tick1 + launched_tick2,
+        1,
+        "Director launches on Tick 1: {launched_tick1}, Tick 2: {launched_tick2}"
+    );
     assert!(wait_until(Duration::from_secs(5), || {
         prompt_capture.exists() && sup.active_count() == 0
     }));
@@ -1222,6 +1219,22 @@ intake_wake = true
         !director_prompt.contains(&local_ticket.id),
         "prompt must exclude leftover local ticket {}:\n{director_prompt}",
         local_ticket.id
+    );
+
+    // Include claimed and completed wakes so dispatch cannot hide duplicates.
+    let director_wakes = |board: &autobuild::board::Board| -> Vec<(String, Option<i64>)> {
+        board
+            .conn()
+            .prepare("SELECT reason, message_id FROM wakes WHERE target = 'director' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        director_wakes(&svc.open_board().unwrap()),
+        [("ticket_ready".to_owned(), Some(intake_msgs[0].id))]
     );
 
     // Push repeated snapshot -> zero duplicate #intake posts; push duplicate diagnostics -> logged once!
@@ -1473,12 +1486,7 @@ intake_wake = true
         nw_svc.msg_read("intake", None, None, 20).unwrap().len() == 1
     }));
     assert!(
-        nw_svc
-            .open_board()
-            .unwrap()
-            .list_pending_wakes(Some("director"))
-            .unwrap()
-            .is_empty(),
+        director_wakes(&nw_svc.open_board().unwrap()).is_empty(),
         "intake_wake = false must not enqueue director wake"
     );
     nw_sup.stop_ticket_watch();
