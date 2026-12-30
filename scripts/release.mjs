@@ -799,7 +799,7 @@ function handleCutRelease(opts) {
         }\n` +
         `  Tag action:      ${
           notesFile
-            ? `git tag -a ${tag} -F ${notesFile}`
+            ? `git tag -a ${tag} --cleanup=verbatim -F ${notesFile}`
             : `git tag -a ${tag} -m "Release ${tag}"`
         }\n` +
         `  Push command:    ${pushCmd}\n`
@@ -824,7 +824,7 @@ function handleCutRelease(opts) {
   }
 
   if (notesFile) {
-    runGit(repoDir, ["tag", "-a", tag, "-F", notesFile]);
+    runGit(repoDir, ["tag", "-a", tag, "--cleanup=verbatim", "-F", notesFile]);
     process.stdout.write(`Created annotated tag ${tag} with release notes from ${notesFile}\n`);
   } else {
     runGit(repoDir, ["tag", "-a", tag, "-m", `Release ${tag}`]);
