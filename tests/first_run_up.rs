@@ -970,7 +970,7 @@ fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
     let timeout = Duration::from_secs(30);
     let mut owner = env.spawn_pty(&["up", "--choose=."], &[("STUB_MODE", "complete")]);
     owner.wait_until("first-run setup and foreground supervisor", timeout, |c| {
-        c.output().contains("Builds") && env.supervisor_leases() == 1
+        c.output().contains("Agents") && env.supervisor_leases() == 1
     });
     assert!(!env.marker().exists());
     assert!(env.root().join(PRIMARY).is_file());
@@ -995,7 +995,7 @@ fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
         c.output().contains("Open New")
     });
     second.send(b"\r");
-    second.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    second.wait_until("attached board", timeout, |c| c.output().contains("Agents"));
     second.send(b"q");
     let run = second.wait(timeout);
     assert_eq!(run.code, Some(0), "{}", run.output);
@@ -1020,7 +1020,7 @@ fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
         env.supervisor_leases() == 1
     });
     let mut attached = env.spawn_pty(&["up", "--choose=."], &[]);
-    attached.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    attached.wait_until("attached board", timeout, |c| c.output().contains("Agents"));
     attached.send(b"q");
     assert_eq!(attached.wait(timeout).code, Some(0));
     assert_eq!(env.supervisor_leases(), 1);
@@ -1030,7 +1030,7 @@ fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
 
     let mut owner = env.spawn_pty(&["up", "--choose=."], &[]);
     owner.wait_until("new foreground supervisor", timeout, |c| {
-        c.output().contains("Builds") && env.supervisor_leases() == 1
+        c.output().contains("Agents") && env.supervisor_leases() == 1
     });
     owner.send(b"q");
     assert_eq!(owner.wait(timeout).code, Some(0));
