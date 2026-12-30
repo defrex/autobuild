@@ -531,10 +531,15 @@ fn route_pr_merged(
         return Ok(RouteOutcome::Routed);
     }
     let mut head = ev.head_sha.clone().filter(|v| !v.is_empty());
-    if head.is_none()
-        && (selected.landing_state == "queued"
-            || build.change_count > 1
-            || build.completion_mode == "explicit")
+    let url = ev.pr_url.as_deref().filter(|u| !u.is_empty());
+    let queued = selected.landing_state == "queued";
+    // Branch matching alone cannot bind a URL-only approval to this event.
+    let confirm_identity =
+        queued && selected.pr_number.is_none() && selected.pr_url.is_some() && url.is_none();
+    let mut number = ev.pr_number;
+    if confirm_identity
+        || (head.is_none()
+            && (queued || build.change_count > 1 || build.completion_mode == "explicit"))
     {
         let got = crate::forge::client::ForgeAdapterClient::for_config(ctx.repo_root, ctx.config)?
             .pr_get(&ab_forge_protocol::PrGetParams {
@@ -547,7 +552,14 @@ fn route_pr_merged(
             return unmatched(ctx, "event.pr_merged", &ev.branch);
         };
         selected.validate_pr(&pr)?;
-        anyhow::ensure!(pr.merged, "cannot confirm merged PR for event without head");
+        anyhow::ensure!(
+            pr.merged
+                && ev.pr_number.is_none_or(|n| n == pr.number)
+                && url.is_none_or(|u| u == pr.url)
+                && head.as_deref().is_none_or(|h| h == pr.head_sha),
+            "cannot confirm merged PR identity and head for event"
+        );
+        number = Some(pr.number);
         head = Some(pr.head_sha);
     }
     if (build.change_count > 1 || build.completion_mode == "explicit")
@@ -571,7 +583,7 @@ fn route_pr_merged(
         summary: "Merged into target branch via the forge".to_string(),
         shas: FinalizeShas::from_pr_fields(ev.merge_commit_sha.as_deref(), head.as_deref(), None),
         pr_backed: true,
-        pr_number: ev.pr_number.map(|n| n as i64).or(build.pr_number),
+        pr_number: number.map(i64::try_from).transpose()?.or(build.pr_number),
         merged_by,
         approval: Default::default(),
     };

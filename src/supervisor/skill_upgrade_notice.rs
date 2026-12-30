@@ -1398,7 +1398,7 @@ PY
                         assert_eq!(director_wakes(&board), usize::from(!enabled));
                     }
                 }
-                assert_eq!(director_wakes(&board), 1);
+                assert_eq!(director_wakes(&board), usize::from(mode != "human"));
                 data["prs"]["1"]["merged"] = true.into();
                 data["prs"]["1"]["head_sha"] = "changed".into();
                 fs::write(&state, data.to_string()).unwrap();

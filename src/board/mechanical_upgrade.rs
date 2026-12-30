@@ -142,6 +142,7 @@ impl Board {
         from: &str,
         p: &MechanicalUpgradePr,
         notice: Option<Notice>,
+        project_lead: Option<&str>,
     ) -> Result<Guarded<()>> {
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, holder)? {
@@ -159,7 +160,7 @@ impl Board {
             return Ok(Guarded::Fenced);
         }
         let message = if let Some(n) = notice {
-            Some(post(&tx, n, &now)?)
+            Some(post(&tx, n, project_lead, &now)?)
         } else {
             None
         };
@@ -176,6 +177,7 @@ impl Board {
         key: &str,
         version: &str,
         notice: Option<Notice>,
+        project_lead: Option<&str>,
     ) -> Result<Guarded<()>> {
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, holder)? {
@@ -185,7 +187,7 @@ impl Board {
         if record(&tx, key, version, &now, None)?
             && let Some(n) = notice
         {
-            let id = post(&tx, n, &now)?;
+            let id = post(&tx, n, project_lead, &now)?;
             tx.execute(
                 "UPDATE skill_upgrade_notices SET message_id=? WHERE fingerprint=?",
                 params![id, key],
@@ -204,11 +206,51 @@ fn record(
 ) -> Result<bool> {
     Ok(tx.execute("INSERT OR IGNORE INTO skill_upgrade_notices(fingerprint,version,posted_at,message_id) VALUES(?,?,?,?)",params![key,version,now,msg])?==1)
 }
-fn post(tx: &rusqlite::Transaction, n: Notice, now: &str) -> Result<i64> {
+
+fn fallback_recipient(
+    tx: &rusqlite::Transaction,
+    project_lead: Option<&str>,
+) -> Result<Option<String>> {
+    if !tx.query_row(
+        "SELECT explicit AND intake IS NULL FROM board_routing",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let error = || {
+        anyhow::anyhow!(
+            "cannot route skill upgrade: configure intake_responder or select an active Project Lead with tickets.project_lead"
+        )
+    };
+    let selected = match project_lead {
+        Some(name) => Some(super::instances::lookup(tx, name)?.ok_or_else(error)?.id),
+        None => None,
+    };
+    let id: Option<String> = tx.query_row(
+        "SELECT CASE WHEN count(*)=1 THEN min(id) END FROM instances
+         WHERE is_default AND lifecycle='active' AND kind='director' AND (?1 IS NULL OR id=?1)",
+        [selected],
+        |r| r.get(0),
+    )?;
+    Ok(Some(id.ok_or_else(error)?))
+}
+
+fn post(
+    tx: &rusqlite::Transaction,
+    n: Notice,
+    project_lead: Option<&str>,
+    now: &str,
+) -> Result<i64> {
     let (channel, body, quiet) = match n {
         Notice::Quiet(b) => ("general", b, true),
         Notice::General(b) => ("general", b, false),
         Notice::Intake(b) => ("intake", b, false),
+    };
+    let recipient = if quiet {
+        None
+    } else {
+        fallback_recipient(tx, project_lead)?
     };
     Board::post_message_with_options_tx(
         tx,
@@ -218,6 +260,7 @@ fn post(tx: &rusqlite::Transaction, n: Notice, now: &str) -> Result<i64> {
         &body,
         &[],
         PostOptions {
+            recipient: recipient.as_deref(),
             suppress_mentions: true,
             suppress_director_wake: quiet,
             director_wake_reason: (!quiet).then_some("skill_upgrade"),
@@ -263,6 +306,72 @@ impl Board {
 mod tests {
     use super::*;
     #[test]
+    fn explicit_upgrade_routing_is_atomic_and_alias_aware() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut b = Board::open_and_init(&tmp.path().join("board.db"))?;
+        b.conn().execute_batch(
+            "UPDATE board_routing SET explicit=1,intake=NULL;
+            UPDATE instances SET lifecycle='disabled' WHERE id='director';",
+        )?;
+        let notice = || Some(Notice::Intake("review @director".into()));
+        let mut p = MechanicalUpgradePr {
+            kind: "skills_only".into(),
+            status: "escalated".into(),
+            ..Default::default()
+        };
+        let Guarded::Done(id) = b.reserve_upgrade(None, &p)? else {
+            panic!()
+        };
+        p.id = id;
+        assert!(
+            b.advance_upgrade(None, "opening", &p, notice(), None)
+                .is_err()
+        );
+        b.conn().execute_batch(
+            "INSERT INTO instances(id,role,address,kind,lifecycle,home,is_default)
+            VALUES('owner','owner','owner','director','active','/tmp',1);
+            INSERT INTO instance_names(name,instance_id) VALUES('alias','owner');
+            UPDATE instances SET lifecycle='active' WHERE id='director';",
+        )?;
+        for lead in [None, Some("missing")] {
+            let err = b
+                .advance_upgrade(None, "opening", &p, notice(), lead)
+                .unwrap_err();
+            assert!(err.to_string().contains("tickets.project_lead"));
+        }
+        assert_eq!(b.pending_upgrades()?[0].revision, 0);
+        assert!(b.read_messages(Some("intake"), None, None, 10)?.is_empty());
+        for replay in [false, true] {
+            let result = b.advance_upgrade(None, "opening", &p, notice(), Some("alias"))?;
+            assert_eq!(matches!(result, Guarded::Fenced), replay);
+        }
+        b.conn()
+            .execute_batch("UPDATE instances SET lifecycle='disabled' WHERE id='director'")?;
+        for _ in 0..2 {
+            b.record_landing(None, "sole", "1", Some(Notice::General("FYI".into())), None)?;
+        }
+        b.conn().execute_batch(
+            "UPDATE instances SET lifecycle='active' WHERE id='director';
+            UPDATE board_routing SET intake='director'",
+        )?;
+        b.record_landing(None, "configured", "1", notice(), Some("owner"))?;
+        let delivered = b.conn().prepare("SELECT m.channel_id, w.target FROM messages m JOIN wakes w
+            ON w.message_id=m.id WHERE w.reason='skill_upgrade' AND w.target=m.destination_instance_id ORDER BY m.id")?
+            .query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            delivered,
+            [
+                ("intake".into(), "owner".into()),
+                ("general".into(), "owner".into()),
+                ("intake".into(), "director".into())
+            ]
+        );
+        assert_eq!(b.list_pending_wakes(None)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn migration_reservation_fencing_and_atomic_notifications() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.db");
@@ -291,7 +400,7 @@ mod tests {
         assert!(b.list_open_mechanical_upgrade_prs().unwrap().is_empty());
         assert_eq!(b.pending_upgrades().unwrap().len(), 1);
         p.status = "open".into();
-        assert!(b.advance_upgrade(None, "opening", &p, None).is_err());
+        assert!(b.advance_upgrade(None, "opening", &p, None, None).is_err());
         p.status = "escalated".into();
         let post = || Some(Notice::Intake("review".into()));
         for (holder, head, from) in [
@@ -301,18 +410,20 @@ mod tests {
         ] {
             p.head_sha = head.into();
             assert!(matches!(
-                b.advance_upgrade(Some(holder), from, &p, post()).unwrap(),
+                b.advance_upgrade(Some(holder), from, &p, post(), None)
+                    .unwrap(),
                 Guarded::Fenced
             ));
         }
         assert!(b.list_pending_wakes(Some("director")).unwrap().is_empty());
         assert!(matches!(
-            b.advance_upgrade(Some("new"), "opening", &p, post())
+            b.advance_upgrade(Some("new"), "opening", &p, post(), None)
                 .unwrap(),
             Guarded::Done(())
         ));
         assert!(matches!(
-            b.advance_upgrade(None, "opening", &p, post()).unwrap(),
+            b.advance_upgrade(None, "opening", &p, post(), None)
+                .unwrap(),
             Guarded::Fenced
         ));
         assert_eq!(b.list_pending_wakes(Some("director")).unwrap().len(), 1);
