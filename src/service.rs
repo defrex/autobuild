@@ -1079,11 +1079,7 @@ impl Service {
         anyhow::ensure!(
             i.lifecycle == "active"
                 && (job.is_some()
-                    || if self.config.migrated_name() == Some(&i.address)
-                        && i.kind == "director"
-                        && i.id == "director"
-                        && i.role == "director"
-                    {
+                    || if self.config.is_migrated_director(&i) {
                         i.id == self.actor
                     } else {
                         i.address == self.actor

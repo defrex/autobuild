@@ -48,6 +48,12 @@ impl Config {
     pub fn explicit_seed(&self) -> bool {
         self.roster.is_some() && self.migrated_name().is_none()
     }
+    pub(crate) fn is_migrated_director(&self, i: &crate::board::instances::Instance) -> bool {
+        self.migrated_name() == Some(&i.address)
+            && i.kind == "director"
+            && i.id == "director"
+            && i.role == "director"
+    }
     pub fn declared_role<'a>(&'a self, i: &'a crate::board::instances::Instance) -> &'a str {
         if i.kind == "director" && i.role == "director" && i.id == "director" {
             self.migrated_name().unwrap_or(&i.role)

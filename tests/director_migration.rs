@@ -686,4 +686,17 @@ fn migrated_director_starts_planning_build_as_stored_owner() {
     let build = board.get_build_by_slug("planning").unwrap().unwrap();
     assert_eq!(build.project_lead_instance_id, "director");
     assert!(build.worktree_path.is_none());
+    let create = "worktree create extra --build planning --target main";
+    director_command(root, &turn.id, create, true);
+    assert_eq!(board.list_changes(&build.id).unwrap().len(), 1);
+    board.conn().execute(
+        "INSERT INTO turn_bindings(turn_id,home,requested,initial,grants) VALUES(?1,?2,?2,0,'[]')",
+        rusqlite::params![turn.id, root.to_str()],
+    ).unwrap();
+    director_command(
+        root,
+        &turn.id,
+        "worktree create denied --build planning --target main",
+        false,
+    );
 }

@@ -96,8 +96,10 @@ impl Session<'_> {
         }
         let i = crate::board::instances::lookup(db, self.actor)?
             .context("permission denied: unknown actor")?;
+        let migrated = self.config.is_migrated_director(&i);
+        let actor = if migrated { &i.id } else { &i.address };
         ensure!(
-            i.address == self.actor && i.lifecycle == "active",
+            actor == self.actor && i.lifecycle == "active",
             "permission denied: inactive actor"
         );
         let lead = i.kind == "lead"
@@ -131,7 +133,18 @@ impl Session<'_> {
         } else if let Some(t) = turn {
             ensure!(db.prepare("SELECT 1 FROM turn_runs WHERE id=? AND actor=? AND instance_id=? AND ended_at IS NULL AND build_id IS ?")?.exists(params![t,self.actor,i.id,i.build_id])?,"stale turn");
             if owner && self.config.roster.is_some() {
-                ensure!(db.prepare("SELECT 1 FROM turn_bindings,json_each(grants) WHERE turn_id=? AND value IN ('builds','*')")?.exists([t])?,"permission denied: builds grant required");
+                // Migrated checkout Directors retain their unpinned legacy turns.
+                // An explicit turn binding still limits the roster grant.
+                ensure!(
+                    db.prepare(
+                        "SELECT 1 FROM turn_bindings,json_each(grants)
+                         WHERE turn_id=?1 AND value IN ('builds','*')
+                         UNION ALL SELECT 1 WHERE ?2 AND NOT EXISTS
+                         (SELECT 1 FROM turn_bindings WHERE turn_id=?1)"
+                    )?
+                    .exists(params![t, migrated])?,
+                    "permission denied: builds grant required"
+                );
             }
         } else {
             ensure!(
@@ -141,7 +154,7 @@ impl Session<'_> {
         }
         if owner && let Some(rs) = &self.config.roster {
             ensure!(
-                rs.get(&i.role)
+                rs.get(self.config.declared_role(&i))
                     .is_some_and(|r| r.allow.iter().any(|g| g == "builds" || g == "*")),
                 "permission denied: builds required"
             );
