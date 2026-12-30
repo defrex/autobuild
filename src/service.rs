@@ -2121,6 +2121,19 @@ impl Service {
         })
     }
 
+    /// Decode once at the service boundary. Adapter IDs are opaque after this point.
+    fn ticket_operand(&self, id: &str) -> Result<String> {
+        if let Some(key) = crate::tickets::identity::TicketKey::parse(id)? {
+            anyhow::ensure!(
+                key.0 == self.config.tickets.source_id(),
+                "ticket belongs to another tracker"
+            );
+            Ok(key.1)
+        } else {
+            Ok(id.to_owned())
+        }
+    }
+
     pub fn ticket_create(
         &self,
         title: &str,
@@ -2145,6 +2158,9 @@ impl Service {
         target_branch: Option<&str>,
         mut opts: CreateTicketOptions,
     ) -> Result<Ticket> {
+        for id in opts.parent_id.iter_mut().chain(&mut opts.blocked_by) {
+            *id = self.ticket_operand(id)?;
+        }
         validate_ticket_status(status)?;
         if let Some(p) = &opts.priority {
             validate_ticket_priority(p)?;
@@ -2366,6 +2382,8 @@ impl Service {
     /// such row. `lookup_id` is the adapter's `resolved_id` when supplied, else `id`.
     /// Transport, other RPC, decode and conversion failures stay `Err`.
     pub fn ticket_show_report(&self, id: &str) -> Result<TicketShowReport> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             return Ok(TicketShowReport {
@@ -2448,6 +2466,12 @@ impl Service {
         id: &str,
         opts: UpdateTicketOptions,
     ) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let mut opts = opts;
+        if let Some(Some(pid)) = &mut opts.parent_id {
+            *pid = self.ticket_operand(pid)?;
+        }
         if let Some(s) = &opts.status {
             validate_ticket_status(s)?;
         }
@@ -2459,7 +2483,6 @@ impl Service {
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let mut opts = opts;
             if let Some(Some(pid)) = &mut opts.parent_id {
                 *pid = board.tracker_id(pid)?
             }
@@ -2502,6 +2525,10 @@ impl Service {
     }
 
     pub fn ticket_block(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let blocker_id = self.ticket_operand(blocker_id)?;
+        let blocker_id = blocker_id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             let updated =
@@ -2521,6 +2548,10 @@ impl Service {
     }
 
     pub fn ticket_unblock(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let blocker_id = self.ticket_operand(blocker_id)?;
+        let blocker_id = blocker_id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             let (updated, previous) = board.remove_ticket_blocker_returning_previous(

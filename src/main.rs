@@ -3101,37 +3101,9 @@ fn run_repo_command(
             })?;
         }
 
-        Commands::Ticket { mut cmd } => {
+        Commands::Ticket { cmd } => {
             if svc.profile_tracker() && !cli_json {
                 println!("Tracker {}", svc.config.tickets.source_id().0);
-            }
-            let decode = |id: &mut String| -> Result<()> {
-                if let Some(k) = autobuild::tickets::identity::TicketKey::parse(id)? {
-                    anyhow::ensure!(
-                        k.0 == svc.config.tickets.source_id(),
-                        "ticket belongs to another tracker"
-                    );
-                    *id = k.1
-                }
-                Ok(())
-            };
-            if let Some(id) = ticket_input(&mut cmd) {
-                decode(id)?;
-            }
-            match &mut cmd {
-                TicketCmd::Create {
-                    parent, blocked_by, ..
-                } => {
-                    for id in parent.iter_mut().chain(blocked_by.iter_mut()) {
-                        decode(id)?
-                    }
-                }
-                TicketCmd::Update {
-                    parent: Some(id), ..
-                }
-                | TicketCmd::Block { by: id, .. }
-                | TicketCmd::Unblock { by: id, .. } => decode(id)?,
-                _ => {}
             }
             match cmd {
                 TicketCmd::Create {

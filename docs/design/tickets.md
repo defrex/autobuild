@@ -4,6 +4,8 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordin
 
 ## Source-qualified coordination
 
+Ticket commands accept the `ticket_ref` from JSON output for the ticket, parent and blocker. Decode each operand once against the selected source. Reject cross-source relationships before calling the adapter.
+
 ### Build completion and abort
 
 Only the terminal decision updates the qualified ticket and releases its Build-held lease. Success marks the local projection done and records newly unblocked local tickets for intake. Abort resets only an in-progress projection to ready and suppresses immediate reannouncement. Preserve the upstream timestamp until a fresh projection arrives. Ticketless attempts skip these steps.

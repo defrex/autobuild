@@ -3750,3 +3750,57 @@ fn wildcard_managed_requester_can_spawn_and_terminate() {
     up.wait(|_| count(r,"SELECT count(*) FROM assignments WHERE requester_instance_id='sysadmin' AND state='terminated'")==1);
     up.stop();
 }
+
+#[test]
+fn local_multi_tracker_ticket_operands_are_decoded_once() {
+    let t = setup();
+    let r = t.path();
+    let trackers = recipe("```toml-trackers\n")
+        .lines()
+        .filter(|s| !s.starts_with("command ="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\"command\"", "\"local\"");
+    fs::write(
+        r.join("profile.toml"),
+        format!("{}\n{trackers}", recipe("```toml-live\n")),
+    )
+    .unwrap();
+    let up = Up::start(&mut profile(r), r);
+    let create = |name| -> Value {
+        serde_json::from_str(&ok(
+            profile(r).args(["ticket", "create", name, "--source", "shop", "--json"])
+        ))
+        .unwrap()
+    };
+    let a = create("parent");
+    let b = create("child");
+    let parent = a["ticket_ref"].as_str().unwrap();
+    ok(profile(r).args(["ticket", "update", parent, "--kind", "node"]));
+    let child = b["ticket_ref"].as_str().unwrap();
+    let bare = b["id"].as_str().unwrap();
+    for id in [bare, child] {
+        ok(profile(r).args([
+            "ticket", "update", id, "--title", "updated", "--parent", parent,
+        ]));
+        ok(profile(r).args(["ticket", "block", id, "--by", parent]));
+        let shown: Value =
+            serde_json::from_str(&ok(profile(r).args(["ticket", "show", id, "--json"]))).unwrap();
+        assert_eq!(shown["ticket"]["title"], "updated");
+        assert_eq!(shown["ticket"]["parent_id"], a["id"]);
+        assert_eq!(shown["ticket"]["blocked_by"][0], a["id"]);
+        ok(profile(r).args(["ticket", "unblock", id, "--by", parent]));
+    }
+    let other: Value = serde_json::from_str(&ok(
+        profile(r).args(["ticket", "create", "other", "--source", "docs", "--json"])
+    ))
+    .unwrap();
+    fail(profile(r).args([
+        "ticket",
+        "block",
+        child,
+        "--by",
+        other["ticket_ref"].as_str().unwrap(),
+    ]));
+    up.stop();
+}
