@@ -4373,10 +4373,8 @@ impl Service {
                         ),
                     }
                 };
-                anyhow::ensure!(
-                    prev.write_access == write_access,
-                    "retry write access changed"
-                );
+                // Config changes affect new roots. The lineage keeps its original
+                // admission class through manual and automatic retries.
                 let job = board.enqueue_selected(
                     &build.id,
                     role,

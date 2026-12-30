@@ -2005,15 +2005,13 @@ impl Supervisor {
             let roster = profile.map(|p| &p.roster).or(self.config.roster.as_ref());
             let config_runner = if let Some(rs) = roster {
                 let Some(r) = rs.get(&job.role).filter(|r| {
-                    r.instantiable
-                        && r.kind == crate::config::roster::Kind::Specialist
-                        && r.write_access == job.write_access
+                    r.instantiable && r.kind == crate::config::roster::Kind::Specialist
                 }) else {
                     self.abandon_specialist_launch(
                         board,
                         &build,
                         &job,
-                        &anyhow::anyhow!("specialist removed, disabled or changed write access"),
+                        &anyhow::anyhow!("specialist removed or disabled"),
                     );
                     continue;
                 };
