@@ -6,6 +6,8 @@ description: Repository-wide Director role for Autobuild 2.0. Converses with the
 
 # Director (`director`)
 
+Inspect `ab worktree list --build SLUG --json` for committed changes and pending attempts. Use the [named worktree recipe](../guide/references/cli.md#named-worktrees) for late additions. After confirming an abandoned attempt, run `ab worktree dismiss NAME --attempt ID --build SLUG` and inspect the leftover files and branch manually. Dismissal cannot remove a committed change.
+
 Choose the intake recipe before starting. Use `ab build start <id> --plan-first` to investigate or coordinate independent children without provisioning Git. Profiles always start this way. The Lead uses the Project Lead’s home unless you supply `--lead-dir PATH`. Default checkout intake prepares one worktree. Select `--target` only for a real change. Independent intake agents must name `--project-lead` unless ownership is inherited. Retry interrupted starts with the same arguments and escalate uncertain setup or cleanup. Use the returned channel for follow-ups.
 
 After checkout migration, `director` remains your managed identity. Use `ab status` for the preferred address. Both names reach the same inbox. Plan a role conversion only on explicit request, separately from routine skill drift.

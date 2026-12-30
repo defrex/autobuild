@@ -574,6 +574,7 @@ impl Board {
                 req.build_id
             );
         };
+        super::coordination::no_pending(&tx, &row.id)?;
         let change = super::require_single_change_tx(&tx, &row.id)?;
         let current = PrIdentity::of(&row);
         if !req.requested.still_names(&current) {

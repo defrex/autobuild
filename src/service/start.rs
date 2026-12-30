@@ -11,6 +11,7 @@ pub(super) struct Provision<'a> {
     pub physical_root: PathBuf,
     pub branch: String,
     pub target: &'a str,
+    pub base: Option<&'a str>,
     pub lock: WorktreeLock,
 }
 
@@ -51,15 +52,17 @@ impl Provision<'_> {
         Ok(())
     }
 
-    fn validate(&self, r: &Reservation, clean: bool) -> Result<()> {
+    pub(super) fn validate(&self, r: &Reservation, clean: bool) -> Result<()> {
         r.pin
             .as_ref()
             .context("missing worktree identity")?
             .check()?;
         self.owns_branch(r)?;
         ensure!(
-            crate::board::changes::registered(&self.path)? == *self.checkout
-                && git::current_branch(&self.path)? == self.branch
+            self.path.join(".git").is_file()
+                && crate::board::changes::registered(&self.path)? == *self.checkout
+                && git::git_stdout(&self.path, &["symbolic-ref", "HEAD"])?
+                    == format!("refs/heads/{}", self.branch)
                 && Some(git::head_sha(&self.path)?) == r.sha,
             "worktree changed: {}",
             self.path.display()
@@ -69,6 +72,7 @@ impl Provision<'_> {
                 || git::git_stdout(
                     &self.path,
                     &[
+                        "--no-optional-locks",
                         "status",
                         "--porcelain",
                         "--ignored",
@@ -84,7 +88,7 @@ impl Provision<'_> {
 
     pub fn prepare(
         &self,
-        svc: &Service,
+        config: &Config,
         board: &Board,
         r: &mut Reservation,
         warnings: &mut Vec<String>,
@@ -106,8 +110,14 @@ impl Provision<'_> {
                 git::branch_exists(self.root(), target)?,
                 "target branch `{target}` does not exist locally"
             );
-            let mut point = format!("refs/heads/{target}");
-            if svc.config.forge.is_enabled() && !board.has_active_branch(self.root(), target)? {
+            let mut point = self
+                .base
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("refs/heads/{target}"));
+            if self.base.is_none()
+                && config.forge.is_enabled()
+                && !board.has_active_branch(self.root(), target)?
+            {
                 match git::sync_target_from_origin(
                     self.root(),
                     target,
@@ -138,12 +148,17 @@ impl Provision<'_> {
             r.advance("creating", None)?;
         }
         if r.phase == "creating" {
-            if !self.path.try_exists()?
+            if r.pin.is_none()
+                && !self.path.try_exists()?
                 && !self.path.is_symlink()
                 && !git::branch_exists(self.root(), &self.branch)?
             {
                 r.check(board.conn())?;
                 let root = self.path.parent().context("missing worktree root")?;
+                ensure!(
+                    crate::config::profile::snapshot::destination(root)? == self.physical_root,
+                    "worktree root redirected"
+                );
                 fs::create_dir_all(root)?;
                 ensure!(
                     root.canonicalize()? == self.physical_root,
@@ -153,6 +168,7 @@ impl Provision<'_> {
                 r.pin = Some(Pin::resolve(&self.path)?);
                 r.advance("creating", None)?;
                 r.check(board.conn())?;
+                r.pin.as_ref().context("missing pin")?.check()?;
                 self.write(&[
                     "update-ref",
                     "--create-reflog",
@@ -163,6 +179,7 @@ impl Provision<'_> {
                     "",
                 ])?;
                 r.check(board.conn())?;
+                r.pin.as_ref().context("missing pin")?.check()?;
                 self.write(&["worktree", "add", path, &self.branch])?;
             }
             self.validate(r, true)?;
@@ -171,8 +188,7 @@ impl Provision<'_> {
             self.validate(r, true)?;
         }
         if r.phase == "created" {
-            if let Some(setup) = svc
-                .config
+            if let Some(setup) = config
                 .commands
                 .setup
                 .as_deref()
@@ -181,6 +197,7 @@ impl Provision<'_> {
             {
                 r.advance("setup_running", None)?;
                 r.check(board.conn())?;
+                r.pin.as_ref().context("missing pin")?.check()?;
                 let mut cmd = Command::new("sh");
                 #[cfg(unix)]
                 self.lock.inherit_in_child(&mut cmd);

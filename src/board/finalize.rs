@@ -502,6 +502,7 @@ impl Board {
             )
             .optional()?
             .with_context(|| format!("build not found: {}", commit.build_id))?;
+        super::coordination::no_pending(&tx, &build.id)?;
         let change = super::require_single_change_tx(&tx, &build.id)?;
         match build.status.as_str() {
             "aborted" => bail!("cannot merge `{}`: build is aborted", build.slug),
@@ -581,6 +582,7 @@ impl Board {
         let parent_build_id = parent.as_ref().map(|(id, _)| id);
         let parent_active = matches!(parent, Some((_, true)));
         if let Some((parent, true)) = &parent {
+            super::coordination::no_pending(&tx, parent)?;
             super::require_single_change_tx(&tx, parent)?;
         }
         let ticket_state = if tx

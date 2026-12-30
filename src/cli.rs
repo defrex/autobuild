@@ -76,7 +76,7 @@ pub struct Cli {
     /// Tracker binding for ticket commands and build start.
     #[arg(long, global = true, value_name = "NAME")]
     pub source: Option<String>,
-    /// Inspect this selected checkout with status.
+    /// Select a checkout for status or named worktree operations.
     #[arg(long, global = true, value_name = "NAME")]
     pub repo: Option<String>,
     /// Emit machine-readable JSON output
@@ -270,6 +270,11 @@ pub enum Commands {
         cmd: TicketCmd,
     },
 
+    /// Manage named changes on a Build
+    Worktree {
+        #[command(subcommand)]
+        cmd: WorktreeCmd,
+    },
     /// Manage builds
     Build {
         #[command(subcommand)]
@@ -2251,4 +2256,50 @@ pub enum RoleCommands {
 pub enum ScheduleCommands {
     List,
     Run { name: String },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ChangeArgs {
+    pub name: String,
+    #[arg(long)]
+    pub build: Option<String>,
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCmd {
+    /// Inspect committed changes and unfinished creation attempts
+    List {
+        #[arg(long)]
+        build: Option<String>,
+    },
+    /// Prepare an owned linked worktree
+    Create {
+        #[command(flatten)]
+        args: ChangeArgs,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Attach an existing linked worktree without modifying it
+    Register {
+        #[command(flatten)]
+        args: ChangeArgs,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        take_ownership: bool,
+    },
+    /// Release an abandoned reservation without touching Git resources
+    Dismiss {
+        name: String,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        build: Option<String>,
+    },
 }

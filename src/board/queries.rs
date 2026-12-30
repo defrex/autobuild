@@ -2188,6 +2188,9 @@ impl Board {
         let now_str = now.to_rfc3339();
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
+        if let Some(slug) = holder.strip_prefix("merge:") {
+            anyhow::ensure!(!tx.prepare("SELECT 1 FROM change_intents i JOIN builds b ON b.id=i.build_id WHERE b.slug=? OR 'worktree-write:'||b.slug=?")?.exists(params![slug,resource])?,"pending worktree creation");
+        }
         if let Some(id) = resource.strip_suffix(":interactive") {
             let busy = tx
                 .prepare(
@@ -2460,6 +2463,20 @@ impl Board {
         // ADR 028: a new build's channel is named by its slug.
         let ch_id = slug.to_string();
         let now = now_rfc3339();
+        for c in changes {
+            if !legacy {
+                super::changes::validate_checkout(c)?;
+                anyhow::ensure!(c.worktree_path.try_exists()?, "missing change worktree");
+            }
+            if kickoff.is_some() {
+                anyhow::ensure!(
+                    super::changes::registered(c.worktree_path)? == *c.checkout
+                        && crate::git::current_branch(c.worktree_path)? == c.branch
+                        && Some(crate::git::head_sha(c.worktree_path)?.as_str()) == c.head_sha,
+                    "worktree changed before kickoff"
+                );
+            }
+        }
         let tx = self.write_tx()?;
         if let Some(r) = reservation {
             r.commit(&tx, slug, ticket_id, ignore)?;
@@ -2511,18 +2528,15 @@ impl Board {
             "inactive Project Lead"
         );
         for c in changes {
-            if !legacy {
-                anyhow::ensure!(c.worktree_path.try_exists()?, "missing change worktree");
+            if let Some(r) = reservation
+                && let Some(pin) = &r.pin
+            {
+                pin.check()?;
             }
-            if kickoff.is_some() {
-                anyhow::ensure!(
-                    super::changes::registered(c.worktree_path)? == *c.checkout
-                        && crate::git::current_branch(c.worktree_path)? == c.branch
-                        && Some(crate::git::head_sha(c.worktree_path)?.as_str()) == c.head_sha,
-                    "worktree changed before kickoff"
-                );
-            }
-            super::changes::insert(&tx, &id, c, legacy)?;
+            let origin = reservation
+                .and_then(|r| r.sha.as_deref())
+                .map_or((None, None), |sha| (Some(c.target_branch), Some(sha)));
+            super::changes::insert(&tx, &id, c, legacy, origin)?;
         }
         tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id,completion_mode)
           VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6,?7)",params![id,slug,ticket_id,turns_budget,now,owner,mode])?;
@@ -2855,9 +2869,43 @@ impl Board {
         actor: &str,
         reason: Option<&str>,
     ) -> Result<AbortBuildStats> {
+        let before = self
+            .get_build_by_slug(slug_or_id)?
+            .with_context(|| format!("build not found: {slug_or_id}"))?;
+        self.abort_snapshot(slug_or_id, actor, reason, &self.list_changes(&before.id)?)
+    }
+    pub(crate) fn abort_snapshot(
+        &mut self,
+        slug_or_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+        changes: &[super::Change],
+    ) -> Result<AbortBuildStats> {
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let before = self
+            .get_build_by_slug(slug_or_id)?
+            .context("unknown build")?;
+        let attempts = super::coordination::pending(self.conn(), &before.id)?;
+        let _locks = attempts
+            .iter()
+            .map(|p| super::coordination::attempt_lock(self, &p.attempt))
+            .collect::<Result<Vec<_>>>()?;
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        anyhow::ensure!(
+            attempts == super::coordination::pending(&tx, &before.id)?
+                && tx
+                    .prepare("SELECT id FROM changes WHERE build_id=? ORDER BY name")?
+                    .query_map([&before.id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .iter()
+                    .eq(changes.iter().map(|c| &c.id)),
+            "build changes raced abort"
+        );
+        let warnings = attempts
+            .iter()
+            .map(|p| p.dismiss(&tx, &before.id, actor))
+            .collect::<Result<Vec<_>>>()?;
 
         let existing = tx
             .query_row(
@@ -2940,6 +2988,7 @@ impl Board {
             .get_build_by_slug(&existing.id)?
             .context("build missing after abort")?;
         Ok(AbortBuildStats {
+            warnings,
             build,
             cancelled_jobs,
             cancelled_wakes,

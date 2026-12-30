@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Named worktrees
+
+Both dispatchers accept `ab worktree list`, `create NAME [--path PATH]` and `register NAME --path PATH [--take-ownership]`. Pass `--build SLUG` or set `AB_BUILD`. Global `--repo KEY` filters inspection and selects a destination independently of the caller’s home. Creation and registration require an unambiguous checkout and accept `--branch BRANCH`, `--base REF` and `--target BRANCH`. Resolve relative paths from the caller. Use `--source` at intake only.
+
+List JSON contains name-ordered `changes` and `pending` arrays, including for a planning Build. Mutations return `change` and `warnings`. Inspect stored identity, paths, ownership, base and head commits, evidence and landing state even when a worktree has disappeared. Pending entries identify an attempt and phase without exposing setup or lease credentials. Use `ab worktree dismiss NAME --attempt ID [--build SLUG]` without a repository selector to release an abandoned reservation. Read `dismissed` and `warnings` for resources to inspect.
+
 ### Starting coordination
 
 Use `ab build start <id> [--plan-first] [--lead-dir PATH] [--project-lead NAME]`. For example, with an existing research directory and Shop tracker run `ab --profile profile.toml --source shop build start 25 --plan-first --lead-dir ./research`. A profile starts with no changes and supports status and ticket channel messages. Build updates remain checkout commands. Omit `--repo` at start and use `--target` only when preparing a checkout change.

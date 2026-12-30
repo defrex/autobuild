@@ -451,6 +451,15 @@ impl RuntimeContext {
     }
 
     pub fn validate(&mut self, cwd: &Path, repo: Option<&str>, checkout: bool) -> Result<()> {
+        self.validate_launch(cwd, repo, checkout, true)
+    }
+    pub fn validate_launch(
+        &mut self,
+        cwd: &Path,
+        repo: Option<&str>,
+        checkout: bool,
+        probe_build: bool,
+    ) -> Result<()> {
         let id = &self.identity;
         let mut selected = repo.map(String::from);
         if managed() {
@@ -625,7 +634,7 @@ impl RuntimeContext {
                 }
             }
         }
-        if id.profile.is_some() && env::var_os("AB_BUILD").is_some() {
+        if probe_build && id.profile.is_some() && env::var_os("AB_BUILD").is_some() {
             ensure!(!id.id.is_empty(), "missing Board for AB_BUILD");
             let db = board::open_read_only(&id.db())?;
             let migrated = db
@@ -703,8 +712,9 @@ impl RuntimeContext {
             ensure!(
                 board
                     .conn()
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings' AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='start_intents') AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')")?
-                    .exists([])?,
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings'")?
+                    .exists([])?
+                    && board::changes::current(board.conn())?,
                 "run ab --profile {} up to upgrade this Board",
                 path.display()
             );

@@ -798,6 +798,7 @@ impl Board {
         } else {
             tx.execute_batch(include_str!("changes.sql"))?;
         }
+        changes::backfill_origins(&tx)?;
         for (name, sql) in POST_MIGRATION_INDEXES {
             tx.execute(sql, [])
                 .with_context(|| format!("failed to create index `{name}`"))?;
@@ -1083,7 +1084,7 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v3%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v4%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
@@ -1752,6 +1753,8 @@ impl Build {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbortBuildStats {
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub build: Build,
     pub cancelled_jobs: usize,
     pub cancelled_wakes: usize,

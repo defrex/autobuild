@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Extend a live Build
+
+The user, assigned Project Lead with builds authority or active Build Lead can add a named change. Keep the original ticket claim, channel, Lead home, completion mode and existing evidence. Select a local target distinct from the change branch. Creation defaults the base to the target. Registration accepts an attached linked worktree even when dirty or diverged. An explicit base records a resolved commit without an ancestry requirement. An omitted registration base stays unknown. Registration runs no setup. Only initial `--take-ownership` opts into later Git cleanup.
+
+Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort, specialist scheduling and merge.
+
 ### Choosing the intake recipe
 
 A checkout starts with one owned change and automatic completion. The Lead launches in the prepared worktree after setup succeeds. Use `ab build start <id> --plan-first` for coordination without Git provisioning. Profile starts always use this recipe, even with one repository. Planning records explicit completion and uses the assigned Project Lead’s home. Either recipe accepts `--lead-dir PATH` to choose another existing directory relative to the caller. This leaves ownership and Git selection unchanged. Only a provisioning start accepts `--target`.

@@ -111,6 +111,7 @@ impl Board {
 /// Owns setup leases until the attempt transaction converts the ticket
 /// lease to build ownership. Unwinding may release only this token.
 pub struct Reservation {
+    named: bool,
     db: Board,
     token: String,
     pub slug: String,
@@ -136,8 +137,19 @@ impl Reservation {
         )?;
         self.check(&tx)?;
         let pin = self.pin.as_ref().map(serde_json::to_string).transpose()?;
-        ensure!(tx.execute("UPDATE start_intents SET phase=?,start_sha=?,worktree_pin=?,error=? WHERE token=? AND phase=?",
-            params![next,self.sha,pin,error,self.token,self.phase])?==1,"lost start intent for {}",self.slug);
+        let sql = if self.named {
+            "UPDATE change_intents SET phase=?,start_sha=?,worktree_pin=?,error=? WHERE token=? AND phase=?"
+        } else {
+            "UPDATE start_intents SET phase=?,start_sha=?,worktree_pin=?,error=? WHERE token=? AND phase=?"
+        };
+        ensure!(
+            tx.execute(
+                sql,
+                params![next, self.sha, pin, error, self.token, self.phase]
+            )? == 1,
+            "lost provisioning intent for {}",
+            self.slug
+        );
         tx.commit()?;
         self.phase = next.into();
         Ok(())
@@ -150,7 +162,11 @@ impl Reservation {
         self.check(&tx)?;
         ensure!(
             tx.execute(
-                "DELETE FROM start_intents WHERE token=? AND phase='rolling_back'",
+                if self.named {
+                    "DELETE FROM change_intents WHERE token=? AND phase='rolling_back'"
+                } else {
+                    "DELETE FROM start_intents WHERE token=? AND phase='rolling_back'"
+                },
                 [&self.token]
             )? == 1,
             "lost rollback intent"
@@ -159,12 +175,13 @@ impl Reservation {
         Ok(())
     }
 
-    // A separate connection renews both leases while a synchronous adapter or setup runs.
+    // A separate connection renews the attempt leases while a synchronous adapter or setup runs.
     pub(crate) fn renew(&self) -> Result<std::sync::mpsc::Sender<()>> {
         let db = Board::open(self.db.path())?;
         let (stop, rx) = std::sync::mpsc::channel();
         let token = self.token.clone();
         let ttl = self.ttl;
+        let expected = if self.named { 1 } else { 2 };
         std::thread::Builder::new()
             .name("start-lease".into())
             .spawn(move || {
@@ -178,7 +195,7 @@ impl Reservation {
                             "UPDATE leases SET expires_at=? WHERE holder=? AND expires_at>?",
                             params![until, token, now.to_rfc3339()]
                         ),
-                        Ok(2)
+                        Ok(n) if n==expected
                     ) {
                         break;
                     }
@@ -198,6 +215,10 @@ impl Drop for Reservation {
 }
 impl Reservation {
     pub fn check(&self, db: &Connection) -> Result<()> {
+        if self.named {
+            ensure!(db.prepare("SELECT 1 FROM change_intents i JOIN leases l ON l.resource='change:'||i.attempt AND l.holder=i.token WHERE i.attempt=? AND i.token=? AND l.expires_at>?")?.exists(params![self.attempt,self.token,super::now_rfc3339()])?,"lost change reservation");
+            return Ok(());
+        }
         let count: i64 = db.query_row(
             "SELECT count(*) FROM leases WHERE holder=? AND expires_at>?
  AND resource IN ('ticket:'||?,'attempt:'||?)",
@@ -360,7 +381,12 @@ impl Board {
             let path = req
                 .git
                 .map(|(_, root)| root.join(&slug).display().to_string());
-            ensure!(!tx.prepare("SELECT 1 FROM changes WHERE worktree_path=? OR (repository_id=? AND branch=?) UNION ALL SELECT 1 FROM channels WHERE id=? UNION ALL SELECT 1 FROM builds WHERE slug=? OR id=?")?.exists(params![path,repo,branch,slug,slug,slug])?,"start resources already taken for {slug}");
+            if let (Some(repo), Some(branch), Some(path)) =
+                (repo, branch.as_deref(), path.as_deref())
+            {
+                super::changes::free(&tx, repo, branch, path.as_ref())?;
+            }
+            ensure!(!tx.prepare("SELECT 1 FROM channels WHERE id=? UNION ALL SELECT 1 FROM builds WHERE slug=? OR id=?")?.exists(params![slug,slug,slug])?,"start resources already taken for {slug}");
             if attempt.is_empty() {
                 attempt = uuid::Uuid::new_v4().to_string();
                 prior = req.prior_status.into();
@@ -381,6 +407,7 @@ impl Board {
         }
         tx.commit()?;
         Ok(Reservation {
+            named: false,
             db,
             token,
             slug,
@@ -477,6 +504,174 @@ impl ResetGuard {
 impl Drop for ResetGuard {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[derive(PartialEq, Clone)]
+pub(crate) struct Pending {
+    pub name: String,
+    pub request: String,
+    pub attempt: String,
+    token: String,
+    pub phase: String,
+    pub sha: Option<String>,
+    pin: Option<String>,
+}
+pub(crate) fn pending(db: &Connection, build: &str) -> Result<Vec<Pending>> {
+    let mut stmt = db.prepare(
+        "SELECT name,request,attempt,token,phase,start_sha,worktree_pin
+         FROM change_intents WHERE build_id=? ORDER BY name",
+    )?;
+    Ok(stmt
+        .query_map([build], |r| {
+            Ok(Pending {
+                name: r.get(0)?,
+                request: r.get(1)?,
+                attempt: r.get(2)?,
+                token: r.get(3)?,
+                phase: r.get(4)?,
+                sha: r.get(5)?,
+                pin: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub(crate) fn no_pending(db: &Connection, build: &str) -> Result<()> {
+    ensure!(
+        !db.prepare("SELECT 1 FROM change_intents WHERE build_id=?")?
+            .exists([build])?,
+        "pending worktree creation"
+    );
+    Ok(())
+}
+pub(crate) fn attempt_lock(board: &Board, id: &str) -> Result<crate::worktree_lock::WorktreeLock> {
+    uuid::Uuid::parse_str(id)?;
+    crate::worktree_lock::WorktreeLock::try_acquire_path(
+        &board.path().with_file_name(format!("change-{id}.lock")),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("worktree creation still running"))
+}
+impl Pending {
+    pub(crate) fn inactive(&self, db: &Connection) -> Result<()> {
+        ensure!(
+            !db.prepare("SELECT 1 FROM leases WHERE resource='change:'||? AND expires_at>?")?
+                .exists(params![self.attempt, super::now_rfc3339()])?,
+            "worktree creation still leased"
+        );
+        Ok(())
+    }
+    pub(crate) fn dismiss(&self, db: &Connection, build: &str, actor: &str) -> Result<String> {
+        self.inactive(db)?;
+        ensure!(
+            db.execute(
+                "DELETE FROM change_intents WHERE attempt=? AND token=? AND build_id=? AND name=?",
+                params![self.attempt, self.token, build, self.name]
+            )? == 1,
+            "worktree attempt changed"
+        );
+        db.execute(
+            "DELETE FROM leases WHERE resource='change:'||? AND holder=?",
+            params![self.attempt, self.token],
+        )?;
+        let req: serde_json::Value = serde_json::from_str(&self.request)?;
+        let warning = format!(
+            "Inspect abandoned change {} (attempt {}), path {} and branch {} manually. Git resources left untouched.",
+            self.name, self.attempt, req["worktree_path"], req["branch"]
+        );
+        db.execute(
+            "INSERT INTO change_history VALUES(?,?,'dismiss',?,?)",
+            params![build, actor, warning, super::now_rfc3339()],
+        )?;
+        Ok(warning)
+    }
+}
+impl Reservation {
+    // Construct a candidate without claiming or rotating the durable token.
+    pub(crate) fn candidate(
+        board: &Board,
+        slug: &str,
+        ttl: i64,
+        old: Option<&Pending>,
+    ) -> Result<Self> {
+        ensure!(ttl > 0, "invalid lease ttl");
+        Ok(Self {
+            db: Board::open(board.path())?,
+            named: true,
+            token: format!("change:{}", uuid::Uuid::new_v4()),
+            slug: slug.into(),
+            ticket: String::new(),
+            ttl,
+            prior: String::new(),
+            attempt: old.map_or_else(|| uuid::Uuid::new_v4().to_string(), |p| p.attempt.clone()),
+            phase: old.map_or_else(|| "reserved".into(), |p| p.phase.clone()),
+            sha: old.and_then(|p| p.sha.clone()),
+            pin: old
+                .and_then(|p| p.pin.as_ref())
+                .map(|s| serde_json::from_str(s))
+                .transpose()?,
+        })
+    }
+    pub(crate) fn claim(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        old: Option<&Pending>,
+        build: &str,
+        c: &super::NewChange<'_>,
+        request: &str,
+        physical: &std::path::Path,
+    ) -> Result<()> {
+        let repo = c
+            .checkout
+            .common_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid repository"))?;
+        if let Some(p) = old {
+            p.inactive(tx)?;
+            ensure!(tx.prepare("SELECT 1 FROM change_intents WHERE attempt=? AND repository_id=? AND branch=? AND physical_path=?")?
+                .exists(params![p.attempt,repo,c.branch,physical.to_str()])?,"attempt resources changed");
+            ensure!(
+                pending(tx, build)?.contains(p) && p.request == request,
+                "pending request changed"
+            );
+            ensure!(
+                tx.execute(
+                    "UPDATE change_intents SET token=? WHERE attempt=? AND token=?",
+                    params![self.token, self.attempt, p.token]
+                )? == 1,
+                "attempt changed"
+            );
+        } else {
+            super::changes::free(tx, repo, c.branch, physical)?;
+            super::changes::check_start(tx, repo, c.branch, physical)?;
+            ensure!(
+                !tx.prepare("SELECT 1 FROM changes WHERE build_id=? AND name=?")?
+                    .exists(params![build, c.name])?,
+                "change name already taken"
+            );
+            tx.execute("INSERT INTO change_intents(attempt,token,build_id,name,repository_id,branch,physical_path,request,phase) VALUES(?,?,?,?,?,?,?,?,'reserved')",params![self.attempt,self.token,build,c.name,repo,c.branch,physical.to_str(),request])?;
+        }
+        ensure!(
+            super::lifecycle::acquire_lease_tx(
+                tx,
+                &format!("change:{}", self.attempt),
+                &self.token,
+                self.ttl
+            )?,
+            "attempt busy"
+        );
+        Ok(())
+    }
+    pub(crate) fn consume(&self, db: &Connection) -> Result<()> {
+        self.check(db)?;
+        ensure!(
+            db.execute(
+                "DELETE FROM change_intents WHERE token=? AND phase='setup_done'",
+                [&self.token]
+            )? == 1,
+            "incomplete worktree creation"
+        );
+        db.execute("DELETE FROM leases WHERE holder=?", [&self.token])?;
+        Ok(())
     }
 }
 

@@ -109,6 +109,8 @@ A Build coordinates work through its Lead and channel. It can hold zero or more 
 6. The Director lands it with `ab merge approve <slug>`, which refuses unless the receipt is clean and matches `HEAD`.
    With a forge, the PR merges through the forge; under `merge_policy = "human"` a human merges it and Autobuild finalizes.
 
+Use [named worktrees](cli.md#named-worktrees) to add repositories after intake. Each change keeps separate evidence under the same ticket channel. Inspect pending attempts before launching a writer or requesting landing. Registration leaves cleanup with the external owner unless ownership transfers at registration.
+
 For planning or independent child tickets use `ab build start <id> --plan-first`. This creates one claim, channel and Lead without a branch. A profile always plans first. The Lead launches in the assigned Project Lead’s home or the existing directory given by `--lead-dir`. Children inherit ownership and select targets independently. Explicit completion persists as changes are added. Retry interrupted starts with the same arguments. If setup or cleanup is uncertain, inspect the reported resources before continuing. A new attempt reuses the ticket channel and summary.
 
 `ab verify` exports these variables to every verify command:

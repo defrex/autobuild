@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Named changes and recovery
+
+`change_origins` stores each immutable physical destination and nullable base ref and SHA. Upgrade preserves deleted historical paths and leaves unknown bases null. A mutable head never supplies a historical base. `change_intents` journals the normalized request, setup digest, frozen starting SHA, phase, pin, stable attempt and rotating token. Reserve a name per Build, a branch per Git common directory and a physical path across the Board. Check start reservations, live changes and incomplete landing cleanup in the same immediate transaction. Settled historical changes release their resources.
+
+A successful creation consumes its lease and intent with the change, origin, Build timestamp and audit entry. Registration commits directly after read-only Git checks. `change_history` records the actor and operation, including abandoned resources on dismissal. Abort rechecks the complete attempt and change sets under lock before releasing inactive reservations. Never delete a committed change through dismissal.
+
 ### Start intent and completion
 
 Each Build stores immutable `completion_mode`. Upgrade assigns `automatic` to existing single-change attempts and `explicit` to other attempts. New generic starts record explicit completion even if they later have one change. Build event snapshots include mode and change count. The commit converts the ticket lease to Build ownership for at least a day, deletes the intent, binds the channel, pins the Lead and posts the ticket kickoff in one transaction.
@@ -41,7 +47,7 @@ The `builds` table anchors coordination. Each row in `changes` has a stable ID a
 
 The read-only `build_compat` view projects Git fields only when there is exactly one change. With zero or several changes, Build reads and event snapshots have null Git fields. The Lead launches in its recorded home. A new read-only specialist uses the sole worktree when available and otherwise uses the Lead home. Retries keep their instance home. Write access requires a sole matching worktree. Adding a change cannot cross a writer, hold or landing claim.
 
-Stop the supervisor before upgrading. The transaction converts each attempt to one owned change named `default` with ID `legacy:<build-id>`. That name has no selection priority. Surviving worktrees must match their registered repository. Deleted worktrees need unambiguous checkout evidence. Conflicting or missing evidence rolls back the upgrade. Old writers lack the `ab_change_writer_v3()` function required by every table. The removed forge event Build index and column also cause old migration transactions to roll back.
+Stop the supervisor before upgrading. The transaction converts each attempt to one owned change named `default` with ID `legacy:<build-id>`. That name has no selection priority. Surviving worktrees must match their registered repository. Deleted worktrees need unambiguous checkout evidence. Conflicting or missing evidence rolls back the upgrade. Old writers lack the `ab_change_writer_v4()` function required by every table. The removed forge event Build index and column also cause old migration transactions to roll back.
 
 ### Instance storage in the single-checkout upgrade
 

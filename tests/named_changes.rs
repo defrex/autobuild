@@ -130,13 +130,22 @@ fn independent_homes_and_no_implicit_selection() -> anyhow::Result<()> {
             .is_err()
     );
     assert!(db.get_build_by_slug("bad")?.is_none());
-    let other = db.create_build_with_changes(coord("other", home), &[change("web", &a)])?;
+    assert!(
+        db.create_build_with_changes(coord("other", home), &[change("web", &a)])
+            .is_err()
+    );
+    let other_repo = checkout(&home.join("other"));
+    let other =
+        db.create_build_with_changes(coord("other", home), &[change("web", &other_repo)])?;
     assert!(
         db.latest_clean_passing_receipt(&other.id, "same", "tree")?
             .is_none()
     );
     db.enqueue_specialist_job(&other.id, "coder", None, "write", true, false)?;
-    assert!(db.add_change(&other.id, change("api", &b)).is_err());
+    assert!(
+        db.add_change(&other.id, change("api", &checkout(&home.join("available"))))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -291,12 +300,43 @@ fn upgrade_split_board_backfills_mode_once_and_replaces_event_triggers() -> anyh
             )
             .is_err()
     );
-    db.add_change(&team.id, change("api", &binding))?;
+    assert!(db.add_change(&team.id, change("api", &binding)).is_err());
+    db.add_change(&team.id, change("api", &checkout(&home.join("second"))))?;
     drop(db);
     let mut db = Board::open_and_init(&path)?;
     let updated = db.update_build_fields("team", None, Some("research"), None, None, None)?;
     assert_eq!(updated.change_count, 1);
     assert_eq!(updated.completion_mode, "explicit");
     assert!(db.conn().prepare("SELECT 1 FROM board_events WHERE build_id=? AND json_extract(payload_json,'$.build.change_count')=1 AND json_extract(payload_json,'$.build.completion_mode')='explicit'")?.exists([team.id])?);
+    Ok(())
+}
+
+#[test]
+fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("board.db");
+    let binding = checkout(&d.path().join("old"));
+    let mut board = Board::open_and_init(&path)?;
+    board.create_build_with_changes(coord("old", d.path()), &[change("old", &binding)])?;
+    board.abort_build("old", "user", None)?;
+    board.conn().execute_batch("DROP TABLE change_origins; DROP TABLE change_intents; DROP TABLE change_history; DROP TRIGGER guard_builds_INSERT;
+ CREATE TRIGGER guard_builds_INSERT BEFORE INSERT ON builds BEGIN SELECT ab_change_writer_v3(); END;")?;
+    drop(board);
+    std::fs::remove_dir_all(&binding.main_root)?;
+    let board = Board::open_and_init(&path)?;
+    assert!(board.conn().prepare("SELECT 1 FROM change_origins WHERE base IS NULL AND base_sha IS NULL AND physical_path=?")?.exists([binding.main_root.to_str()])?);
+    let old = rusqlite::Connection::open(&path)?;
+    old.create_scalar_function(
+        "ab_change_writer_v3",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    assert!(
+        old.execute("UPDATE changes SET head_sha='fake'", [])
+            .unwrap_err()
+            .to_string()
+            .contains("ab_change_writer_v4")
+    );
     Ok(())
 }

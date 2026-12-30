@@ -1811,3 +1811,178 @@ ab msg post "$AB_BUILD" "Planning from $PWD"
     assert!(prompt.contains("Planning only") && prompt.contains("Coordinate this ticket."));
     assert!(!root.join(".git").exists());
 }
+
+fn shop() -> (tempfile::TempDir, String) {
+    let tmp = planning_profile();
+    let root = tmp.path();
+    let file = root.join("profile.toml");
+    let mut config = fs::read_to_string(&file).unwrap();
+    config.push_str("\n[checkouts]\napi='api'\nweb='web'\nmobile='mobile'\n");
+    for repo in ["api", "web", "mobile"] {
+        let path = root.join(repo);
+        fs::create_dir(&path).unwrap();
+        support::init_quiet_git_repo(&path);
+        fixture_git(&path, &["config", "user.name", "Test"]);
+        fixture_git(&path, &["config", "user.email", "test@example.org"]);
+        fixture_git(&path, &["commit", "--allow-empty", "-qm", "initial"]);
+        config.push_str(&format!("\n[inline.repos.{repo}]\nbase_branch='main'\n[inline.repos.{repo}.commands]\nsetup='echo {repo} >> marker'\n"));
+    }
+    fs::write(&file, config).unwrap();
+    let mut ctx = RuntimeContext::profile(&file).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    ok(profile(root).args(["--source", "shop", "ticket", "create", "Shop"]));
+    let start: Value = serde_json::from_str(&ok(profile(root).args([
+        "--source",
+        "shop",
+        "build",
+        "start",
+        "25",
+        "--plan-first",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(start["change_count"], 0);
+    (tmp, start["slug"].as_str().unwrap().into())
+}
+#[test]
+fn shop_named_worktrees_preserve_coordination_and_external_edits() {
+    let (tmp, b) = shop();
+    let root = tmp.path();
+    let cmd = || {
+        let mut c = profile(root);
+        c.env("XDG_STATE_HOME", root.join("xdg")).arg("--json");
+        c
+    };
+    let list = || {
+        serde_json::from_str::<Value>(&ok(cmd().args(["worktree", "list", "--build", &b]))).unwrap()
+    };
+    assert_eq!(list(), serde_json::json!({"changes":[],"pending":[]}));
+    fail(cmd().args(["worktree", "create", "bad", "--build", &b]));
+    let api: Value = serde_json::from_str(&ok(cmd().args([
+        "--repo", "api", "worktree", "create", "api", "--build", &b, "--base", "main", "--target",
+        "main",
+    ])))
+    .unwrap();
+    assert_eq!(list()["changes"], serde_json::json!([api["change"]]));
+    ok(cmd()
+        .env("AB_BUILD", &b)
+        .args(["--repo", "web", "worktree", "create", "web"]));
+    let pair = list();
+    for (idx, name) in ["api", "web"].iter().enumerate() {
+        let c = &pair["changes"][idx];
+        assert_eq!(c["repo"], *name);
+        assert_eq!(c["base_sha"], c["head_sha"]);
+        let dir = Path::new(c["worktree_path"].as_str().unwrap());
+        assert!(dir.starts_with(root.join("xdg")));
+        assert_eq!(
+            fs::read_to_string(dir.join("marker")).unwrap(),
+            format!("{name}\n")
+        );
+        assert!(!root.join(name).join(".autobuild").exists());
+    }
+    let mobile = root.join("mobile");
+    fixture_git(
+        &mobile,
+        &["worktree", "add", "-b", "feature", "../mobile-wt"],
+    );
+    fixture_git(&mobile, &["commit", "-qm", "advance", "--allow-empty"]);
+    let wt = root.join("mobile-wt");
+    fs::write(wt.join("file"), "staged").unwrap();
+    fixture_git(&wt, &["add", "file"]);
+    fs::write(wt.join("file"), "edited").unwrap();
+    fs::write(wt.join("untracked"), "keep").unwrap();
+    let before = fixture_git(&wt, &["status", "--porcelain"]);
+    for (repo, path) in [("web", "./mobile-wt"), ("mobile", "./mobile")] {
+        fail(cmd().args([
+            "--repo", repo, "worktree", "register", "mobile", "--path", path, "--build", &b,
+        ]));
+    }
+    ok(cmd().args([
+        "--repo",
+        "mobile",
+        "worktree",
+        "register",
+        "mobile",
+        "--path",
+        "./mobile-wt",
+        "--build",
+        &b,
+    ]));
+    let all = list();
+    let changes = all["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0], api["change"]);
+    assert_eq!(changes[2], pair["changes"][1]);
+    assert!(changes[1]["base"].is_null() && changes[1]["base_sha"].is_null());
+    assert_eq!(changes[1]["owns_worktree"], false);
+    assert_eq!(before, fixture_git(&wt, &["status", "--porcelain"]));
+    assert!(!mobile.join(".autobuild").exists());
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM builds WHERE completion_mode='explicit' AND status='active'"
+        ),
+        1
+    );
+    assert_eq!(count(root, "SELECT count(*) FROM build_channels"), 1);
+    fs::remove_dir_all(wt).unwrap();
+    assert_eq!(list(), all);
+}
+
+#[test]
+fn shop_plain_home_lead_can_add_but_cannot_dismiss() {
+    let (tmp, b) = shop();
+    let root = tmp.path();
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+test "$PWD" = "$AB_HOME"
+test -z "${AB_REPO-}${AB_REPO_ROOT-}"
+export XDG_STATE_HOME="$AB_BOARD_STATE/xdg"
+if AB_TURN_ID=stale ab --repo api worktree create api; then exit 2; fi
+ab --repo api worktree create api
+ab --repo web worktree create web
+if ab worktree dismiss api --attempt stale 2>"$AB_BOARD_STATE/denied"; then exit 3; fi
+ab --json worktree list >"$AB_BOARD_STATE/lead-list"
+touch "$AB_BOARD_STATE/finished"
+"#,
+    )
+    .unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| root.join("state/finished").exists());
+    up.stop();
+    assert!(
+        fs::read_to_string(root.join("state/denied"))
+            .unwrap()
+            .contains("permission denied")
+    );
+    let list: Value =
+        serde_json::from_slice(&fs::read(root.join("state/lead-list")).unwrap()).unwrap();
+    assert_eq!(list["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(list["changes"][0]["build"], b);
+    let db = autobuild::board::Board::open(&root.join("state/board.db")).unwrap();
+    db.conn().execute_batch("CREATE TRIGGER interrupt AFTER UPDATE OF phase ON change_intents WHEN NEW.phase='setup_running' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;").unwrap();
+    fail(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
+        "--repo", "mobile", "worktree", "create", "mobile", "--build", &b,
+    ]));
+    let pending: Value = serde_json::from_str(&ok(
+        profile(root).args(["--json", "worktree", "list", "--build", &b])
+    ))
+    .unwrap();
+    let p = &pending["pending"][0];
+    let id = p["attempt"].as_str().unwrap();
+    ok(profile(root).args([
+        "worktree",
+        "dismiss",
+        "mobile",
+        "--attempt",
+        id,
+        "--build",
+        &b,
+    ]));
+    assert!(Path::new(p["worktree_path"].as_str().unwrap()).exists());
+    assert_eq!(count(root, "SELECT count(*) FROM changes"), 2);
+    assert_eq!(count(root, "SELECT count(*) FROM change_intents"), 0);
+}

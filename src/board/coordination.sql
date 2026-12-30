@@ -48,3 +48,8 @@ CREATE TABLE IF NOT EXISTS start_intents (
     error TEXT,
     UNIQUE(repository_id,branch)
 );
+
+-- A v3 migrator drops guard_* before replaying the channel backfill. Keep a
+-- separate fence so preparing its INSERT fails and rolls that migration back.
+CREATE TRIGGER IF NOT EXISTS change_migration_fence BEFORE INSERT ON build_channels
+BEGIN SELECT ab_change_writer_v4(); END;

@@ -6847,3 +6847,338 @@ setup="echo once >> calls; for i in $(seq 1 200); do test -e release && break; s
     assert_eq!(fs::read_to_string(path.join("calls"))?, "once\n");
     Ok(())
 }
+
+fn planned_worktree(setup: &str) -> anyhow::Result<(TempDir, Service)> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        &format!("base_branch='main'\n[runtime]\nlease_ttl_seconds=2\n[commands]\nsetup={setup:?}"),
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let t = svc.ticket_create("Work", "Spec", "triage", None)?;
+    svc.build_start_detailed(
+        &t.id,
+        Some("work"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    Ok((tmp, svc))
+}
+fn named(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+    cmd.env("AB_BUILD", "work")
+        .args(["--json", "worktree"])
+        .args(args);
+    cmd
+}
+fn named_ok(root: &Path, args: &[&str]) -> serde_json::Value {
+    let out = named(root, args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn named_worktree_adoption_and_refused_retries_preserve_evidence() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("echo once >> marker")?;
+    let root = tmp.path();
+    let db = svc.open_board()?;
+    for phase in ["created", "setup_done", "setup_running"] {
+        db.conn().execute_batch(&format!("CREATE TRIGGER fence AFTER UPDATE OF phase ON change_intents WHEN NEW.phase='{phase}' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;"))?;
+        let create = ["create", phase, "--repo", "default", "--base", "main~1"];
+        assert!(!named(root, &create).output()?.status.success());
+        db.conn().execute_batch("DROP TRIGGER fence")?;
+        let listing = named_ok(root, &["list"]);
+        let pending = &listing["pending"][0];
+        assert_eq!(pending["phase"], phase);
+        assert!(pending.get("token").is_none() && pending.get("setup").is_none());
+        let path = Path::new(pending["worktree_path"].as_str().unwrap());
+        let evidence = || {
+            db.conn()
+                .query_row(
+                    "SELECT token||phase||worktree_pin||start_sha FROM change_intents",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let before = evidence();
+        assert!(!named(root, &["create", phase]).output()?.status.success());
+        if phase == "created" {
+            // Simulate a crash after worktree add, before the created checkpoint.
+            db.conn()
+                .execute("UPDATE change_intents SET phase='creating'", [])?;
+            let before = evidence();
+            fs::write(path.join("keep"), "sentinel")?;
+            assert!(!named(root, &create).output()?.status.success());
+            assert_eq!(fs::read_to_string(path.join("keep"))?, "sentinel");
+            fs::remove_file(path.join("keep"))?;
+            let moved = path.with_file_name("moved");
+            fs::rename(path, &moved)?;
+            assert!(!named(root, &create).output()?.status.success());
+            assert!(git::branch_exists(root, "ab/work-created")?);
+            assert_eq!(before, evidence());
+            fs::rename(moved, path)?;
+        } else {
+            assert_eq!(before, evidence())
+        }
+        if phase == "setup_running" {
+            assert!(!named(root, &create).output()?.status.success());
+            assert!(!path.join("marker").exists());
+            let attempt = pending["attempt"].as_str().unwrap();
+            let dismiss = ["dismiss", phase, "--attempt", attempt];
+            assert!(
+                !named(root, &["dismiss", phase, "--attempt", "stale"])
+                    .output()?
+                    .status
+                    .success()
+            );
+            assert_eq!(named_ok(root, &dismiss)["dismissed"]["attempt"], attempt);
+            assert!(path.exists());
+            assert!(!named(root, &dismiss).output()?.status.success());
+        } else {
+            let result = named_ok(root, &create);
+            assert_eq!(result["change"]["head_sha"], result["change"]["base_sha"]);
+            assert_ne!(result["change"]["head_sha"], git::head_sha(root)?);
+            assert_eq!(fs::read_to_string(path.join("marker"))?, "once\n");
+        }
+    }
+    let listing = named_ok(root, &["list"]);
+    assert_eq!(listing["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(listing["pending"], serde_json::json!([]));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_parallel_setups_and_live_abort_fence() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let (tmp, svc) = planned_worktree(
+        "touch ready; for i in $(seq 1 240); do test -e release && exit 0; sleep 0.05; done; exit 1",
+    )?;
+    let root = tmp.path();
+    let dir = svc.build_worktrees_root()?;
+    let db = svc.open_board()?;
+    let launch = |name: &str| {
+        named(root, &["create", name])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut a = launch("a");
+    let mut b = launch("b");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(dir.join("work-a/ready").exists() && dir.join("work-b/ready").exists()) {
+        assert!(
+            a.try_wait().unwrap().is_none()
+                && b.try_wait().unwrap().is_none()
+                && Instant::now() < deadline
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(2200));
+    for p in named_ok(root, &["list"])["pending"].as_array().unwrap() {
+        assert!(
+            db.get_active_lease(&format!("change:{}", p["attempt"].as_str().unwrap()))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(svc.build_abort("work", None).is_err());
+    assert!(
+        !named(root, &["create", "a"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    a.kill().unwrap();
+    a.wait().unwrap();
+    db.conn().execute("UPDATE leases SET expires_at='2000' WHERE holder=(SELECT token FROM change_intents WHERE name='a')",[]).unwrap();
+    let attempt: String = db
+        .conn()
+        .query_row(
+            "SELECT attempt FROM change_intents WHERE name='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !named(root, &["dismiss", "a", "--attempt", &attempt])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for name in ["work-a", "work-b"] {
+        fs::write(dir.join(name).join("release"), "").unwrap();
+    }
+    assert!(b.wait()?.success());
+    assert!(
+        svc.merge_approve("work", None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("pending")
+    );
+    let result = svc.build_abort("work", None)?;
+    assert!(result.warnings.iter().any(|s| s.contains("work-a")));
+    assert!(dir.join("work-a/ready").exists());
+    assert!(git::branch_exists(root, "ab/work-a")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_registration_alias_and_ownership() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("exit 1")?;
+    let root = tmp.path();
+    let external = tempfile::tempdir()?;
+    let tree = external.path().join("linked");
+    run_git(
+        root,
+        &["worktree", "add", "-b", "linked", tree.to_str().unwrap()],
+    );
+    run_git(root, &["commit", "--allow-empty", "-m", "advance"]);
+    let alias = external.path().join("alias");
+    std::os::unix::fs::symlink(&tree, &alias)?;
+    let path = alias.to_str().unwrap();
+    for args in [
+        vec!["register", "bad", "--path", "."],
+        vec!["register", "bad", "--path", path, "--branch", "wrong"],
+        vec!["register", "bad", "--path", path, "--target", "linked"],
+        vec!["register", "bad", "--path", path, "--base", "absent"],
+    ] {
+        assert!(!named(root, &args).output()?.status.success());
+    }
+    let result = named_ok(
+        root,
+        &["register", "first", "--path", path, "--base", "main"],
+    );
+    assert_eq!(result["change"]["worktree_path"], tree.to_str().unwrap());
+    assert_eq!(result["change"]["base_sha"], git::head_sha(root)?);
+    assert_ne!(result["change"]["base_sha"], result["change"]["head_sha"]);
+    assert!(
+        !named(
+            root,
+            &[
+                "register",
+                "other",
+                "--path",
+                tree.to_str().unwrap(),
+                "--take-ownership"
+            ]
+        )
+        .output()?
+        .status
+        .success()
+    );
+    svc.build_abort("work", None)?;
+    assert!(tree.exists() && git::branch_exists(root, "linked")?);
+    let ticket = svc.ticket_create("Again", "Spec", "triage", None)?;
+    svc.build_start_detailed(
+        &ticket.id,
+        Some("again"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    let owned = named_ok(
+        root,
+        &[
+            "register",
+            "second",
+            "--path",
+            path,
+            "--take-ownership",
+            "--build",
+            "again",
+        ],
+    );
+    assert_eq!(owned["change"]["owns_worktree"], true);
+    svc.build_abort("again", None)?;
+    assert!(!tree.exists() && !git::branch_exists(root, "linked")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_collision_races_and_placement() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("true")?;
+    let root = tmp.path();
+    let dir = svc.build_worktrees_root()?;
+    fs::create_dir_all(dir.join("exists"))?;
+    std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling"))?;
+    for path in [
+        dir.join("exists"),
+        dir.join("dangling"),
+        dir.join("_merge-x"),
+        root.join("outside"),
+    ] {
+        assert!(
+            !named(root, &["create", "x", "--path", path.to_str().unwrap()])
+                .output()?
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !named(root, &["create", "x"])
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .output()?
+            .status
+            .success()
+    );
+    let alias = root.join(".autobuild/alias");
+    std::os::unix::fs::symlink(&dir, &alias)?;
+    for (a, b) in [
+        (
+            vec!["create", "same", "--branch", "first"],
+            vec!["create", "same", "--branch", "second"],
+        ),
+        (
+            vec!["create", "one", "--branch", "shared"],
+            vec!["create", "two", "--branch", "shared"],
+        ),
+        (
+            vec![
+                "create",
+                "left",
+                "--path",
+                dir.join("alias").to_str().unwrap(),
+            ],
+            vec![
+                "create",
+                "right",
+                "--path",
+                alias.join("alias").to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let left = named(root, &a)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let right = named(root, &b).output().unwrap();
+        let left = left.wait_with_output()?;
+        assert_ne!(
+            left.status.success(),
+            right.status.success(),
+            "{left:?} {right:?}"
+        );
+    }
+    let list = named_ok(root, &["list"]);
+    assert_eq!(list["pending"], serde_json::json!([]));
+    assert_eq!(list["changes"].as_array().unwrap().len(), 3);
+    Ok(())
+}

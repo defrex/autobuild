@@ -1,4 +1,5 @@
 mod start;
+pub mod worktree;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2913,6 +2914,7 @@ impl Service {
                 .path()
                 .with_file_name(format!("start-{}.lock", reservation.attempt));
             Some(start::Provision {
+                base: None,
                 checkout,
                 path: root.join(&derived_slug),
                 physical_root: physical_root.context("missing worktree root")?,
@@ -2930,7 +2932,7 @@ impl Service {
         let mut uncertain = false;
         let result = (|| -> Result<BuildStartOutcome> {
             if let Some(p) = &provision {
-                p.prepare(self, &board, &mut reservation, &mut sync_warnings)?;
+                p.prepare(&self.config, &board, &mut reservation, &mut sync_warnings)?;
             } else if reservation.phase == "reserved" {
                 reservation.advance("setup_done", None)?;
             }
@@ -3557,11 +3559,11 @@ impl Service {
         } else {
             None
         };
-        let stats = board.abort_build(slug, &self.actor, clean_reason)?;
+        let stats = board.abort_snapshot(slug, &self.actor, clean_reason, &changes)?;
 
         // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
         // `warnings` with explicit context rather than returning an ambiguous generic error.
-        let mut warnings = Vec::new();
+        let mut warnings = stats.warnings.clone();
         let owned = changes.first().filter(|c| c.owns_worktree);
         let safe = owned.filter(|c| {
             match c.check_cleanup(
@@ -3612,13 +3614,17 @@ impl Service {
             (false, false)
         };
 
-        let audit_body = match clean_reason {
+        let mut audit_body = match clean_reason {
             Some(r) => format!(
                 "Build `{}` aborted by `{}`: {r}",
                 stats.build.slug, self.actor
             ),
             None => format!("Build `{}` aborted by `{}`.", stats.build.slug, self.actor),
         };
+        for warning in &stats.warnings {
+            audit_body.push('\n');
+            audit_body.push_str(warning);
+        }
         let attachments: Vec<Attachment> = stats
             .build
             .ticket_id
@@ -4894,6 +4900,7 @@ impl Service {
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
         let change = board.single_change(&build.id)?;
         change.check_root(&self.repo_root)?;
         if build.status == "merged" {

@@ -2238,7 +2238,7 @@ mod tests {
                 None,
                 "main",
                 &format!("ab/{slug}"),
-                "/tmp/x",
+                &format!("/tmp/{slug}"),
                 None,
                 10,
             )

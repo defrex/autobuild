@@ -207,6 +207,23 @@ role's dispatch is held meanwhile. The role must still be configured (`enabled =
 is enough), so restore a removed role before reconciling it. A chat agent
 (`--role claude-1`) is accepted the same way.
 
+## Named worktrees
+
+With Shop checkouts `api`, `web` and `mobile`, start ticket 25 and set `B` to the returned Build slug. Here `./mobile-wt` is an existing linked mobile worktree on its own branch.
+
+```sh
+ab --profile profile.toml --source shop build start 25 --plan-first
+ab --profile profile.toml --repo api worktree create api --build "$B" --base main --target main
+ab --profile profile.toml --repo web worktree create web --build "$B"
+ab --profile profile.toml --json worktree list --build "$B"
+ab --profile profile.toml --repo mobile worktree register mobile --path ./mobile-wt --build "$B"
+ab --profile profile.toml --json worktree list --build "$B"
+```
+
+Omit `--build` with `AB_BUILD` set. On a single checkout omit `--repo`. Use `--branch` to pick a new branch or check an existing one. Create accepts an unused `--path` directly under the isolated root. Register preserves edits and skips setup. Supply `--base REF` to record a known base and `--take-ownership` only to authorize eventual cleanup.
+
+If creation stops, read `pending` and inspect the files and refs. Retry identical arguments only when ownership is clear. For interrupted setup, the user or authorized Project Lead can run `ab --profile profile.toml worktree dismiss mobile --attempt "$ATTEMPT" --build "$B"` with the listed ID of an inactive mobile attempt. This releases the reservation and leaves Git untouched. Review the warnings before reusing any resources.
+
 ## Specialists and Timers
 
 ```sh

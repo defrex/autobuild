@@ -1,6 +1,9 @@
 //! Git identity and evidence are local to a named change, never to a ticket.
 use super::{Board, now_rfc3339};
-use crate::{context::CheckoutBinding, git};
+use crate::{
+    config::profile::snapshot::destination, context::CheckoutBinding, git,
+    worktree_lock::WorktreeLock,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
@@ -101,7 +104,7 @@ pub fn require_single_change_tx(db: &Connection, build: &str) -> Result<Change> 
     )?)
 }
 
-pub(super) fn active_parent(
+pub(crate) fn active_parent(
     db: &Connection,
     build: &str,
     repo: &str,
@@ -117,11 +120,12 @@ pub(super) fn active_parent(
     Ok(id)
 }
 
-pub(super) fn insert(
+pub(crate) fn insert(
     db: &Connection,
     build: &str,
     c: &NewChange<'_>,
     legacy: bool,
+    origin: (Option<&str>, Option<&str>),
 ) -> Result<String> {
     ensure!(
         c.name.trim() == c.name && !c.name.is_empty(),
@@ -140,21 +144,13 @@ pub(super) fn insert(
             && c.checkout.main_root.is_absolute(),
         "expected absolute paths"
     );
+    let physical = destination(c.worktree_path)?;
+    free(db, repo, c.branch, &physical)?;
+    check_start(db, repo, c.branch, &physical)?;
     ensure!(
-        !db.prepare(
-            "SELECT 1 FROM start_intents WHERE worktree_path=? OR (repository_id=? AND branch=?)"
-        )?
-        .exists(params![
-            c.worktree_path
-                .canonicalize()
-                .ok()
-                .as_deref()
-                .and_then(Path::to_str)
-                .unwrap_or(path),
-            repo,
-            c.branch
-        ])?,
-        "change reserved by pending start"
+        !db.prepare("SELECT 1 FROM change_intents WHERE build_id=? AND name=?")?
+            .exists(params![build, c.name])?,
+        "change name reserved"
     );
     if let Some(identity) = super::read_identity(db)?
         && !identity.checkouts.is_empty()
@@ -164,18 +160,6 @@ pub(super) fn insert(
             "unselected change repository"
         );
     }
-    if !legacy {
-        ensure!(
-            CheckoutBinding::new(&c.checkout.main_root)? == *c.checkout,
-            "invalid checkout binding"
-        );
-        if c.worktree_path.try_exists()? {
-            ensure!(
-                registered(c.worktree_path)? == *c.checkout,
-                "wrong worktree repository"
-            );
-        }
-    }
     let inferred = if legacy {
         active_parent(db, build, repo, c.target_branch)?
     } else {
@@ -184,6 +168,10 @@ pub(super) fn insert(
     let id = format!("chg_{}", Uuid::new_v4().simple());
     db.execute("INSERT INTO changes(id,build_id,name,repository_id,checkout_path,worktree_path,owns_worktree,branch,target_branch,head_sha,integration_change_id)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![id,build,c.name,repo,root,path,c.owns_worktree,c.branch,c.target_branch,c.head_sha,c.integration_change_id.or(inferred.as_deref())])?;
+    db.execute(
+        "INSERT INTO change_origins VALUES(?,?,?,?)",
+        params![id, physical.to_str(), origin.0, origin.1],
+    )?;
     Ok(id)
 }
 
@@ -225,47 +213,23 @@ impl Board {
     }
     /// Extend a live Build without changing its Lead or any existing instance home.
     pub fn add_change(&mut self, build: &str, c: NewChange<'_>) -> Result<Change> {
-        ensure!(
-            CheckoutBinding::new(&c.checkout.main_root)? == *c.checkout,
-            "invalid checkout"
-        );
         let b = self
             .get_build_by_slug(build)?
             .filter(|b| b.id == build)
             .context("unknown build")?;
-        let mut roots = std::collections::BTreeSet::from([c.checkout.main_root.clone()]);
-        for old in self.list_changes(build)? {
-            roots.insert(old.checkout_path.into());
-        }
-        if let Some(identity) = super::read_identity(self.conn())? {
-            roots.extend(identity.checkouts.into_values().map(|b| b.main_root));
-        }
-        let mut locks = Vec::new();
-        for root in roots {
-            locks.push(
-                crate::worktree_lock::WorktreeLock::try_acquire(&root, &b.slug)?
-                    .context("worktree busy")?,
-            );
-        }
+        validate_checkout(&c)?;
+        let pin = c
+            .worktree_path
+            .try_exists()?
+            .then(|| super::assignments::Pin::resolve(c.worktree_path))
+            .transpose()?;
+        let _lock = self.change_lock(&b.slug)?;
         let tx = self.write_tx()?;
-        // Job admission and lease acquisition both serialize on this immediate transaction.
-        let available = tx.prepare(
-            "SELECT 1 FROM builds b WHERE id=? AND status NOT IN ('merged','aborted')
-             AND NOT EXISTS (SELECT 1 FROM changes WHERE build_id=b.id AND landing_state='queued')
-             AND NOT EXISTS (
-                 SELECT 1 FROM changes child JOIN changes parent ON child.integration_change_id=parent.id
-                 JOIN build_finalizations f ON f.change_id=child.id
-                 WHERE parent.build_id=b.id AND f.completed_at IS NULL)
-             AND NOT EXISTS (
-                 SELECT 1 FROM specialist_jobs j LEFT JOIN turn_runs t ON j.turn_id=t.id
-                 WHERE j.build_id=b.id AND j.write_access
-                   AND (j.status IN ('queued','running') OR t.reconcile_hold IS NOT NULL))
-             AND NOT EXISTS (
-                 SELECT 1 FROM leases WHERE expires_at>? AND
-                   (holder='merge:'||b.slug OR resource IN ('worktree-write:'||b.slug,'finalize:'||b.slug)))"
-        )?.exists(params![build,now_rfc3339()])?;
-        ensure!(available, "finished build or active writer/landing");
-        let id = insert(&tx, build, &c, false)?;
+        available(&tx, build)?;
+        if let Some(pin) = pin {
+            pin.check()?;
+        }
+        let id = insert(&tx, build, &c, false, (None, None))?;
         tx.execute(
             "UPDATE builds SET updated_at=? WHERE id=?",
             params![now_rfc3339(), build],
@@ -292,11 +256,11 @@ impl Board {
     }
 }
 
-pub(super) fn current(db: &Connection) -> Result<bool> {
+pub(crate) fn current(db: &Connection) -> Result<bool> {
     Ok(db.prepare("SELECT 1 WHERE
       (SELECT count(*) FROM sqlite_schema WHERE name IN ('build_compat','changes_branch','changes_target','changes_pr','change_identity','receipt_replacement','receipt_binding','receipt_delete','journal_binding','journal_lineage','change_check_INSERT','change_check_UPDATE'))=12
       AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
-      AND (SELECT count(*) FROM sqlite_schema WHERE name IN ('start_intents','completion_immutable'))=2
+      AND (SELECT count(*) FROM sqlite_schema WHERE name IN ('start_intents','completion_immutable','change_intents','change_origins','immutable_origin','change_history','change_migration_fence'))=7
       AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_forge_events_seen_build' OR name GLOB 'trg_board_events_*_v[123]')
       AND NOT EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name IN (SELECT name FROM pragma_table_info('changes') WHERE name!='id'))
       AND NOT EXISTS(SELECT 1 FROM pragma_table_info('forge_events_seen') WHERE name='build_id')
@@ -305,7 +269,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
       AND (SELECT count(*) FROM pragma_foreign_key_list('verify_receipts') WHERE \"table\"='changes')=3
       AND (SELECT count(*) FROM pragma_index_list('changes') i WHERE \"unique\" AND (SELECT group_concat(name) FROM pragma_index_info(i.name)) IN ('build_id,name','id,build_id,repository_id'))=2
       AND NOT EXISTS(SELECT 1 FROM sqlite_schema t WHERE t.type='table' AND t.name NOT LIKE 'sqlite_%'
-        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v3()%')<>3)")?.exists([])?)
+        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v4()%')<>3)")?.exists([])?)
 }
 
 const MOVED: &[&str] = &[
@@ -603,6 +567,91 @@ impl Board {
     }
 }
 
+pub(super) fn backfill_origins(db: &Connection) -> Result<()> {
+    let mut stmt=db.prepare("SELECT c.id,c.worktree_path,b.status FROM changes c JOIN builds b ON b.id=c.build_id LEFT JOIN change_origins o ON o.change_id=c.id WHERE o.change_id IS NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path = std::path::PathBuf::from(row.get::<_, String>(1)?);
+        let physical = match destination(&path) {
+            Ok(p) => p,
+            Err(_) if matches!(row.get::<_, String>(2)?.as_str(), "merged" | "aborted") => path,
+            Err(e) => return Err(e),
+        };
+        db.execute(
+            "INSERT INTO change_origins(change_id,physical_path) VALUES(?,?)",
+            params![row.get::<_, String>(0)?, physical.to_str()],
+        )?;
+    }
+    Ok(())
+}
+pub(super) fn validate_checkout(c: &NewChange<'_>) -> Result<()> {
+    ensure!(
+        CheckoutBinding::new(&c.checkout.main_root)? == *c.checkout,
+        "invalid checkout binding"
+    );
+    if c.worktree_path.try_exists()? {
+        ensure!(
+            registered(c.worktree_path)? == *c.checkout,
+            "wrong worktree repository"
+        );
+    }
+    Ok(())
+}
+pub(super) fn free(db: &Connection, repo: &str, branch: &str, physical: &Path) -> Result<()> {
+    ensure!(!db.prepare("SELECT 1 FROM change_intents WHERE physical_path=?1 OR (repository_id=?2 AND branch=?3)
+ UNION ALL SELECT 1 FROM changes c LEFT JOIN builds b ON b.id=c.build_id LEFT JOIN change_origins o ON o.change_id=c.id
+ LEFT JOIN build_finalizations f ON f.change_id=c.id
+ WHERE (o.physical_path=?1 OR c.worktree_path=?1 OR (c.repository_id=?2 AND c.branch=?3))
+ AND (b.id IS NULL OR b.status NOT IN ('aborted','merged') OR (f.change_id IS NOT NULL AND f.completed_at IS NULL))")?.exists(params![physical.to_str(),repo,branch])?,"change path or branch already taken");
+    Ok(())
+}
+pub(crate) fn check_start(db: &Connection, repo: &str, branch: &str, path: &Path) -> Result<()> {
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM start_intents WHERE worktree_path=? OR (repository_id=? AND branch=?)"
+        )?
+        .exists(params![path.to_str(), repo, branch])?,
+        "change reserved by pending start"
+    );
+    Ok(())
+}
+pub(crate) fn available(tx: &Connection, build: &str) -> Result<()> {
+    // Job admission and lease acquisition both serialize on this immediate transaction.
+    let available = tx.prepare(
+            "SELECT 1 FROM builds b WHERE id=? AND status NOT IN ('merged','aborted')
+             AND NOT EXISTS (SELECT 1 FROM changes WHERE build_id=b.id AND landing_state='queued')
+             AND NOT EXISTS (SELECT 1 FROM turn_runs WHERE build_id=b.id AND ended_at IS NULL AND reconcile_hold IS NOT NULL)
+             AND NOT EXISTS (
+                 SELECT 1 FROM changes child JOIN changes parent ON child.integration_change_id=parent.id
+                 JOIN build_finalizations f ON f.change_id=child.id
+                 WHERE parent.build_id=b.id AND f.completed_at IS NULL)
+             AND NOT EXISTS (
+                 SELECT 1 FROM specialist_jobs j LEFT JOIN turn_runs t ON j.turn_id=t.id
+                 WHERE j.build_id=b.id AND j.write_access
+                   AND (j.status IN ('queued','running') OR t.reconcile_hold IS NOT NULL))
+             AND NOT EXISTS (
+                 SELECT 1 FROM leases WHERE (expires_at>? OR holder LIKE 'orphan-hold:%') AND
+                   (holder='merge:'||b.slug OR resource IN ('worktree-write:'||b.slug,'finalize:'||b.slug)))"
+        )?.exists(params![build,now_rfc3339()])?;
+    ensure!(available, "finished build or active writer/landing");
+
+    Ok(())
+}
+impl Board {
+    pub(crate) fn change_lock(&self, slug: &str) -> Result<Option<WorktreeLock>> {
+        let Some(root) = super::read_identity(self.conn())?.and_then(|i| i.legacy) else {
+            return Ok(None);
+        };
+        for _ in 0..10 {
+            if let Some(lock) = WorktreeLock::try_acquire(&root, slug)? {
+                return Ok(Some(lock));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("worktree busy")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,7 +778,7 @@ mod tests {
                 db.execute("DELETE FROM leases", [])
                     .unwrap_err()
                     .to_string()
-                    .contains("ab_change_writer_v3")
+                    .contains("ab_change_writer_v4")
             );
         }
         // Frozen downgrade DDL common to the pre-instance and v2 migrations.

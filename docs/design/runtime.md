@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Adding a worktree
+
+For change `NAME`, create branch `ab/<slug>-<NAME>` under the selected checkout’s isolated worktree root in directory `<slug>-<NAME>`. A custom path must be an unused direct child of that root. Reserve `_merge-*` for merge cleanup. Resolve the physical parent before creation, pin the new directory and create the ref exclusively with the attempt ID in its reflog. Use the checkout’s setup and default start sync policy unless an explicit base bypasses sync.
+
+Each creator renews a separate lease every third of its TTL. Hold `change-<attempt>.lock` in Board state through provisioning and commit. Git writes and setup inherit the lock. A retry needs both an inactive lease and the lock. Verify the same request, physical path, directory identity, registration, branch, reflog and frozen commit before takeover. Before setup require a clean tree including ignored files. After durable setup completion retain generated files. Never replay interrupted setup or clean up after refused adoption.
+
 ### Build Lead homes
 
 Both dispatchers check the recorded home before claiming a wake and again immediately before spawn. A missing or replaced home holds delivery until the original directory returns. A failed launch check interrupts the turn with `home-unavailable` and discards its preassigned session. The live turn binds the Lead, Build, role, launch directory identity and permission ceiling.

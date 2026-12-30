@@ -706,6 +706,9 @@ impl Board {
         let spawn_override = spawn_override_json(spawn_override);
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if write_access {
+            super::coordination::no_pending(&tx, build_id)?;
+        }
         if !force {
             let existing: Option<(String, String)> = tx
                 .query_row(
@@ -1389,6 +1392,9 @@ impl Board {
             return Ok(Err(LaunchRefusal::Fenced));
         }
         if let Some(link) = &spec.specialist {
+            if tx.prepare("SELECT 1 FROM specialist_jobs j JOIN change_intents i ON i.build_id=j.build_id WHERE j.id=? AND j.write_access")?.exists([link.job_id])?{
+                return Ok(Err(LaunchRefusal::WriteLeaseBusy));
+            }
             let invalid = tx
                 .prepare(
                     "SELECT 1 FROM specialist_jobs j JOIN build_compat b ON j.build_id=b.id

@@ -72,3 +72,25 @@ CREATE TRIGGER IF NOT EXISTS change_check_UPDATE BEFORE UPDATE ON changes BEGIN
  AND NOT EXISTS(SELECT 1 FROM changes WHERE id=NEW.integration_change_id AND build_id<>NEW.build_id
  AND repository_id=NEW.repository_id AND branch=NEW.target_branch);
 END;
+
+CREATE TABLE IF NOT EXISTS change_origins (
+ change_id TEXT PRIMARY KEY NOT NULL REFERENCES changes(id) ON DELETE CASCADE,
+ physical_path TEXT NOT NULL, base TEXT, base_sha TEXT
+);
+CREATE TRIGGER IF NOT EXISTS immutable_origin BEFORE UPDATE ON change_origins
+BEGIN SELECT RAISE(ABORT,'immutable change origin'); END;
+
+CREATE TABLE IF NOT EXISTS change_intents (
+ attempt TEXT PRIMARY KEY NOT NULL, token TEXT UNIQUE NOT NULL,
+ build_id TEXT NOT NULL REFERENCES builds(id), name TEXT NOT NULL,
+ repository_id TEXT NOT NULL, branch TEXT NOT NULL,
+ physical_path TEXT UNIQUE NOT NULL, request TEXT NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('reserved','creating','created','setup_running',
+ 'setup_done','rolling_back','cleanup_failed')),
+ start_sha TEXT, worktree_pin TEXT, error TEXT,
+ UNIQUE(build_id,name), UNIQUE(repository_id,branch)
+);
+CREATE TABLE IF NOT EXISTS change_history (
+ build_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+ detail TEXT NOT NULL, recorded_at TEXT NOT NULL
+);

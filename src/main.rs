@@ -1517,6 +1517,7 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
             choose: Some(_), ..
         } => bail!("--choose conflicts with --profile"),
         Up { .. }
+        | Worktree { .. }
         | Status { .. }
         | Msg {
             cmd: MsgCmd::Read { .. },
@@ -1577,6 +1578,14 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     }
     let mut ctx = RuntimeContext::profile(path)?;
     let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
+    if let Worktree { cmd } = cli.command {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return render_worktrees(
+            autobuild::service::worktree::profile(&ctx, &actor, cli.repo.as_deref(), cmd)?,
+            cli.json,
+        );
+    }
     ctx.validate(&std::env::current_dir()?, cli.repo.as_deref(), inspect)?;
     if let Up { handoff_from, .. } = &cli.command {
         let mut launch = autobuild::restart::LaunchContext::capture();
@@ -1956,8 +1965,19 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = parse_cli();
-    if cli.repo.is_some() && !matches!(cli.command, Commands::Status { .. }) {
-        bail!("--repo requires status")
+    let worktree = matches!(cli.command, Commands::Worktree { .. });
+    if cli.repo.is_some()
+        && !matches!(
+            cli.command,
+            Commands::Status { .. }
+                | Commands::Worktree {
+                    cmd: autobuild::cli::WorktreeCmd::List { .. }
+                        | autobuild::cli::WorktreeCmd::Create { .. }
+                        | autobuild::cli::WorktreeCmd::Register { .. }
+                }
+        )
+    {
+        bail!("--repo requires status or worktree list/create/register")
     }
     if cli.source.is_some()
         && !matches!(
@@ -1984,7 +2004,7 @@ fn main() -> Result<()> {
     }
     if context::managed() {
         let cwd = std::env::current_dir()?;
-        RuntimeContext::managed_checkout(&cwd, cli.repo.as_deref())?;
+        RuntimeContext::managed_checkout(&cwd, if worktree { None } else { cli.repo.as_deref() })?;
         autobuild::service::caller()?;
         #[cfg(feature = "desktop-launcher")]
         if matches!(
@@ -2101,7 +2121,7 @@ fn main() -> Result<()> {
                 cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. }
             }
             | Commands::Status { checkout: true, .. }
-    ) || cli.repo.is_some()
+    ) || (matches!(cli.command, Commands::Status { .. }) && cli.repo.is_some())
     {
         // These paths act before Service construction. A user-level install
         // or standalone upgrade can also run outside a Git checkout.
@@ -2310,6 +2330,12 @@ fn main() -> Result<()> {
                     name == "default" || name == svc.config.tickets.source_id().0,
                     "unknown tracker binding {name}"
                 )
+            }
+            if let Commands::Worktree { cmd } = other {
+                return render_worktrees(
+                    autobuild::service::worktree::checkout(&svc, cli.repo.as_deref(), cmd)?,
+                    cli.json,
+                );
             }
             run_repo_command(other, cli.json, svc, admission)?;
         }
@@ -3105,6 +3131,7 @@ fn run_repo_command(
                 }
             }
         }
+        Commands::Worktree { .. } => unreachable!("handled with repository selection"),
         Commands::Build { cmd } => match cmd {
             BuildCmd::Start {
                 plan_first,
@@ -4099,6 +4126,41 @@ fn write_tail_entry(m: &Message, json: bool) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(anyhow!("could not write `ab tail` output: {e}")),
     }
+}
+
+fn render_worktrees(value: serde_json::Value, json: bool) -> Result<()> {
+    if json {
+        return print_json(&value);
+    }
+    for key in ["changes", "pending", "change", "dismissed"] {
+        if let Some(entry) = value.get(key) {
+            println!("{key}");
+            for item in entry
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(entry))
+            {
+                if let Some(fields) = item.as_object() {
+                    for (name, v) in fields {
+                        println!(
+                            "  {name}  {}",
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        );
+                    }
+                } else {
+                    println!("{item}")
+                }
+            }
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for w in warnings {
+            eprintln!("warning: {w}")
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
