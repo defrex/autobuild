@@ -3364,6 +3364,46 @@ fn run_repo_command(
                     println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                 }
             }
+            BuildCmd::PendingStart { slug } => {
+                let p = svc.pending_start(&slug)?;
+                if cli_json {
+                    print_json(&serde_json::json!({"pending":p}))?;
+                } else {
+                    println!(
+                        "{} · {} · {} · attempt {}",
+                        p.ticket_id, p.slug, p.phase, p.attempt
+                    );
+                    if let (Some(branch), Some(path)) = (&p.branch, &p.worktree_path) {
+                        println!(
+                            "Inspect {branch} at {path} including ignored and untracked files."
+                        );
+                    }
+                    if p.dismissible_phase() {
+                        println!(
+                            "Check upstream status and confirm setup has stopped before `ab build dismiss-start {slug} --attempt {}`.",
+                            p.attempt
+                        );
+                    } else {
+                        println!("Retry the original start request.");
+                    }
+                }
+            }
+            BuildCmd::DismissStart { slug, attempt } => {
+                let p = svc.dismiss_start(&slug, &attempt)?;
+                let mut warnings =
+                    vec!["Reconcile upstream ticket status before retrying.".to_owned()];
+                if let (Some(branch), Some(path)) = (&p.branch, &p.worktree_path) {
+                    warnings.push(format!("Preserved {branch} at {path}. Inspect files and refs, fix setup and retry with --slug FRESH."));
+                }
+                if cli_json {
+                    print_json(&serde_json::json!({"dismissed":p,"warnings":warnings}))?;
+                } else {
+                    println!("Dismissed start {slug} ({attempt}) for {}.", p.ticket_id);
+                    for warning in warnings {
+                        println!("{warning}");
+                    }
+                }
+            }
             BuildCmd::List { all } => {
                 let list = svc.build_list(all)?;
                 let views = svc.open_board()?.inspect_builds(&list)?;

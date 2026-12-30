@@ -14,6 +14,10 @@ Agent rows identify the preferred address and stable instance, role, kind, lifec
 
 In navigation focus press `I` for the selected ticket or Build channel. From #general start with the most recently updated open Build, falling back to the latest finished one. Left and right cycle through one attempt per internal ticket, preferring active then latest. Press `A` to select any agent, including retired agents. Use arrows and Enter to inspect, up and down to scroll and Esc to go back. Agent detail includes recent read-only DM history for the user. Compose focus keeps typed characters. Profile UI requires the user and an existing Board. Contact existing agents here and use `dm new RUNNER --dir PATH` for new profile chats. Upgrade filing requires a checkout. See the [tested inspection examples](../../skills/guide/references/cookbook.md#inspect-a-delivery-and-its-agents).
 
+### Recover a checkout start
+
+The user or the recorded Project Lead with `builds` authority can inspect `ab build pending-start SLUG` before a Build exists. JSON returns `pending` with `ticket_id`, `slug`, `attempt`, `phase`, `branch` and `worktree_path`. The last two fields are null for planning. For stranded setup or rollback, `ab build dismiss-start SLUG --attempt UUID` returns the same fields under `dismissed` plus a `warnings` array. Both commands work without contacting the tracker. See [recovery steps](workflow.md#recover-a-checkout-start).
+
 ### Build completion and abort
 
 Both dispatchers accept `ab build complete SLUG --summary TEXT` and `ab build abort SLUG [--reason TEXT]` without a checkout selection. The user or recorded Project Lead with `builds` authority can close the Build. JSON returns `build`, `landed` entries with `name`, `change_id`, `target_branch` and nullable `merged_sha`, `effects_pending` and `warnings`. Abort retains its cancellation counts, lease, reset and cleanup flags. Pending effects resume under `ab up`. See the [Shop example](../../skills/guide/references/cookbook.md#landing-named-changes).
@@ -21,6 +25,8 @@ Both dispatchers accept `ab build complete SLUG --summary TEXT` and `ab build ab
 ### Landing a named change
 
 Both dispatchers accept `ab merge approve SLUG --change NAME`, `ab merge complete SLUG --change NAME` and `ab build update --build SLUG --change NAME --pr-number 42` (also `--pr URL` or `--clear-pr`). A global `--repo KEY` must agree with the selection. An assigned change is binding. Otherwise omit the name only for a sole change, counting landed rows. JSON identifies the change, repository, target, landing state and approved revision.
+
+A running write specialist, including a custom roster specialist with write access, can update only PR linkage for its assigned Build and change. This grants no status, stage, summary or blocker edits.
 
 ### Build specialist selection
 
@@ -55,6 +61,8 @@ Use `ab build start <id> --project-lead <address>` and inspect the assignment wi
 Profile supervision is headless. Open Mission Control separately with `ab --profile PATH ui`. Use global `--profile PATH` with `up`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket` or `restart`. Explicit `doctor --profile PATH` always previews offline. Profile status reports Board ID, state, selected repo names, activity, hooks and restart state even with zero repos. `status --checkout` inspects a bound or sole checkout. `status --repo NAME` selects one explicitly. Report its name, main root, HEAD (null on an unborn branch) and configured base. Refuse ambiguous or contradictory selection. Profile status includes addresses, roles, assignments, lifecycle, physical homes, requested paths and holds. A user or a live agent granted spawn can run `spawn ROLE --dir PATH [--name QUALIFIER] --prompt TEXT --reply-to CHANNEL [--thread ID]`. Text and JSON identify the address, role, home and assignment ID. The destination must be shared and the thread must belong to it. The user or authorized creator can run `terminate ADDRESS`.
 
 Profiles also support `dm open/new/list/archive`, `timer set/list/cancel` and `role resume NAME`. A new chat requires `--dir PATH` on a profile. It defaults to the checkout root in single-checkout mode. Resume resets the entire role's hourly window, including assignment-only roles, or one chat's window. Use `ticket show 25 --source shop` to disambiguate trackers and reuse the returned JSON `ticket_ref` for links.
+
+In checkouts and profiles, agents may set and cancel only their own timers. The user can target other instances. An active fallback-hold timer requires `ab runner clear director`.
 
 Use an existing qualified address for `ab inbox --actor`, `ab wait --for`, `ab timer set --target`, `ab dm open` and `ab build reconcile --role`. A bare reactive role selects its default. Only the assigned responder receives a channel backlog. Acknowledging a wait advances the same captured cursors as acknowledging an inbox. Unknown or retired managed assignments reject delivery atomically. A reference to a known finished Build Lead remains inert in post-mortem prose. DM bodies never route mentions.
 

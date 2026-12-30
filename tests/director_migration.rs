@@ -506,6 +506,19 @@ fn migrated_briefings_and_wildcard_authority() {
     let turn = board
         .start_turn_run(None, "director", None, "sh:true", None, None)
         .unwrap();
+    let timer = director_command(
+        root,
+        &turn.id,
+        "--json timer set --in 10m --note reminder --target @project-lead",
+        true,
+    );
+    let timer: serde_json::Value = serde_json::from_str(&timer).unwrap();
+    director_command(
+        root,
+        &turn.id,
+        &format!("timer cancel {}", timer["id"].as_str().unwrap()),
+        true,
+    );
     for channel in ["general", "ops"] {
         let briefing = format!("briefing --channel {channel}");
         director_command(root, &turn.id, &format!("{briefing} set initial"), true);

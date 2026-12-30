@@ -56,6 +56,7 @@ pub struct Service {
     checkouts: Vec<crate::context::CheckoutBinding>,
     identity: Option<crate::context::Identity>,
     managed_role: Option<String>,
+    hook: bool,
     interactive_holder: Option<String>,
     pub repo_root: PathBuf,
     pub config: Config,
@@ -884,6 +885,7 @@ impl Service {
             actor,
             build_context,
             turn_id: env_nonempty("AB_TURN_ID"),
+            hook: std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE"),
             briefing_channel: "general".into(),
             interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
@@ -935,6 +937,7 @@ impl Service {
             actor,
             build_context: None,
             turn_id: env_nonempty("AB_TURN_ID"),
+            hook: std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE"),
             interactive_holder: None,
             briefing_channel: "general".into(),
@@ -971,6 +974,7 @@ impl Service {
             actor,
             build_context,
             turn_id: env_nonempty("AB_TURN_ID").filter(|_| local),
+            hook: local && std::env::var_os("AB_HOOK").is_some(),
             managed_role: env_nonempty("AB_ROLE").filter(|_| local),
             briefing_channel: "general".into(),
             interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
@@ -1120,7 +1124,10 @@ impl Service {
     }
 
     fn verified_instance(&self) -> Result<crate::board::instances::Instance> {
-        let b = self.open_board()?;
+        self.verified_instance_on(&self.open_board()?)
+    }
+
+    fn verified_instance_on(&self, b: &Board) -> Result<crate::board::instances::Instance> {
         let job =
             crate::board::instances::running_job(b.conn(), &self.actor, self.turn_id.as_deref())?;
         let i = b
@@ -2987,10 +2994,9 @@ impl Service {
             !self.config.channels.contains_key(&derived_slug),
             "pending slug now reserved"
         );
+        // Planning can also enter rollback during tracker compensation.
+        let attempt_lock = start::lock(&board, &reservation.attempt)?;
         let provision = if let Some((checkout, root)) = checkout.as_ref().zip(root) {
-            let lock_path = board
-                .path()
-                .with_file_name(format!("start-{}.lock", reservation.attempt));
             Some(start::Provision {
                 base: None,
                 checkout,
@@ -2998,8 +3004,7 @@ impl Service {
                 physical_root: physical_root.context("missing worktree root")?,
                 branch: format!("ab/{derived_slug}"),
                 target,
-                lock: crate::worktree_lock::WorktreeLock::try_acquire_path(&lock_path)?
-                    .context("start creator still running")?,
+                lock: attempt_lock,
             })
         } else {
             None
@@ -3155,7 +3160,7 @@ impl Service {
         let phase = reservation.phase.clone();
         reservation.advance("rolling_back", None).with_context(|| {
             format!(
-                "{err:#}; lost reservation for {derived_slug} during {phase}, inspect start_intents"
+                "{err:#}; lost reservation for {derived_slug} during {phase}, inspect with `ab build pending-start {derived_slug}`"
             )
         })?;
         let revert = |board: &mut Board| -> Result<()> {
@@ -3212,7 +3217,10 @@ impl Service {
         reservation
             .advance("cleanup_failed", Some(&evidence))
             .context(evidence.clone())?;
-        bail!("{evidence}")
+        bail!(
+            "{evidence}. Inspect with `ab build pending-start {derived_slug}` before `ab build dismiss-start {derived_slug} --attempt {}`",
+            reservation.attempt
+        )
     }
 
     pub fn build_list(&self, include_finished: bool) -> Result<Vec<Build>> {
@@ -3321,11 +3329,17 @@ impl Service {
             .as_ref()
             .filter(|j| {
                 j.write
-                    && (matches!(j.role.as_str(), "coder" | "reconciler")
-                        || self
-                            .config
-                            .custom_specialist(&j.role)
-                            .is_some_and(|r| r.write_access.unwrap_or(false)))
+                    && if let Some(rs) = &self.config.roster {
+                        rs.get(&j.role).is_some_and(|r| {
+                            r.kind == config::roster::Kind::Specialist && r.write_access
+                        })
+                    } else {
+                        matches!(j.role.as_str(), "coder" | "reconciler")
+                            || self
+                                .config
+                                .custom_specialist(&j.role)
+                                .is_some_and(|r| r.write_access.unwrap_or(false))
+                    }
             })
             .map(|j| j.slug.clone());
         if pr.is_some()
@@ -4593,8 +4607,15 @@ impl Service {
         }
         let mut board = self.open_board()?;
         self.check_message_identity()?;
-        let target_actor =
-            crate::board::instances::delivery(board.conn(), target.unwrap_or(&self.actor))?;
+        let target_actor = crate::board::instances::delivery(
+            board.conn(),
+            target.unwrap_or(&self.actor).trim_start_matches('@'),
+        )?;
+        anyhow::ensure!(
+            self.human()
+                || target_actor == crate::board::instances::canonical(board.conn(), &self.actor)?,
+            "permission denied: agents may only set their own timers"
+        );
         let ch = match channel {
             Some(c) => normalize_channel_id(c),
             None => {
@@ -4635,7 +4656,10 @@ impl Service {
     pub fn timer_cancel(&self, id: &str) -> Result<bool> {
         self.check_message_identity()?;
         let mut board = self.open_board()?;
-        match board.cancel_timer_checked(id)? {
+        let owner = (!self.human())
+            .then(|| crate::board::instances::canonical(board.conn(), &self.actor))
+            .transpose()?;
+        match board.cancel_timer_for(id, owner.as_deref())? {
             TimerCancel::Cancelled => Ok(true),
             TimerCancel::NotPending => Ok(false),
             TimerCancel::FallbackHold => bail!(

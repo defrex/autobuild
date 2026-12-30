@@ -1513,3 +1513,141 @@ fn cookbook_automatic_checkout_finishes_on_local_approval() -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[test]
+fn roster_writer_can_only_edit_assigned_pr() -> anyhow::Result<()> {
+    let tmp = checkout();
+    let root = tmp.path();
+    fs::write(
+        root.join("autobuild.toml"),
+        format!(
+            "{}\n[roles.publisher]\nkind='specialist'\nassignment_only=true\ninstantiable=true\nwrite_access=true\nprompt='Publish changes'\n",
+            checkout_config()
+        ),
+    )?;
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let start = |slug: &str| {
+        svc.build_start_detailed(
+            &svc.ticket_create(slug, "Spec", "ready", None)?.id,
+            Some(slug),
+            None,
+            &autobuild::service::BuildStartOptions {
+                project_lead: Some("shop-lead".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let build = start("store")?.build;
+    let other = start("other")?.build;
+    let mut db = svc.open_board()?;
+    let job = db.enqueue_specialist_job(&build.id, "publisher", None, "publish", true, false)?;
+    let turn = db.start_turn_run(
+        None,
+        "publisher:store",
+        Some(&build.id),
+        "sh:true",
+        None,
+        None,
+    )?;
+    db.conn().execute(
+        "UPDATE specialist_jobs SET turn_id=?,status='running' WHERE id=?",
+        [&turn.id, &job.id],
+    )?;
+    let run = |turn: &str, slug: &str, args: &[&str], ok: bool| {
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+            .current_dir(build.worktree_path.as_ref().unwrap())
+            .env("AB_ACTOR", "publisher:store")
+            .env("AB_ROLE", "publisher")
+            .env("AB_BUILD", "store")
+            .env("AB_TURN_ID", turn)
+            .args(["build", "update", "--build", slug])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{args:?}: {out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{out:?}"
+        );
+    };
+    let url = "https://example.org/pull/42";
+    run(&turn.id, "store", &["--pr", url], true);
+    assert_eq!(db.single_change(&build.id)?.pr_url.as_deref(), Some(url));
+    run(&turn.id, "store", &["--pr-number", "43"], true);
+    for field in [
+        &["--status", "active"][..],
+        &["--summary", "new"],
+        &["--stage", "coding"],
+        &["--blocked", "wait"],
+        &["--unblock"],
+    ] {
+        run(&turn.id, "store", field, false);
+        run(&turn.id, "store", &[field, &["--clear-pr"]].concat(), false);
+    }
+    run(&turn.id, "other", &["--pr", url], false);
+    run(&turn.id, "store", &["--change", "web", "--clear-pr"], false);
+    run("wrong", "store", &["--clear-pr"], false);
+    run("", "store", &["--clear-pr"], false);
+    assert_eq!(db.single_change(&build.id)?.pr_number, Some(43));
+    assert_eq!(db.single_change(&other.id)?.pr_url, None);
+    let config = root.join("autobuild.toml");
+    let writer = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        writer.replace("write_access=true", "write_access=false"),
+    )?;
+    Service::for_repo(root.into(), "user".into(), None)?;
+    run(&turn.id, "store", &["--clear-pr"], false);
+    assert_eq!(db.single_change(&build.id)?.pr_number, Some(43));
+    fs::write(&config, writer)?;
+    run(&turn.id, "store", &["--clear-pr"], true);
+    db.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    run(&turn.id, "store", &["--pr", url], false);
+    assert_eq!(db.single_change(&build.id)?.pr_number, None);
+    Ok(())
+}
+
+#[test]
+fn pending_start_requires_assigned_owner_and_turn_grant() -> anyhow::Result<()> {
+    let (tmp, svc) = setup();
+    let ticket = svc.ticket_create("Rollback", "Spec", "ready", None)?;
+    let mut db = svc.open_board()?;
+    let attempt = uuid::Uuid::new_v4().to_string();
+    db.conn().execute("INSERT INTO start_intents(ticket_id,attempt,token,slug,request,prior_status,phase)
+        VALUES(?,?,'setup:failed','planned',json_object('owner','shop-lead'),'ready','rolling_back')",
+        [&ticket.id,&attempt])?;
+    assert!(svc.pending_start("planned")?.branch.is_none());
+    for (actor, grants, ok) in [
+        ("docs-lead", r#"["*"]"#, false),
+        ("shop-lead", "[]", false),
+        ("shop-lead", r#"["builds"]"#, true),
+    ] {
+        let turn = db.start_turn_run(None, actor, None, "sh:true", None, None)?;
+        db.conn().execute("INSERT INTO turn_bindings(turn_id,home,requested,initial,grants) VALUES(?1,?2,?2,0,?3)",
+            rusqlite::params![turn.id,tmp.path().to_str(),grants])?;
+        for args in [
+            &["pending-start", "planned"][..],
+            &["dismiss-start", "planned", "--attempt", &attempt],
+        ] {
+            let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+                .env("AB_ACTOR", actor)
+                .env("AB_ROLE", actor)
+                .env("AB_TURN_ID", &turn.id)
+                .arg("build")
+                .args(args)
+                .output()?;
+            assert_eq!(out.status.success(), ok, "{actor} {out:?}");
+            if !ok {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("permission denied")
+                        && out.stdout.is_empty(),
+                    "{out:?}"
+                );
+            }
+        }
+        db.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    }
+    assert!(svc.pending_start("planned").is_err());
+    Ok(())
+}

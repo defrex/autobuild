@@ -13,7 +13,15 @@ impl Service {
         if self.human() || self.config.roster.is_none() {
             return Ok(());
         }
-        let instance = self.verified_instance()?;
+        let b = self.open_board()?;
+        self.pinned_grant_on(&b, &self.verified_instance_on(&b)?, grant)
+    }
+    pub(super) fn pinned_grant_on(
+        &self,
+        b: &Board,
+        instance: &crate::board::instances::Instance,
+        grant: &str,
+    ) -> Result<()> {
         if instance.kind != "director" {
             return Ok(());
         }
@@ -24,7 +32,6 @@ impl Service {
             );
             return Ok(());
         };
-        let b = self.open_board()?;
         ensure!(b.conn().prepare("SELECT 1 FROM turn_bindings,json_each(grants)
             WHERE turn_id=?1 AND value IN (?2,'*')
             UNION ALL SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM instance_home_pins WHERE instance_id=?3)

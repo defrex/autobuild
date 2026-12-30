@@ -60,6 +60,113 @@ pub(super) fn storage_id(db: &Connection, id: &str) -> Result<String> {
     Ok(key)
 }
 
+#[derive(serde::Serialize, PartialEq)]
+pub struct PendingStart {
+    pub ticket_id: String,
+    pub slug: String,
+    pub attempt: String,
+    pub phase: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    #[serde(skip)]
+    token: String,
+    #[serde(skip)]
+    pub(crate) owner: Option<String>,
+}
+
+impl PendingStart {
+    pub fn dismissible_phase(&self) -> bool {
+        failed_phase(&self.phase)
+    }
+}
+
+fn failed_phase(phase: &str) -> bool {
+    matches!(phase, "setup_running" | "rolling_back" | "cleanup_failed")
+}
+
+impl Board {
+    pub(crate) fn pending_start(&self, slug: &str) -> Result<PendingStart> {
+        self.conn()
+            .query_row(
+                "SELECT ticket_id, slug, attempt, phase, branch, worktree_path, token,
+                        json_extract(request, '$.owner')
+                 FROM start_intents WHERE slug=?",
+                [slug],
+                |r| {
+                    Ok(PendingStart {
+                        ticket_id: r.get(0)?,
+                        slug: r.get(1)?,
+                        attempt: r.get(2)?,
+                        phase: r.get(3)?,
+                        branch: r.get(4)?,
+                        worktree_path: r.get(5)?,
+                        token: r.get(6)?,
+                        owner: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("no pending start for {slug}"))
+    }
+
+    pub(crate) fn dismiss_start(
+        &self,
+        expected: &PendingStart,
+        authorize: impl FnOnce(&PendingStart) -> Result<()>,
+    ) -> Result<()> {
+        // Keep instance, turn and grant reads on this same connection under the write lock.
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let p = self.pending_start(&expected.slug)?;
+        authorize(&p)?;
+        ensure!(&p == expected, "pending start changed, inspect again");
+        ensure!(
+            p.dismissible_phase(),
+            "retry the original start request for {}",
+            p.slug
+        );
+        let now = chrono::Utc::now().to_rfc3339();
+        let taken = tx
+            .prepare(
+                "SELECT 1 FROM builds WHERE slug=?1 OR id=?1
+             UNION ALL SELECT 1 FROM leases WHERE resource='attempt:'||?1
+             AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')",
+            )?
+            .exists(params![p.slug, now])?;
+        ensure!(
+            !taken && !ticket_busy(&tx, &p.ticket_id, &now)?,
+            "pending start still leased or claimed"
+        );
+        let deleted = tx.execute(
+            "DELETE FROM start_intents
+             WHERE ticket_id=? AND slug=? AND attempt=? AND token=? AND phase=?",
+            params![p.ticket_id, p.slug, p.attempt, p.token, p.phase],
+        )?;
+        ensure!(deleted == 1, "lost start intent");
+        tx.execute(
+            "DELETE FROM leases WHERE holder=? AND expires_at<=?
+             AND resource IN ('ticket:'||?, 'attempt:'||?)",
+            params![p.token, now, p.ticket_id, p.slug],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn ticket_busy(tx: &Connection, ticket: &str, now: &str) -> Result<bool> {
+    let mut claims = tx.prepare(
+        "SELECT 1 FROM builds b LEFT JOIN build_finalizations f ON f.build_id=b.id
+         WHERE b.ticket_id=?1 AND (b.status NOT IN ('merged','aborted')
+            OR f.ticket_state='pending' OR EXISTS(
+                SELECT 1 FROM build_terminals t WHERE t.build_id=b.id AND t.completed_at IS NULL))
+         UNION ALL SELECT 1 FROM leases WHERE resource IN ('ticket:'||?1,'reset:'||?1)
+         AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')",
+    )?;
+    Ok(claims.exists(params![ticket, now])?)
+}
+
 impl Board {
     pub fn bind_tracker(&mut self, cfg: &TicketsConfig, profile: bool) -> Result<()> {
         cfg.validate_identity(profile)?;
@@ -294,14 +401,7 @@ impl Board {
             .ok_or_else(|| anyhow::anyhow!("invalid lease expiry"))?
             .to_rfc3339();
         let now = now.to_rfc3339();
-        let busy = tx
-            .prepare(
-                "SELECT 1 FROM builds b LEFT JOIN build_finalizations f ON f.build_id=b.id
- WHERE b.ticket_id=?1 AND (b.status NOT IN ('merged','aborted') OR f.ticket_state='pending' OR EXISTS(SELECT 1 FROM build_terminals t WHERE t.build_id=b.id AND t.completed_at IS NULL))
- UNION ALL SELECT 1 FROM leases WHERE resource IN ('ticket:'||?1,'reset:'||?1)
- AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')",
-            )?
-            .exists(params![ticket, now])?;
+        let busy = ticket_busy(&tx, ticket, &now)?;
         ensure!(
             !busy,
             "ticket `{ticket}` is already claimed by another active build"
@@ -314,7 +414,7 @@ impl Board {
         let mut pin = None;
         let pending = tx
             .query_row(
-                "SELECT slug,attempt,request,phase,prior_status,start_sha,worktree_pin,error
+                "SELECT slug,attempt,request,phase,prior_status,start_sha,worktree_pin
              FROM start_intents WHERE ticket_id=?",
                 [ticket],
                 |row| {
@@ -326,25 +426,18 @@ impl Board {
                         row.get(4)?,
                         row.get(5)?,
                         row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((slug, original, saved, state, old_status, head, identity, error)) = pending {
-            let resumable = matches!(
-                state.as_str(),
-                "reserved"
-                    | "creating"
-                    | "created"
-                    | "setup_done"
-                    | "tracker_writing"
-                    | "tracker_done"
+        if let Some((slug, original, saved, state, old_status, head, identity)) = pending {
+            ensure!(
+                !failed_phase(&state),
+                "pending start {slug} ({state}): inspect with `ab build pending-start {slug}`, reconcile manually before `ab build dismiss-start {slug} --attempt {original}`"
             );
             ensure!(
-                resumable && request.as_ref().is_some_and(|r| r.fingerprint == saved),
-                "pending start {slug} ({state}): {}. Inspect start_intents and reconcile manually or retry the original request",
-                error.unwrap_or_default()
+                request.as_ref().is_some_and(|r| r.fingerprint == saved),
+                "pending start {slug} ({state}): inspect with `ab build pending-start {slug}` and retry the original request"
             );
             selected = Some(slug);
             attempt = original;
@@ -728,6 +821,61 @@ mod tests {
         assert!(
             b.create_build("start", None, "main", "ab/start", "/tmp/test", None, 5)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dismissal_fences_leases_and_stale_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut board = Board::open_and_init(&dir.path().join("board.db"))?;
+        let ticket = board.create_ticket("test", "", "ready", "main")?;
+        let mut start = board.reserve_start(
+            &ticket.id,
+            ["start".into()].into_iter(),
+            300,
+            Some(StartRequest {
+                fingerprint: "{}".into(),
+                prior_status: "ready",
+                git: None,
+            }),
+        )?;
+        let dismiss = |p: &PendingStart| board.dismiss_start(p, |_| Ok(()));
+        let reserved = board.pending_start("start")?;
+        start.advance("rolling_back", None)?;
+        let rolling = board.pending_start("start")?;
+        assert!(dismiss(&rolling).is_err());
+        board
+            .conn()
+            .execute("UPDATE leases SET expires_at='2000'", [])?;
+        assert!(dismiss(&reserved).is_err());
+        for resource in [
+            format!("reset:{}", ticket.id),
+            format!("ticket:{}", ticket.id),
+            "attempt:start".into(),
+        ] {
+            board.conn().execute("INSERT OR REPLACE INTO leases(resource,holder,expires_at,acquired_at) VALUES(?,'orphan-hold:job','2000','1999')",[&resource])?;
+            assert!(dismiss(&rolling).is_err());
+            board.conn().execute(
+                "UPDATE leases SET holder=? WHERE resource=?",
+                params![start.token, resource],
+            )?;
+        }
+        board
+            .conn()
+            .execute("UPDATE start_intents SET token='setup:new'", [])?;
+        assert!(dismiss(&rolling).is_err());
+        board.conn().execute(
+            "UPDATE start_intents SET token=?,attempt=?",
+            params![start.token, uuid::Uuid::new_v4().to_string()],
+        )?;
+        assert!(dismiss(&rolling).is_err());
+        dismiss(&board.pending_start("start")?)?;
+        assert_eq!(
+            board
+                .conn()
+                .query_row("SELECT resource FROM leases", [], |r| r.get::<_, String>(0))?,
+            format!("reset:{}", ticket.id)
         );
         Ok(())
     }
