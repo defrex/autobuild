@@ -663,3 +663,27 @@ fn ordinary_explicit_director_does_not_gain_legacy_authority() {
         .unwrap();
     director_command(root, &turn.id, "runner clear --all", false);
 }
+
+#[test]
+fn migrated_director_starts_planning_build_as_stored_owner() {
+    let tmp = fixture(true);
+    let root = tmp.path();
+    run(root, root, APPLY, true);
+    restart(root);
+    let s = service(root);
+    let ticket = s.ticket_create("Plan", "test", "ready", None).unwrap();
+    let mut board = s.open_board().unwrap();
+    assert_eq!(board.project_leads().unwrap(), ["project-lead"]);
+    let turn = board
+        .start_turn_run(None, "director", None, "sh:true", None, None)
+        .unwrap();
+    director_command(
+        root,
+        &turn.id,
+        &format!("build start {} --plan-first --slug planning", ticket.id),
+        true,
+    );
+    let build = board.get_build_by_slug("planning").unwrap().unwrap();
+    assert_eq!(build.project_lead_instance_id, "director");
+    assert!(build.worktree_path.is_none());
+}
