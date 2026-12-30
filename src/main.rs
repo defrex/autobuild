@@ -2385,8 +2385,17 @@ fn main() -> Result<()> {
                     (Some(ws), root, label, fixed_now, None)
                 } else {
                     let svc = Service::from_env(&cwd)?;
-                    if dump_frame.is_none() {
-                        let _ = svc.open_board()?;
+                    if headless_dump {
+                        // A checkout's first UI invocation records its display zone, even
+                        // for a dump. Do not synchronize roles or channels to do this.
+                        use autobuild::timezone::{DISPLAY_TIMEZONE_KEY, detect_host_zone};
+                        let db = autobuild::config::board_db_path(&svc.repo_root);
+                        anyhow::ensure!(db.exists(), "missing Board");
+                        let mut board = Board::open(&db)?;
+                        if board.get_setting(DISPLAY_TIMEZONE_KEY)?.is_none() {
+                            board.seed_setting(DISPLAY_TIMEZONE_KEY, &detect_host_zone())?;
+                        }
+                    } else {
                         svc.seed_display_timezone()?;
                         for warning in svc.layout.warnings() {
                             eprintln!("[ab ui] warning: {warning}");
