@@ -3049,9 +3049,11 @@ impl Supervisor {
             None
         };
 
-        let upgrades = board
-            .list_open_mechanical_upgrade_prs()
+        let upgrades = intake
+            .then(|| board.list_open_mechanical_upgrade_prs())
+            .transpose()
             .ok()
+            .flatten()
             .and_then(|rows| crate::runner::format_mechanical_upgrades(&rows));
         let restart_section = match (restart_section, upgrades) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),

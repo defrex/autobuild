@@ -549,11 +549,10 @@ impl Landing<'_> {
         Ok(Outcome::EscalateTier2)
     }
     fn complete(&mut self, p: &mut Pr, changed: bool) -> Result<Outcome> {
-        let n = Notice::Quiet(format!(
-            "Merged {}{}",
-            label(p),
-            if changed { " at a different head" } else { "" }
-        ));
+        if changed {
+            return self.escalate(p, "PR merged at an unexpected revision or destination");
+        }
+        let n = Notice::Quiet(format!("Merged {}", label(p)));
         if p.pm.is_some() {
             p.sync_status = Some("pending".into())
         }
@@ -617,7 +616,12 @@ impl Landing<'_> {
             "tracked PR identity mismatch"
         );
         if pr.merged || pr.state == PrState::Merged {
-            self.complete(p, pr.head_sha != p.head_sha)?;
+            self.complete(
+                p,
+                pr.head_sha != p.head_sha
+                    || pr.head_branch != p.branch
+                    || pr.base_branch != p.target_branch,
+            )?;
             return Ok(());
         }
         let status = got

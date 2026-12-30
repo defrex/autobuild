@@ -1868,6 +1868,16 @@ fn merge_approve_local_fallback_and_no_pr_child() {
 fn merge_complete_confirms_via_pr_get_or_force() {
     let (_tmp, root, state, _trace, _head) = forge_build_with_pr(&[]);
     let d = svc(&root, "director", None);
+    assert!(
+        board(&root)
+            .acquire_lease("merge:main", "other", 60)
+            .unwrap()
+    );
+    let busy = d.merge_complete("feat", false).unwrap_err();
+    assert!(format!("{busy:#}").contains("merge lock"));
+    board(&root)
+        .release_lease("merge:main", Some("other"))
+        .unwrap();
     let err = d.merge_complete("feat", false).unwrap_err();
     assert!(
         format!("{err:#}").contains("PR #42 is `open`, not merged"),
@@ -2130,6 +2140,14 @@ fn forge_supervised_config(root: &Path, extra: &[&str]) -> PathBuf {
     events
 }
 
+fn mark_queued_pr_merged(state: &Path) {
+    let mut data: Value = serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+    data["prs"]["42"]["merged"] = json!(true);
+    data["prs"]["42"]["state"] = json!("merged");
+    data["prs"]["42"]["merge_commit_sha"] = json!("f00df00df00d");
+    fs::write(state, data.to_string()).unwrap();
+}
+
 fn pr_merged_event(slug_branch: &str, sha: &str) -> Value {
     json!({"notify": "event.pr_merged", "params": {
         "branch": slug_branch, "target_branch": "main", "pr_number": 42,
@@ -2199,7 +2217,7 @@ fn event_pr_merged_auto_finalizes_idempotently() {
 /// F7.
 #[test]
 fn merge_approve_queued_then_event_pr_merged_finalizes() {
-    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    let (_tmp, root, state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
     let res = svc(&root, "director", None)
         .merge_approve_with("feat", &approve_opts(None, true, false))
         .unwrap();
@@ -2215,6 +2233,7 @@ fn merge_approve_queued_then_event_pr_merged_finalizes() {
             .is_none()
     );
 
+    mark_queued_pr_merged(&state);
     let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
     let _sup = RunningSupervisor::start(&root);
     append_jsonl(&events, &pr_merged_event("ab/feat", "f00df00df00d"));
@@ -2342,6 +2361,7 @@ fn queued_approval_context_survives_restart_into_journal() {
         drop(d);
 
         // "Restart": everything below opens fresh services / a fresh Supervisor.
+        mark_queued_pr_merged(&state);
         if via_event {
             let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
             let _sup = RunningSupervisor::start(&root);
@@ -2350,12 +2370,6 @@ fn queued_approval_context_survives_restart_into_journal() {
                 journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
             }));
         } else {
-            let mut data: Value =
-                serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
-            data["prs"]["42"]["merged"] = json!(true);
-            data["prs"]["42"]["state"] = json!("merged");
-            data["prs"]["42"]["merge_commit_sha"] = json!("f00df00df00d");
-            fs::write(&state, data.to_string()).unwrap();
             let out = svc(&root, "director", None)
                 .merge_complete("feat", false)
                 .unwrap();

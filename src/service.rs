@@ -5206,6 +5206,7 @@ impl Service {
             &change,
             &request,
             &ctx,
+            None,
         ) {
             Ok(crate::board::forge::Guarded::Done(o)) => o,
             Ok(crate::board::forge::Guarded::Fenced) => unreachable!("unguarded finalization"),
@@ -5420,7 +5421,6 @@ impl Service {
                 let gate = crate::finalize::CliGate;
                 let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
                 ctx.hooks = hooks;
-                drop(lease);
                 let out = crate::finalize::finalize_change(
                     board,
                     self.finalize_env(),
@@ -5428,6 +5428,7 @@ impl Service {
                     change,
                     &request,
                     &ctx,
+                    Some(lease),
                 );
 
                 let outcome = match out? {
@@ -5513,7 +5514,20 @@ impl Service {
             return self.merge_complete_response(out, was_incomplete);
         }
         crate::board::coordination::no_pending(board.conn(), &build.id)?;
+        let holder = format!("landing:{}:{}", build.id, uuid::Uuid::new_v4());
+        let target = change.target_lease(board.conn())?;
+        let lease =
+            LandingLease::take(&board, target.clone(), &holder, FORGE_MERGE_LEASE_TTL_SECS)?
+                .with_context(|| {
+                    format!("merge lock `{target}` is currently held by another merge in progress")
+                })?;
+        change.current(board.conn())?;
+        Self::refuse_held_turns(&board, &build)?;
+        if let Some(parent) = board.bound_parent(&change)? {
+            Self::refuse_held_turns(&board, &parent)?;
+        }
         change.check_destination(board.conn(), true)?;
+        let mut pr_number = build.pr_number;
         let shas = if force {
             crate::finalize::FinalizeShas {
                 merged_sha: None,
@@ -5551,10 +5565,10 @@ impl Service {
                 );
             }
             change.validate_pr(&pr)?;
+            pr_number = Some(i64::try_from(pr.number)?);
             crate::finalize::FinalizeShas::from_pr(&pr, build.head_sha.as_deref())
         };
         self.require_landing_authority(slug, "complete a merge")?;
-        let pr_number = build.pr_number;
         let request = crate::finalize::FinalizeRequest {
             source: FinalizeSource::MergeComplete,
             actor: self.actor.clone(),
@@ -5572,6 +5586,7 @@ impl Service {
             &change,
             &request,
             &ctx,
+            Some(lease),
         )?;
         let out = match out {
             crate::board::forge::Guarded::Done(o) => o,

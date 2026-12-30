@@ -767,6 +767,7 @@ fn merged_first_on_every_path() {
                 json!({"pr_number": 1, "head_sha": "h1", "method": "squash", "auto_merge": true}),
             );
             assert_eq!(r["status"], "already_merged", "{label}: {r}");
+            assert_eq!(r["head_sha"], if differing { "other" } else { "h1" });
             assert_eq!(r["merge_commit_sha"], "m-ext", "{label}");
             let diags = r["diagnostics"].as_array().unwrap();
             if differing {

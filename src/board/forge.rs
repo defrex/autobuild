@@ -377,7 +377,8 @@ impl Board {
                 params![c.id, new_url, new_number, next_state, next_head],
             )?;
         }
-        if head_changed
+        if obs.state == Some("closed")
+            || head_changed
             || link_changed
                 && !PrIdentity::of(&build).still_names(&PrIdentity {
                     url: new_url.clone(),
@@ -539,6 +540,7 @@ impl Board {
                AND (pr_state IS NULL OR pr_state != 'closed')",
             params![c.id],
         )?;
+        invalidate_queued_marker_tx(&tx, &c.id)?;
         if n > 0 {
             tx.execute(
                 "UPDATE builds SET updated_at=? WHERE id=?",
@@ -1489,6 +1491,8 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(board.single_change(&a.id).unwrap().landing_state, "active");
+        assert!(board.queued_merge_approval(&a.id).unwrap().is_none());
         let out = record(&mut board, &a, &req_a, "s2", &approval, &na);
         assert!(matches!(out, QueuedMergeOutcome::Recorded(_)), "{out:?}");
         assert_eq!(queued_notice_count(&board, "PR #5"), 6);

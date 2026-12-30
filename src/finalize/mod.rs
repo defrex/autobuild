@@ -401,7 +401,15 @@ pub fn finalize_merged_build(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
-    finalize_change(board, env, slug, &board.single_change(&build.id)?, req, ctx)
+    finalize_change(
+        board,
+        env,
+        slug,
+        &board.single_change(&build.id)?,
+        req,
+        ctx,
+        None,
+    )
 }
 pub(crate) fn finalize_change(
     board: &mut Board,
@@ -410,6 +418,7 @@ pub(crate) fn finalize_change(
     change: &crate::board::Change,
     req: &FinalizeRequest,
     ctx: &FinalizeCtx<'_>,
+    target_lease: Option<crate::board::changes::LandingLease>,
 ) -> Result<Guarded<FinalizeOutcome>> {
     change.check_root(env.repo_root)?;
     fire(ctx.hooks.as_ref(), FinalizePoint::BeforeCommit)?;
@@ -418,6 +427,8 @@ pub(crate) fn finalize_change(
         Guarded::Fenced => return Ok(Guarded::Fenced),
         Guarded::Done(o) => o,
     };
+    // Remote refresh and parent sync acquire their own target lease.
+    drop(target_lease);
     finish_after_commit(board, env, slug, ctx, outcome)
 }
 

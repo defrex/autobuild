@@ -547,6 +547,7 @@ fn route_pr_merged(
             return unmatched(ctx, "event.pr_merged", &ev.branch);
         };
         selected.validate_pr(&pr)?;
+        anyhow::ensure!(pr.merged, "cannot confirm merged PR for event without head");
         head = Some(pr.head_sha);
     }
     if (build.change_count > 1 || build.completion_mode == "explicit")

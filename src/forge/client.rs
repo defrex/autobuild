@@ -83,7 +83,6 @@ impl ForgeAdapterClient {
         })
     }
 
-    /// Session deadline: `initialize` plus the operation (`pr.get`, `pr.create`,
     /// A pre-existing landing can only inherit authority for the exact requested head.
     pub(crate) fn merge_checked(&self, params: &PrMergeParams) -> Result<PrMergeResult> {
         use ab_forge_protocol::PrMergeStatus;
@@ -115,6 +114,7 @@ impl ForgeAdapterClient {
         Ok(result)
     }
 
+    /// Session deadline: `initialize` plus the operation (`pr.get`, `pr.create`,
     /// `forge.validate`), or only
     /// `initialize` for `pr.merge`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
