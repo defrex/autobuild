@@ -329,16 +329,29 @@ runner = "cmd:{}"
 
 // --- R2: health-check trigger -------------------------------------------------------------------
 
+// Start the first interval after setup, regardless of how long the initial ticks took.
+fn start_interactive_health_checks(root: &Path) {
+    board(root)
+        .conn()
+        .execute(
+            "UPDATE channels SET created_at = ?1 WHERE id = 'general'",
+            [chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    fs::write(root.join(CONFIG_FILE), interactive_config(60)).unwrap();
+}
+
 #[test]
 fn health_check_enqueued_on_tick_when_due() {
-    let (_tmp, root, svc) = setup(&interactive_config(60));
+    let (_tmp, root, svc) = setup(&interactive_config(0));
     let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
     svc.build_start(&ticket.id, Some("work"), None).unwrap();
     let (mut sup, buffer) = supervisor(&root);
     wait_until_idle(&mut sup, 80);
 
-    // Fresh repo: not due yet (one interval after init).
+    start_interactive_health_checks(&root);
     sup.tick_once().unwrap();
+    assert_eq!(sup.config.director.health_check_interval_seconds, 60);
     assert!(health_wakes(&root, None).is_empty());
 
     // 1. An active build is work.
@@ -391,6 +404,25 @@ fn health_check_disabled_when_interval_zero() {
     assert_eq!(health_wakes(&root, Some("pending")).len(), 1);
 }
 
+fn assert_single_pending_health_wake(root: &Path, sup: &mut Supervisor) {
+    // Setup can span an interval. make_due completes any earlier wakes but retains them.
+    let mut expected = health_wakes(root, None);
+    assert!(expected.iter().all(|(_, status)| status == "done"));
+
+    sup.tick_once().unwrap();
+    let pending = health_wakes(root, Some("pending"));
+    assert_eq!(pending.len(), 1);
+    expected.extend(pending);
+    assert_eq!(health_wakes(root, None), expected);
+
+    // Cross the one-second interval with the same wake still pending.
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(300));
+        sup.tick_once().unwrap();
+        assert_eq!(health_wakes(root, None), expected);
+    }
+}
+
 #[test]
 fn pending_health_wake_does_not_multiply() {
     let (_tmp, root, svc) = setup(&interactive_config(1));
@@ -399,12 +431,7 @@ fn pending_health_wake_does_not_multiply() {
     let (mut sup, _logs) = supervisor(&root);
     wait_until_idle(&mut sup, 80);
     make_due(&root);
-    for _ in 0..5 {
-        sup.tick_once().unwrap();
-        thread::sleep(Duration::from_millis(300));
-    }
-    assert_eq!(health_wakes(&root, None).len(), 1);
-    assert_eq!(health_wakes(&root, Some("pending")).len(), 1);
+    assert_single_pending_health_wake(&root, &mut sup);
 }
 
 #[test]
@@ -437,12 +464,7 @@ runner = "sh:cat >/dev/null"
         .unwrap();
     make_due(&root);
     let turns_before = director_turns(&root);
-    for _ in 0..5 {
-        sup.tick_once().unwrap();
-        thread::sleep(Duration::from_millis(300));
-    }
-    assert_eq!(health_wakes(&root, None).len(), 1);
-    assert_eq!(health_wakes(&root, Some("pending")).len(), 1);
+    assert_single_pending_health_wake(&root, &mut sup);
     assert_eq!(
         director_turns(&root),
         turns_before,
@@ -463,7 +485,7 @@ fn run_supervisor_session(root: &Path, ticks: usize) {
 
 #[test]
 fn health_check_no_double_fire_across_restart() {
-    let (_tmp, root, svc) = setup(&interactive_config(60));
+    let (_tmp, root, svc) = setup(&interactive_config(0));
     let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
     svc.build_start(&ticket.id, Some("work"), None).unwrap();
     {
@@ -471,6 +493,7 @@ fn health_check_no_double_fire_across_restart() {
         wait_until_idle(&mut sup, 80);
     }
 
+    start_interactive_health_checks(&root);
     // Before the first fire: restarts do not reset the clock into "due".
     run_supervisor_session(&root, 2);
     run_supervisor_session(&root, 2);
@@ -499,13 +522,13 @@ fn health_check_no_double_fire_across_restart() {
 
 // --- R2: prompt -----------------------------------------------------------------------------------
 
-fn reactive_capture_config(capture_dir: &Path) -> String {
+fn reactive_capture_config(capture_dir: &Path, interval: u64) -> String {
     format!(
         r#"base_branch = "main-v2"
 
 [director]
 runner = "sh:cat > {}/director-$AB_TURN_ID.prompt.txt"
-health_check_interval_seconds = 60
+health_check_interval_seconds = {interval}
 
 [runtime]
 max_concurrent_turns = 3
@@ -535,7 +558,7 @@ fn captured_prompts(dir: &Path) -> Vec<String> {
 #[test]
 fn reactive_director_health_check_prompt_contains_section() {
     let capture = TempDir::new().unwrap();
-    let (_tmp, root, svc) = setup(&reactive_capture_config(capture.path()));
+    let (_tmp, root, svc) = setup(&reactive_capture_config(capture.path(), 0));
     let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
     svc.build_start(&ticket.id, Some("work"), None).unwrap();
     let queued = svc
@@ -545,6 +568,11 @@ fn reactive_director_health_check_prompt_contains_section() {
     wait_until_idle(&mut sup, 80);
     let before = captured_prompts(capture.path()).len();
 
+    fs::write(
+        root.join(CONFIG_FILE),
+        reactive_capture_config(capture.path(), 60),
+    )
+    .unwrap();
     make_due(&root);
     // The wake is enqueued and dispatched in the same tick.
     assert_eq!(sup.tick_once().unwrap(), 1);
@@ -573,7 +601,7 @@ fn reactive_director_health_check_prompt_contains_section() {
 #[test]
 fn mixed_health_check_and_user_wake_keep_both_triggers() {
     let capture = TempDir::new().unwrap();
-    let (_tmp, root, svc) = setup(&reactive_capture_config(capture.path()));
+    let (_tmp, root, svc) = setup(&reactive_capture_config(capture.path(), 0));
     let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
     svc.build_start(&ticket.id, Some("work"), None).unwrap();
     let (mut sup, _logs) = supervisor(&root);
@@ -669,11 +697,13 @@ fn inbox_and_wait_show_and_ack_messageless_health_wake() {
 /// stay pending until the external agent acks them, and never block the health check.
 #[test]
 fn external_agent_wakes_are_never_dispatched() {
-    let config = r#"base_branch = "main-v2"
+    let config = |interval: u64| {
+        format!(
+            r#"base_branch = "main-v2"
 
 [director]
 mode = "reactive"
-health_check_interval_seconds = 60
+health_check_interval_seconds = {interval}
 
 [runtime]
 poll_interval_ms = 50
@@ -681,8 +711,10 @@ turn_timeout_seconds = 60
 
 [roles.default]
 runner = "sh:cat >/dev/null"
-"#;
-    let (_tmp, root, svc) = setup(config);
+"#
+        )
+    };
+    let (_tmp, root, svc) = setup(&config(0));
     let ticket = svc.ticket_create("Work", "Spec", "ready", None).unwrap();
     svc.build_start(&ticket.id, Some("work"), None).unwrap();
     let (mut sup, buffer) = supervisor(&root);
@@ -719,6 +751,7 @@ runner = "sh:cat >/dev/null"
     );
 
     // The health check is still enqueued when due despite the pending external wakes.
+    fs::write(root.join(CONFIG_FILE), config(60)).unwrap();
     make_due(&root);
     sup.tick_once().unwrap();
     assert_eq!(health_wakes(&root, None).len(), 1);
