@@ -495,6 +495,7 @@ impl RuntimeContext {
                         &turn,
                         &home,
                         Some(&slug),
+                        crate::board::specialists::Phase::Running,
                     )?;
                     let expected=db.query_row(
                         "SELECT j.change_id,c.repository_id,c.branch,c.target_branch
@@ -558,6 +559,7 @@ impl RuntimeContext {
                         &turn,
                         &home,
                         Some(&slug),
+                        crate::board::specialists::Phase::Running,
                     )?;
                     ensure!(inside, "conflicting Lead home or checkout binding");
                     // The pinned launch home stays fixed while the change count can

@@ -1562,7 +1562,13 @@ impl Board {
             {
                 return Ok(Err(LaunchRefusal::RunnerChanged));
             }
-            if super::specialists::check_pins(&tx, &job.instance_id).is_err() {
+            if super::specialists::check_pins(
+                &tx,
+                &job.instance_id,
+                super::specialists::Phase::Launch,
+            )
+            .is_err()
+            {
                 return Ok(Err(LaunchRefusal::TargetUnavailable));
             }
             if job.write_access {

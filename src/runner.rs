@@ -859,6 +859,7 @@ fn run_turn_process<W: Write + Send + 'static>(
             &req.turn_id,
             &req.workdir,
             req.build_slug.as_deref(),
+            crate::board::specialists::Phase::Launch,
         )
         .context(HomeUnavailable)?;
         if let Some(job) =

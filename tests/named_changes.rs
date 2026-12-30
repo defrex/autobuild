@@ -498,17 +498,76 @@ fn upgrade_pins_existing_lineage_without_retargeting_after_addition() -> anyhow:
         None,
     )?;
     board.add_change(&build.id, change("web", &web))?;
-    board.conn().execute_batch(
-        "DROP TRIGGER instance_job; DROP TRIGGER instance_job_fixed;
- DROP TRIGGER specialist_migration_fence;
- DROP TABLE specialist_targets;
- DELETE FROM instance_home_pins WHERE instance_id LIKE 'tester:%';
- ALTER TABLE specialist_jobs DROP COLUMN change_id;
- ALTER TABLE specialist_jobs DROP COLUMN launch_home;
- DROP INDEX wake_specialist; ALTER TABLE wakes DROP COLUMN specialist_job_id;",
+    let past = checkout(&root.join("past"));
+    let finished =
+        board.create_build_with_changes(coord("past", root), &[change("past", &past)])?;
+    let history = board.enqueue_specialist_job(&finished.id, "coder", None, "old", true, false)?;
+    board.conn().execute(
+        "UPDATE specialist_jobs SET status='interrupted' WHERE id=?",
+        [&history.id],
     )?;
+    board.conn().execute(
+        "UPDATE builds SET status='aborted' WHERE id=?",
+        [&finished.id],
+    )?;
+    std::fs::remove_dir_all(&past.main_root)?;
+
+    // Keep an existing home pin alongside the unpinned tester lineage.
+    let existing =
+        board.enqueue_specialist_job(&build.id, "planner", None, "plan", false, false)?;
+    board
+        .conn()
+        .execute_batch(include_str!("fixtures/specialists_v4.sql"))?;
+    for trigger in ["instance_job", "instance_job_turn"] {
+        assert!(
+            board
+                .conn()
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?")?
+                .exists([trigger])?
+        );
+    }
     drop(board);
-    let board = Board::open_and_init(&path)?;
+    let mut board = Board::open_and_init(&path)?;
+    assert!(board.job_target(&history.id)?.resource.is_none());
+    assert!(
+        board
+            .conn()
+            .prepare("SELECT 1 FROM instance_home_pins WHERE instance_id=?")?
+            .exists([existing.instance_id])?
+    );
+    let writer = board.enqueue_selected(
+        &build.id,
+        "coder",
+        None,
+        "edit",
+        true,
+        false,
+        None,
+        false,
+        None,
+        autobuild::board::specialists::Selection {
+            name: Some("web"),
+            dir: Some(root),
+            ..Default::default()
+        },
+    )?;
+    let target = board.job_target(&writer.id)?;
+    assert_eq!(target.change.unwrap().name, "web");
+    assert_eq!(Path::new(&target.instance.home), root);
+    let err = board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET turn_id='wrong' WHERE id=?",
+            [&writer.id],
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("mismatched specialist turn"),
+        "{err}"
+    );
+    board
+        .conn()
+        .execute_batch(include_str!("../src/board/instances.sql"))?;
     for id in [&first.id, &next.id] {
         let target = board.job_target(id)?;
         assert_eq!(target.change.unwrap().name, "api");

@@ -3066,13 +3066,13 @@ fn physical_writer_survives_expiry_replacement_and_hold() -> Result<()> {
         [&job.id],
     )?;
     assert!(!f.board.acquire_lease(&key, "foreign", 60)?);
-    let attempt = |f: &mut Fixture| {
+    let launch = |f: &mut Fixture, contender: &SpecialistJob, actor: &str| {
         f.board.launch_turn(&LaunchSpec {
             capture: None,
             review_turns_interval: 0,
             turn_id: "second",
-            actor: "coder:alpha",
-            build_id: Some(&f.build_id),
+            actor,
+            build_id: Some(&contender.build_id),
             runner: "claude",
             model: None,
             transcript_path: "test",
@@ -3084,24 +3084,57 @@ fn physical_writer_survives_expiry_replacement_and_hold() -> Result<()> {
             prompt_delivery: None,
             claimed_wake_ids: &[],
             specialist: Some(SpecialistLaunch {
-                job_id: &other.id,
+                job_id: &contender.id,
                 write_lease: None,
             }),
             resume: None,
         })
     };
+    let attempt = |f: &mut Fixture| launch(f, &other, "coder:alpha");
     assert!(matches!(
         attempt(&mut f)?,
         Err(LaunchRefusal::WriteLeaseBusy)
     ));
     std::fs::rename(&path, path.with_extension("original"))?;
     std::fs::create_dir(&path)?;
+    // A move changes the registered path without changing the Unix resource.
+    // The second Build has neither alpha's slug lease nor its Build hold.
+    #[cfg(unix)]
+    let beta = {
+        let moved = path.with_extension("original");
+        let build = f.board.create_build(
+            "beta",
+            None,
+            "main",
+            "ab/beta",
+            moved.to_str().unwrap(),
+            None,
+            2,
+        )?;
+        let contender = f
+            .board
+            .enqueue_specialist_job(&build.id, "coder", None, "peer", true, false)?;
+        assert_eq!(
+            f.board.job_target(&contender.id)?.resource.as_ref(),
+            Some(&key)
+        );
+        assert!(matches!(
+            launch(&mut f, &contender, "coder:beta")?,
+            Err(LaunchRefusal::WriteLeaseBusy)
+        ));
+        contender
+    };
     f.board.place_hold("first", "unknown", GUARD)?;
     assert_eq!(
         f.board.get_active_lease(&key)?.unwrap().holder,
         "orphan-hold:first"
     );
     assert!(matches!(attempt(&mut f)?, Err(LaunchRefusal::Held(_))));
+    #[cfg(unix)]
+    assert!(matches!(
+        launch(&mut f, &beta, "coder:beta")?,
+        Err(LaunchRefusal::WriteLeaseBusy)
+    ));
     complete(&mut f, "first", TurnOutcome::Succeeded, None);
     assert!(f.board.get_active_lease(&key)?.is_none());
     assert!(matches!(

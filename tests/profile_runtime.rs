@@ -2106,7 +2106,7 @@ test "$(cat AGENTS.md)" = "$AB_REPO"
 test "$(git branch --show-current)" = "$AB_BUILD_BRANCH"
 test "$AB_TARGET_BRANCH" = main
 if AB_CHANGE_ID=wrong ab msg post "$AB_BUILD" forged; then exit 2; fi
-if test "$AB_REPO" = api; then ab msg post "$AB_BUILD" '@lead progress'; fi
+if test "$AB_REPO" = api; then git switch --detach; ab msg post "$AB_BUILD" '@lead progress'; fi
 touch "$s/$AB_REPO.started"
 while ! test -e "$s/$AB_REPO.release"; do sleep .05; done
 "#,
@@ -2280,4 +2280,85 @@ touch "$s/resumed"
         ),
         1
     );
+}
+
+#[test]
+fn linked_writers_overlap_but_forced_duplicate_waits_through_detached_head() {
+    let (tmp, b) = shop_with_coders(3);
+    let root = tmp.path();
+    let state = root.join("state");
+    let mut db = autobuild::board::Board::open(&state.join("board.db")).unwrap();
+    db.conn()
+        .execute("UPDATE wakes SET status='done'", [])
+        .unwrap();
+    let build = db.get_build_by_slug(&b).unwrap().unwrap();
+    for name in ["one", "two"] {
+        ok(profile(root)
+            .env("XDG_STATE_HOME", root.join("xdg"))
+            .args(["--repo", "api", "worktree", "create", name, "--build", &b]));
+    }
+    for name in ["one", "two"] {
+        ok(profile(root).args([
+            "spawn", "coder", "--build", &b, "--change", name, "--prompt", "edit",
+        ]));
+    }
+    ok(profile(root).args([
+        "spawn", "coder", "--build", &b, "--change", "one", "--force", "--prompt", "again",
+    ]));
+    let one = db.get_change(&build.id, "one").unwrap().unwrap();
+    let two = db.get_change(&build.id, "two").unwrap().unwrap();
+    assert_eq!(one.repository_id, two.repository_id);
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+if test "$AB_ROLE" != coder; then exit 0; fi
+s=$AB_BOARD_STATE
+if ! mkdir "$s/$AB_CHANGE_ID"; then
+    test -f "$s/release"
+    touch "$s/duplicate"
+    exit 0
+fi
+while ! test -f "$s/release"; do sleep .05; done
+"#,
+    )
+    .unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| state.join(&one.id).exists() && state.join(&two.id).exists());
+    assert_eq!(count(root, "SELECT turns_used FROM builds"), 2);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs WHERE status='queued'"
+        ),
+        1
+    );
+    let path = Path::new(&one.worktree_path);
+    fixture_git(path, &["switch", "--detach"]);
+    db.refresh_homes().unwrap();
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs JOIN instance_home_pins USING(instance_id) WHERE status='queued' AND hold LIKE '%branch changed%'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs JOIN instance_home_pins USING(instance_id) WHERE status='running' AND hold IS NOT NULL"
+        ),
+        0
+    );
+    fixture_git(path, &["switch", &one.branch]);
+    fs::write(state.join("release"), "").unwrap();
+    up.wait(|_| {
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs WHERE status='completed'",
+        ) == 3
+    });
+    assert!(state.join("duplicate").exists());
+    up.stop();
 }

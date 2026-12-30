@@ -4,7 +4,7 @@ Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-c
 
 ### Concurrent Build specialists
 
-Both dispatchers launch queued jobs within the shared assignment cap. Every admitted job consumes one turn from its Build budget in the launch transaction. A refusal consumes none. Check both directory pins, Git registration, checkout and branch before launch and again before exec. Hold affected jobs on drift. Skip finished specialists during home scans.
+Both dispatchers launch queued jobs within the shared assignment cap. Every admitted job consumes one turn from its Build budget in the launch transaction. A refusal consumes none. Check both directory pins, Git registration, checkout and branch before launch and again before exec. Hold queued jobs on branch drift. During execution, continue checking directory pins and Git registration and checkout identity, allowing temporary branch changes and detached HEAD during a rebase. Skip finished specialists during home scans.
 
 A selected job carries `AB_CHANGE_ID`, `AB_BUILD_BRANCH` and `AB_TARGET_BRANCH`. Use `AB_INSTANCE_ID` and `AB_TURN_ID` to check the live binding. Omit the repository pair when the launch home is outside the selected repository. Fresh and resumed prompts identify the job, assignment, worktree and target.
 

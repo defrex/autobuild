@@ -18,7 +18,8 @@ WHEN NEW.lifecycle='retired' AND NEW.kind!='chat' BEGIN
  WHERE target_instance_id=NEW.id AND status='pending';
  UPDATE timers SET status='cancelled' WHERE target_instance_id=NEW.id AND status='pending';
 END;
-CREATE TRIGGER IF NOT EXISTS instance_job AFTER INSERT ON specialist_jobs BEGIN
+DROP TRIGGER IF EXISTS instance_job;
+CREATE TRIGGER instance_job AFTER INSERT ON specialist_jobs BEGIN
  INSERT INTO instances(id,kind,role,address,home,lifecycle,build_id,assignment_id)
  SELECT NEW.role||':'||NEW.id,'specialist',NEW.role,NEW.role||':'||NEW.id,NULLIF(coalesce(NEW.launch_home,(SELECT worktree_path FROM changes WHERE id=NEW.change_id),i.home),''),
  'active',b.id,NEW.id FROM build_compat b JOIN instances i ON i.id=b.lead_instance_id WHERE b.id=NEW.build_id AND NEW.retry_of_job_id IS NULL;
@@ -40,12 +41,14 @@ CREATE TRIGGER IF NOT EXISTS instance_job AFTER INSERT ON specialist_jobs BEGIN
  (NEW.write_access AND (SELECT change_id FROM specialist_jobs WHERE id=NEW.id) IS NULL) OR (NEW.change_id IS NOT NULL AND NOT EXISTS(
  SELECT 1 FROM changes WHERE id=NEW.change_id AND build_id=NEW.build_id));
 END;
+DROP TRIGGER IF EXISTS instance_job_fixed;
 CREATE TRIGGER instance_job_fixed BEFORE UPDATE ON specialist_jobs WHEN
  OLD.instance_id IS NOT NULL AND (NEW.instance_id IS NOT OLD.instance_id OR NEW.change_id IS NOT OLD.change_id
  OR NEW.build_id!=OLD.build_id OR NEW.role!=OLD.role OR NEW.write_access!=OLD.write_access
  OR NEW.retry_of_job_id IS NOT OLD.retry_of_job_id OR NEW.launch_home IS NOT OLD.launch_home)
 BEGIN SELECT RAISE(ABORT,'cannot rebind specialist'); END;
-CREATE TRIGGER IF NOT EXISTS instance_job_turn AFTER UPDATE OF turn_id ON specialist_jobs
+DROP TRIGGER IF EXISTS instance_job_turn;
+CREATE TRIGGER instance_job_turn AFTER UPDATE OF turn_id ON specialist_jobs
 WHEN NEW.turn_id IS NOT NULL BEGIN
  UPDATE turn_runs SET instance_id=NEW.instance_id
  WHERE id=NEW.turn_id AND instance_id IS NULL AND build_id=NEW.build_id
@@ -85,5 +88,6 @@ CREATE TRIGGER IF NOT EXISTS owner_update BEFORE UPDATE ON builds
 WHEN NEW.project_lead_instance_id IS NULL OR NEW.project_lead_instance_id IS NOT OLD.project_lead_instance_id BEGIN
  SELECT RAISE(ABORT,'immutable Project Lead');
 END;
+DROP TRIGGER IF EXISTS instance_target_fixed;
 CREATE TRIGGER instance_target_fixed BEFORE UPDATE ON specialist_targets
 BEGIN SELECT RAISE(ABORT,'cannot rebind specialist target'); END;

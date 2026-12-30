@@ -387,6 +387,7 @@ fn lead_rechecks_home_between_claim_and_spawn() -> Result<()> {
         launch.turn_id,
         &home,
         Some("research"),
+        crate::board::specialists::Phase::Running,
     )?;
     fs::rename(&home, dir.path().join("old"))?;
     fs::create_dir(&home)?;

@@ -330,7 +330,7 @@ impl TicketWatchWorker {
 /// spurious refusal (a sibling thread's fork-to-exec window, see `worktree_lock`) costs one tick.
 const ADMISSION_LOCK_GRACE: Duration = Duration::ZERO;
 
-/// T-76: Supervisor admission escalates a worktree-lock refusal only if the same build was already
+/// T-76: Supervisor admission escalates a worktree-lock refusal only if the same resource was already
 /// refused in an EARLIER tick, with no successful acquisition since. A single short fork-to-exec
 /// window normally overlaps one tick, so it no longer yields a stale-lock notice by itself. This is
 /// a mitigation, not a guarantee: a child descheduled between fork and exec for longer than a tick
@@ -339,37 +339,37 @@ const ADMISSION_LOCK_GRACE: Duration = Duration::ZERO;
 #[cfg_attr(not(unix), allow(dead_code))] // only Unix admission takes the lock
 struct LockRefusalStrikes {
     tick: u64,
-    /// Build key → tick of the first refusal of the current streak.
+    /// Writer resource → tick of the first refusal of the current streak.
     first_refused: HashMap<String, u64>,
 }
 
 impl LockRefusalStrikes {
-    /// Start of the admission loop: advances the tick and drops entries whose build has no queued
+    /// Start of the admission loop: advances the tick and drops entries whose resource has no queued
     /// write job in this tick's snapshot (a streak needs a continuously queued writer).
-    fn begin_tick<'a>(&mut self, queued_write_builds: impl IntoIterator<Item = &'a str>) {
+    fn begin_tick<'a>(&mut self, queued_resources: impl IntoIterator<Item = &'a str>) {
         self.tick += 1;
         if self.first_refused.is_empty() {
             return;
         }
-        let live: HashSet<&str> = queued_write_builds.into_iter().collect();
+        let live: HashSet<&str> = queued_resources.into_iter().collect();
         self.first_refused.retain(|k, _| live.contains(k.as_str()));
     }
 
     /// Records a refusal. `true` (escalation allowed) only if the streak began in an earlier tick;
     /// same-tick repeats never authorize escalation.
-    fn refused(&mut self, build_key: &str) -> bool {
-        match self.first_refused.get(build_key) {
+    fn refused(&mut self, resource: &str) -> bool {
+        match self.first_refused.get(resource) {
             Some(&first) => first < self.tick,
             None => {
-                self.first_refused.insert(build_key.to_string(), self.tick);
+                self.first_refused.insert(resource.to_string(), self.tick);
                 false
             }
         }
     }
 
     /// A successful `flock` resets the streak.
-    fn acquired(&mut self, build_key: &str) {
-        self.first_refused.remove(build_key);
+    fn acquired(&mut self, resource: &str) {
+        self.first_refused.remove(resource);
     }
 }
 
@@ -1935,16 +1935,21 @@ impl Supervisor {
         let db_path = self.db.clone();
         // 2. Queued specialist jobs
         let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
-        let targets = queued_jobs
-            .iter()
-            .map(|j| board.job_target(&j.id))
+        let assignments = queued_jobs
+            .into_iter()
+            .map(|j| {
+                let target = board.job_target(&j.id)?;
+                let key = target.write_lease_key();
+                Ok((j, target, key))
+            })
             .collect::<Result<Vec<_>>>()?;
         self.lock_strikes.begin_tick(
-            targets
+            assignments
                 .iter()
-                .map(|t| t.resource.as_deref().unwrap_or(&t.build.id)),
+                .filter(|(job, _, _)| job.write_access)
+                .map(|(_, _, key)| key.as_str()),
         );
-        'jobs: for (job, target) in queued_jobs.into_iter().zip(targets) {
+        'jobs: for (job, target, write_lease_key) in assignments {
             if self.is_fenced()
                 || self.active_specialist_count() >= self.config.runtime.max_concurrent_turns
             {
@@ -1977,14 +1982,16 @@ impl Supervisor {
                 continue;
             }
 
-            if crate::board::specialists::check_pins(board.conn(), &job.instance_id).is_err() {
+            if crate::board::specialists::check_pins(
+                board.conn(),
+                &job.instance_id,
+                crate::board::specialists::Phase::Launch,
+            )
+            .is_err()
+            {
                 board.refresh_homes()?;
                 continue;
             }
-            let write_lease_key = target
-                .resource
-                .clone()
-                .unwrap_or_else(|| format!("worktree-write:{}", build.slug));
             let Some(ch_id) = board.channel_for_build(&build.id)? else {
                 self.abandon_specialist_launch(
                     board,

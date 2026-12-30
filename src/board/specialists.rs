@@ -13,6 +13,14 @@ pub struct JobTarget {
     pub(crate) home: Option<Pin>,
 }
 
+impl JobTarget {
+    pub(crate) fn write_lease_key(&self) -> String {
+        self.resource
+            .clone()
+            .unwrap_or_else(|| format!("worktree-write:{}", self.build.slug))
+    }
+}
+
 impl Board {
     pub(crate) fn latest_selected_job(
         &self,
@@ -105,7 +113,9 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             "SELECT DISTINCT j.instance_id,i.home,j.change_id,c.worktree_path
          FROM specialist_jobs j JOIN instances i ON i.id=j.instance_id
          LEFT JOIN changes c ON c.id=j.change_id
-         WHERE j.status IN ('queued','running','interrupted')",
+         JOIN builds b ON b.id=j.build_id
+         WHERE j.status IN ('queued','running') OR
+            (j.status='interrupted' AND b.status NOT IN ('merged','aborted'))",
         )?
         .query_map([], |r| {
             Ok((
@@ -118,8 +128,14 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, home, change, path) in rows {
         if let Ok(pin) = Pin::resolve(Path::new(&home)) {
-            pin.insert(db, &id)?;
-            if let (Some(c), Some(path)) = (change, path) {
+            if Pin::read(db, &id)?.is_none() {
+                pin.insert(db, &id)?;
+            }
+            if let (Some(c), Some(path)) = (change, path)
+                && !db
+                    .prepare("SELECT 1 FROM specialist_targets WHERE instance_id=?")?
+                    .exists([&id])?
+            {
                 pin_target(db, &id, &c, &Pin::resolve(Path::new(&path))?)?;
             }
         }
@@ -146,7 +162,13 @@ pub(super) fn pin_target(db: &Connection, id: &str, change: &str, pin: &Pin) -> 
     Ok(())
 }
 
-pub(crate) fn check_target(db: &Connection, id: &str) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Launch,
+    Running,
+}
+
+pub(crate) fn check_target(db: &Connection, id: &str, phase: Phase) -> Result<()> {
     let Some((json, c)) = db
         .query_row(
             "SELECT s.pin,c.* FROM specialist_targets s JOIN changes c ON s.change_id=c.id
@@ -173,7 +195,7 @@ pub(crate) fn check_target(db: &Connection, id: &str) -> Result<()> {
         ensure!(
             repo.main_root == Path::new(&c.checkout_path)
                 && repo.common_dir == Path::new(&c.repository_id)
-                && crate::git::current_branch(path)? == c.branch,
+                && (phase == Phase::Running || crate::git::current_branch(path)? == c.branch),
             "checkout or branch changed for {}",
             c.name
         );
@@ -205,12 +227,12 @@ pub(crate) fn select(db: &Connection, build: &str, name: Option<&str>) -> Result
     Ok(db.query_row("SELECT * FROM changes WHERE build_id=?1 AND (SELECT count(*) FROM changes WHERE build_id=?1)=1",[build],changes::row).optional()?)
 }
 
-pub(crate) fn check_pins(db: &Connection, id: &str) -> Result<()> {
+pub(crate) fn check_pins(db: &Connection, id: &str, phase: Phase) -> Result<()> {
     if super::read_identity(db)?.is_some() {
         ensure!(Pin::read(db,id)?.is_some() && !db.prepare("SELECT 1 FROM specialist_jobs j WHERE instance_id=? AND change_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM specialist_targets s WHERE s.instance_id=j.instance_id AND s.change_id=j.change_id)")?.exists([id])?,"missing specialist pin");
     }
     super::assignments::check_home(db, id)?;
-    check_target(db, id)
+    check_target(db, id, phase)
 }
 
 pub(super) fn writer_keys(db: &Connection, job: &str, slug: &str) -> Result<Vec<String>> {
