@@ -3146,6 +3146,8 @@ mod tests {
         "toml-live",
         "toml-assignments",
         "sh-assignments",
+        "sh-inspection",
+        "sh-agents",
         "toml-trackers",
         "toml-shop",
         "toml-shop-binding",
@@ -3451,7 +3453,16 @@ mod tests {
         let valid = guide_ab_invocations("sh");
         let assignment_commands = guide_ab_invocations("sh-assignments");
         assert_eq!(assignment_commands.len(), 8);
-        for (rel, line, words) in valid.iter().chain(&assignment_commands) {
+        let inspection = guide_ab_invocations("sh-inspection");
+        let agents = guide_ab_invocations("sh-agents");
+        assert_eq!(inspection.len(), 3);
+        assert_eq!(agents.len(), 2);
+        for (rel, line, words) in valid
+            .iter()
+            .chain(&assignment_commands)
+            .chain(&inspection)
+            .chain(&agents)
+        {
             if let Err(err) = crate::cli::Cli::try_parse_from(words) {
                 panic!("{rel}: `{line}` does not parse ({words:?}):\n{err}");
             }

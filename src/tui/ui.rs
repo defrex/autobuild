@@ -4404,8 +4404,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         "↑/↓ PgUp/PgDn: scroll  Enter/Esc: close"
     } else if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
+    } else if app.tabs_focused
+        && (app.inspection.profile || app.builds.iter().any(|b| b.change_count > 1))
+    {
+        "←/→: switch tab  I: inspect  A: agents  Tab/Enter: focus pane  1-2: jump  q: quit"
     } else if app.tabs_focused {
-        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit  I: inspect  A: agents"
+        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
     } else if app.agents_pane_focused() {
         // Checked before the receipt hints: the Agents pane keeps its own keys.
         "↑/↓: zoom  ←/→: scroll  click: open channel  i: message  Tab: channels  Esc: tabs  q: quit"
