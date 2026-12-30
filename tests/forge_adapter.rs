@@ -4473,18 +4473,18 @@ fn merge_approve_succeeds_when_pr_merge_outlasts_default_timeout() {
 #[test]
 fn merge_approve_pr_merge_timeout_says_may_have_landed_and_stays_recoverable() {
     let (_tmp, root, _state, trace, _head) =
-        forge_build_with_pr(&["--merge-respond-delay-ms", "20000"]);
+        forge_build_with_pr(&["--merge-respond-delay-ms", "60000"]);
     let before = board(&root).get_build_by_slug("feat").unwrap().unwrap();
     let started = Instant::now();
     let err = svc(&root, "director", None)
-        .with_forge_rpc_timeouts(Duration::from_secs(5), Duration::from_secs(1))
+        .with_forge_rpc_timeouts(Duration::from_secs(30), Duration::from_secs(1))
         .merge_approve_with("feat", &approve_opts(None, false, false))
         .unwrap_err();
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    // The 30s session budget starts after git preflight and process spawn. Allow for
+    // both under load, but catch a 1s merge timeout that slips to the session deadline
+    // or waits for the fake's 60s reply.
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(25), "{elapsed:?}");
     let text = format!("{err:#}");
     for needle in [
         "may have landed",
@@ -4493,6 +4493,7 @@ fn merge_approve_pr_merge_timeout_says_may_have_landed_and_stays_recoverable() {
         "event.pr_merged",
         "This attempt did not finalize",
         "timed out waiting for forge adapter",
+        "response to `pr.merge`",
     ] {
         assert!(text.contains(needle), "missing {needle:?}: {text}");
     }
