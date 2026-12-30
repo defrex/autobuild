@@ -3108,6 +3108,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn guide_live_profile_commands_include_inspection_and_ui() {
+        let cli = guide_text("references/cli.md");
+        let (_, live) = cli.split_once("## Live profile commands").unwrap();
+        let live = live.split("\n## ").next().unwrap();
+        let (supported, rest) = live.split_once("Profiles exclude").unwrap();
+        let exclusions = rest.split('.').next().unwrap();
+        for command in ["build list", "build show", "agent list", "agent show"] {
+            assert!(supported.contains(command), "missing {command}");
+            assert!(!exclusions.contains(command), "{command} excluded");
+        }
+        assert!(supported.contains("ab --profile PATH ui"));
+        assert!(!exclusions.contains("`ui`"));
+    }
+
     /// Fenced code blocks in `text` as `(info string, body)`.
     fn fenced_blocks(text: &str) -> Vec<(String, String)> {
         let mut blocks = Vec::new();

@@ -403,7 +403,11 @@ Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows cand
 
 ## Live profile commands
 
-Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket`, `restart`, `worktree`, `verify`, `merge`, `build start`, `build complete`, `build abort`, PR-only `build update`, `spawn`, `terminate`, `dm`, `timer` and `role resume`. Use [Shared Shop](cookbook.md#shared-shop) for a complete command sequence. Profiles exclude `build show`, general Build updates, `msg pin-summary`, `briefing`, `ui`, `runner`, `skills` and `tail`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
+Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket`, `restart`, `worktree`, `verify`, `merge`, `build start`, `build complete`, `build abort`, PR-only `build update`, `spawn`, `terminate`, `dm`, `timer` and `role resume`. Use [Shared Shop](cookbook.md#shared-shop) for a complete command sequence.
+
+Inspect Builds and agents with `build list [--all]`, `build show [SLUG]`, `agent list [--all]` and `agent show ADDRESS`. All four accept `--json`. Profile supervision is headless. Only the user can open Mission Control separately with `ab --profile PATH ui` on an existing Board.
+
+Profiles exclude general Build updates, `msg pin-summary`, `briefing`, `runner`, `skills` and `tail`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
 
 For standalone work use `ab --profile PATH spawn ROLE --dir DIR [--name QUALIFIER] --prompt TEXT --reply-to CHANNEL [--thread ID]`. Supply a shared channel. Keep the returned address for follow-ups. The user or original creator with spawn permission can run `ab --profile PATH terminate ADDRESS`. The address stays reserved. Build spawn accepts a launch directory independently of the selected change. Reserve name and reply destination flags for standalone assignments.
 
