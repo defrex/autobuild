@@ -972,6 +972,7 @@ impl App {
             }
             UpdateJobResult::SyncPending(details) => {
                 self.close_update_modal();
+                self.update_jobs.details.remove(&target);
                 self.set_notice(
                     format!(
                         "Upgrade merged. Dependency sync pending. {}",

@@ -861,6 +861,50 @@ fn already_open_42() -> UpdateJobResult {
 // ---- 11. applying results ---------------------------------------------------------------------
 
 #[test]
+fn sync_pending_clears_failed_upgrade_on_reopen() {
+    let mut app = available_app();
+    let id = start_upgrade(&mut app);
+    app.apply_update_job_result(UpdateJobDone {
+        id,
+        result: UpdateJobResult::UpgradeFailed("first attempt broke".into()),
+    });
+    let (_, frame) = render(&mut app, 120, 40);
+    assert!(frame.contains("Upgrade failed"), "{frame}");
+    assert!(frame.contains("first attempt broke"));
+    assert!(frame.contains("[Retry]"));
+    let other = app.update_jobs.details["9.9.9"].clone();
+    app.update_jobs.details.insert("9.9.8".into(), other);
+
+    let AppAction::RunUpgrade { job_id, update, .. } = key(&mut app, "Enter") else {
+        panic!("expected an upgrade retry");
+    };
+    assert_eq!(update.version, "9.9.9");
+    assert_ne!(job_id, id);
+    let refresh = app.apply_update_job_result(UpdateJobDone {
+        id: job_id,
+        result: UpdateJobResult::SyncPending("waiting".into()),
+    });
+    assert!(refresh);
+    assert!(app.update_modal.is_none());
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Upgrade merged. Dependency sync pending. waiting")
+    );
+    assert!(!app.status_notice_warn);
+
+    // Reopen before the requested refresh updates the available version.
+    key(&mut app, "u");
+    let (_, frame) = render(&mut app, 120, 40);
+    assert!(frame.contains("[Upgrade]"), "{frame}");
+    assert!(!frame.contains("Upgrade failed"));
+    assert!(!frame.contains("first attempt broke"));
+    assert!(!frame.contains("[Retry]"));
+    assert!(app.update_modal.as_ref().unwrap().details.is_none());
+    assert!(!app.update_jobs.details.contains_key("9.9.9"));
+    assert!(app.update_jobs.details.contains_key("9.9.8"));
+}
+
+#[test]
 fn filed_closes_modal_and_switches_badge_to_upgrading() {
     let mut app = available_app();
     let job = start_upgrade(&mut app);
