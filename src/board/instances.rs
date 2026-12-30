@@ -385,7 +385,7 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
          WHERE t.name='instance_chat'
             OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
                (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
-                AND g.tbl_name=t.name AND g.sql LIKE '%ab_change_writer_v4()%')!=3)",
+                AND g.tbl_name=t.name AND g.name GLOB 'guard_*' AND g.sql LIKE '%ab_change_writer_v4()%')!=3)",
         )?
         .exists([])?;
     if missing {
