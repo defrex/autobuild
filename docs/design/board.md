@@ -1,6 +1,8 @@
 # Design: Durable Local Board
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. The Board records stable identities independently of display names. Build-level Git fields describe the compatibility view of a sole change.
+
+## Multi-directory record boundaries
 
 ### Build completion and abort
 
@@ -50,10 +52,9 @@ Each Build stores an immutable `project_lead_instance_id` in addition to its Bui
 
 ### Migrated checkout Director
 
+Initialize routing from the intended primary before first sync, including promotion without an existing Board. Fresh explicit checkouts have no implicit Director row, even among disabled agents. Store the intake instance separately from each Build’s assigned owner. A missing intake leaves its indicators idle.
+
 The standalone `director_migration` singleton records version, original instance, preferred name, active flag, generation and private snapshot digest. The immutable default instance ID and role stay `director`. Reserve both spellings for that ID and update its display address, intake and explicit routing atomically. Reverse only a recorded migration on return to a legacy primary. Retain reservations for reapplication. Builds, sessions, overrides, timers, holds and message history stay keyed to the original instance. Profiles import settings without aliases.
-
-
-## Multi-directory record boundaries
 
 ### Standalone assignments
 

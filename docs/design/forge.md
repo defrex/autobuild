@@ -1,6 +1,8 @@
 # Design: Out-of-Process Forge Adapters & GitHub Forge (`ab-forge-github`)
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. Each change has its own target, approval and landing journal. A Build can have several such journals.
+
+## Change-scoped landing
 
 ### Build completion and abort
 
@@ -14,8 +16,6 @@ Run one watch per enabled checkout. Use opaque change IDs for multi-change watch
 
 Before approval, check the registered worktree, attached branch, clean status, commit and tree. Accept a signed clean pass for this change and repository at that exact revision, or a nonblank explicit waiver by the approver. Bind the source revision, branches, actor, overrides, receipt or waiver and queued PR identity to the approval. A queued response confirms the requested source head unless a conflicting observation arrived during the RPC. Clear approval on replacement, unlink or changed head. Transfer verified matching evidence to the signed journal independently of the merge commit. A merged PR can establish an external landing at a newer source revision than the last poll. External completion without matching approval records an empty approval context. A concurrent observation may complete the same PR’s URL or number during submission. Recheck the binding at commit and reject a cleared or replaced link. Local Git commits are independent of the PR cache. A forced completion cannot borrow a queued waiver.
 
-## Change-scoped landing
-
 The storage upgrade keys `verify_receipts` by receipt ID with a foreign key to the change, Build and repository. The change owns its current receipt pointer. `forge_events_seen` deduplicates by change ID and event key. A queued PR marker sets the change’s landing state to `queued`. Clearing or replacing that identity restores `active`. Terminal states are `merged` and `aborted`.
 
 Each `build_finalizations` row records its change ID and any parent change ID at commit. Retries reuse that binding, including an absent parent, and skip finished effects. External worktrees and their branches are retained. Build-only execution still requires a single change. Individual landing is independent of overall completion.
@@ -23,7 +23,7 @@ Each `build_finalizations` row records its change ID and any parent change ID at
 Apply the pipeline below separately to each change. Resolve a unique change from assignment context or explicit selection. Allow legacy Build-only commands for an unambiguous single change. Fail before side effects on ambiguity.
 
 - Bind verify receipts and approvals to the change and repository as well as exact revision and existing policy checks. A matching SHA in another change confers no approval. Use the target repository's verify, forge and merge settings. Route PR events by repository and PR identity.
-- Fence writers by physical worktree, including linked checkouts and path aliases. Serialize target updates by repository and target ref across Builds. Retain both locks for landing into a checked-out integration branch. Invalidate only the affected parent change's evidence and wake its lead. Guard active dependencies on that destination independently of ticket ancestry.
+- Fence writers by physical worktree, including linked checkouts and path aliases. Serialize target updates by repository and target ref across Builds. For local landing and parent synchronization resolve the bound parent change, pin its physical directory and recheck under the Board-state writer lock. Take the additional checkout slug lock only for standalone single-change parents. On contention retry against the same binding. Never create checkout lock files in profile-managed repositories. Invalidate only the affected parent change's evidence and wake its lead. Guard active dependencies on that destination independently of ticket ancestry.
 - The recorded Project Lead sequences and authorizes each landing across repos, subject to target policy and existing user overrides. A name, role suffix or top-level delegation cannot authorize another lead's merge.
 - Persist PR observations, finalization journals and cleanup ownership per change. Replay only unfinished effects. A landed API change survives a failed web check and a restart. Never re-merge API, delete an external worktree or close the ticket on an intermediate landing. Separate change cleanup from the [Build completion rule](workflow.md). Preserve existing one-change behavior and ticketless maintenance flows.
 

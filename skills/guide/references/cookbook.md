@@ -20,7 +20,7 @@ ab dm open director
 ab dm open project-lead
 ```
 
-With the default rename, both commands print the same channel ID. If activation was deferred, drain live work and restart again. For personal recovery retry the apply command or use `ab skills upgrade --rollback-roles`. For shared recovery land a reviewed revert. Restart to restore the old address.
+With the default rename, both commands print the same channel ID. If activation was deferred, drain live work and restart again. For personal recovery retry the apply command or use `ab skills upgrade --rollback-roles`. If the primary or private journal has diverged, stop and inspect both before retrying. For shared recovery land a reviewed revert. Restart to restore the old address.
 
 Autobuild 1.x hard-coded many policies as config tables and commands.
 Autobuild 2.0 keeps core small and puts policy in skills, so a repository changes behavior by editing an installed skill or adding a small script.
@@ -630,7 +630,7 @@ After web lands and the Build Lead reports that both changes pass joint acceptan
 
 ## One checkout
 
-In a Git checkout with a committed base, run `ab init` and configure a real verify command in the reported primary. Keep the existing layout on upgrade. Start `ab up` and use another shell for intake. With one eligible owner and a ready ticket, substitute the ticket ID and returned slug.
+In a fresh Git checkout with a committed base, run `ab up` in a terminal. Confirm the detected base and verify commands with the setup agent. For a committed team setup run `ab init --shared` first and review the generated files before committing. Both start with `project-lead`. Existing primaries keep their layout and roles. Once the supervisor is ready use another shell for intake. With one eligible owner and a ready ticket, substitute the ticket ID and returned slug.
 
 ```sh
 ab build start <id> --json
@@ -740,7 +740,7 @@ ab doctor --profile profile.toml --json
 ab --profile profile.toml up --no-tui
 ```
 
-In a second shell, the user starts Shop ticket 25. Pause after start for investigation. Inspect all three clients of the contract from the Lead home in shop. Suppose mobile already handles the new field. Create only two changes, each targeting its own main. Use the returned channel_id for both jobs, including after an intake retry.
+Profile Project Leads receive intake wakes. The user starts Builds while automatic Project Lead dispatch is deferred. In a second shell, the user starts Shop ticket 25. Pause after start for investigation. Inspect all three clients of the contract from the Lead home in shop. Suppose mobile already handles the new field. Create only two changes, each targeting its own main. Use the returned channel_id for both jobs, including after an intake retry.
 
 ```sh
 ab --profile profile.toml --source shop build start 25 --slug shop --project-lead shop-lead --json
@@ -767,7 +767,14 @@ ab --profile profile.toml merge approve shop --change web --local
 ab --profile profile.toml build complete shop --summary "API and web accepted with existing mobile"
 ```
 
-For separate subtickets a coordination node may have no branch. Only a consumer of an existing API integration branch uses `--base BRANCH --target BRANCH` on API worktree creation. Its web sibling can still target main.
+For separate subtickets a coordination node may have no branch. To integrate API first, start a node Build and create its API change. Start same-source child Builds named `consumer` and `sibling`. Substitute the node’s API branch from `worktree list` for BRANCH.
+
+```sh
+ab --profile profile.toml --repo api worktree create api --build consumer --base BRANCH --target BRANCH
+ab --profile profile.toml --repo web worktree create web --build sibling --base main --target main
+```
+
+Land the consumer and reverify the node’s API change before approving it. The web sibling targets main and does not block that API branch. Finish both children and complete the node. For coordination alone omit worktree creation and complete with a summary.
 
 ## Private multi-team Board
 

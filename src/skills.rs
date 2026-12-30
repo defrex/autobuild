@@ -3181,13 +3181,17 @@ mod tests {
     /// rejected or warned about.
     #[test]
     fn guide_toml_examples_are_valid() {
-        let path = Path::new("autobuild.toml");
+        let path = Path::new("./autobuild.toml");
+        let source = |body: &str| crate::config::ConfigSources {
+            base: Some(body.as_bytes().to_vec()),
+            ..Default::default()
+        };
         let valid = guide_blocks("toml");
         for (rel, body) in &valid {
-            if let Err(err) = Config::from_toml_bytes(body.as_bytes(), path) {
+            if let Err(err) = Config::from_sources_at(&source(body), path) {
                 panic!("{rel}: invalid 2.0 example: {err:#}\n{body}");
             }
-            let warnings = crate::config::config_warnings_from_bytes(body.as_bytes());
+            let warnings = crate::config::config_warnings_from_sources(&source(body));
             assert!(
                 warnings.is_empty(),
                 "{rel}: example warns {warnings:?}\n{body}"
@@ -3197,8 +3201,8 @@ mod tests {
 
         let legacy = guide_blocks("toml-1x");
         for (rel, body) in &legacy {
-            let rejected = Config::from_toml_bytes(body.as_bytes(), path).is_err();
-            let warned = !crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty();
+            let rejected = Config::from_sources_at(&source(body), path).is_err();
+            let warned = !crate::config::config_warnings_from_sources(&source(body)).is_empty();
             assert!(
                 rejected || warned,
                 "{rel}: a toml-1x example must be rejected or warned by 2.0\n{body}"
@@ -3299,7 +3303,7 @@ mod tests {
                 .unwrap()
                 .validate_for_build("shop-lead")
                 .unwrap();
-            assert!(crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty());
+            assert!(crate::config::config_warnings_from_sources(&sources).is_empty());
         }
     }
 

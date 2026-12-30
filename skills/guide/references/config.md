@@ -9,7 +9,7 @@ Only checkout primaries can pair `role_version = 1` with `director_migration = {
 The primary config lives at `autobuild.toml` (shared: repository policy, commit it) or `.autobuild/autobuild.toml` (personal: ignored, yours alone), never both; the schema is the same.
 Both present is an error: Autobuild never merges them, so move the unwanted one aside.
 `ab init` writes a starter file when no primary exists: `.autobuild/autobuild.toml` by default, `autobuild.toml` with `ab init --shared` or in a checkout that already vendors `.agents/skills`.
-Every key is optional and has a default.
+Fresh files declare eight roles. Keep the declarations you need. Each named role requires a kind and omission removes it from the roster.
 
 A channel responder may name an existing qualified reactive instance such as `ops:west`. A bare role routes to its default. All instances of a reactive role share its runner configuration and `max_turns_per_hour`. Use `ab role resume ops` to reset that shared breaker.
 In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
@@ -24,6 +24,8 @@ base_branch = "main" # the branch builds target by default
 ```
 
 ## `[director]`
+
+This table is for unversioned checkouts. In a generated primary edit `[roles.project-lead]` and `[roles.project-lead.fallback]` instead. See [Explicit roster](#explicit-roster).
 
 ```toml
 [director]
@@ -185,7 +187,7 @@ args = ["--example-flag"]
 ```
 
 - A role falls back to `[roles.default]` field by field.
-- The Director's runner comes from `[director]`, not from `[roles.default]`.
+- In unversioned checkouts the Director uses `[director]`. Fresh Project Leads inherit launch fields from `[roles.default]`.
 
 ## `[hooks.<name>]`
 
@@ -532,7 +534,7 @@ wake responders and mentions with reason `schedule`.
 
 ## Explicit roster
 
-Set `role_version = 1` in the primary. Init continues to generate unversioned files. Set `intake_responder` there to a bare reactive role or Project Lead. The default exists only with one bare Project Lead. See [Assign Project Leads](cookbook.md#assign-project-leads).
+New personal and shared primaries start with `role_version = 1`. They declare a reactive `project-lead` with the Director skill, an assignment-only Build Lead and six assignment-only specialists. Both reviewers run Codex. Only coder and reconciler have write access. No schedules or hooks start by default. For an existing primary use the [migration recipe](cookbook.md#migrate-an-existing-director). Set `intake_responder` there to a bare reactive role or Project Lead. The default exists only with one bare Project Lead. See [Assign Project Leads](cookbook.md#assign-project-leads).
 
 This subset gives `shop-lead` the Director skill and the checkout as its home. It inherits the runner and clears the default arguments. The Build Lead inherits the arguments and has no bare instance. Omitted specialists stay absent.
 
@@ -560,7 +562,7 @@ instantiable = true
 
 Runner, model, arguments and home inherit independently. A skill grants no permissions. Roles default to singletons. Keep role definitions in the primary and reserve local role overrides for runner, model, arguments and Project Lead mode, fallback and timers.
 
-## Machine-local profile preview
+## Machine-local profiles
 
 Use `profile_version = 1`, `state_dir` and optional `[checkouts]`, `[inline]` and `[imports.<id>]`. Paths start beside the profile. Inline and standalone team files require `role_version = 1`. Standalone files resolve homes and skills beside themselves. Each import selects one team `file` or existing `checkout`. Map original names to local names in `repos`, `trackers`, `roles`, `channels`, `schedules` and `hooks`. Include dependencies explicitly. Checkout repo and tracker keys are both `default`. Keep that repo on its own checkout.
 

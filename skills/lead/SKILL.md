@@ -22,7 +22,7 @@ Default checkout intake prepares one owned tree. Profiles and `--plan-first` sta
 
 Inspect changes and pending attempts with `ab worktree list --json` before selecting Git work. Add an owned change with `ab --repo KEY worktree create NAME --build SLUG` or attach an existing linked tree with `ab --repo KEY worktree register NAME --path PATH --build SLUG`. Registration skips setup and keeps external ownership unless authorized to pass `--take-ownership` at registration. Retry interrupted requests with identical arguments only when safe. Escalate uncertain pending attempts to the Project Lead with the attempt ID, path and branch.
 
-Use the Project Lead from your Build context or `ab build show`. In the steps below substitute that address for `@director`. Keep your turn identity when posting to `#merges` and `#escalations` so requests reach the recorded owner.
+Use the Project Lead from your Build context or `ab build show`. Fresh checkouts default to `project-lead`. An intake responder may be a different agent. In the steps below substitute that address for `@director`. Keep your turn identity when posting to `#merges` and `#escalations` so requests reach the recorded owner.
 
 Use `@role:qualifier` only for an existing reactive assignment. A bare role reaches its default. Specialists still require job admission. Preserve the inherited turn identity when posting.
 Use the `Channel` from `## Build Context` for reports. A retry shares the ticket’s earlier channel and pin with a new Lead and attempt slug. Check the latest kickoff and preserve qualified ticket links.

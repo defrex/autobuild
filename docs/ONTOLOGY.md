@@ -18,7 +18,7 @@ An AI coding agent running outside Autobuild's managed roles (such as Antigravit
 - **Distinction from `user`:** Treated as a collaborative AI peer rather than direct human authority — external agent messages wake the channel responder (`shop-lead` or `lead:<slug>`) but do not substitute for direct `user` consent on policy overrides, safety-gate waivers, or human-owed Briefing items.
 
 ### Project Lead (for example `shop-lead`)
-The coordinating agent formerly called Director. Several can coexist on one Board. A top-level agent may delegate to them.
+The coordinating agent formerly called Director. The [checkout starter](design/setup.md#explicit-checkout-roles) names it `project-lead` and uses the `director` skill. Several can coexist on one Board. A top-level agent may delegate to them.
 - **Scope:** Assigned tickets and Builds across one or more repositories. A project is an organizational convention expressed in skills.
 - **Owns:**
   - Conversing with the user in the assigned channel (default `#general`) to decide what to build next, groom work, and report progress.

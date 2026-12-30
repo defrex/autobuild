@@ -8,6 +8,8 @@ description: Reference guide for Autobuild 2.0 as installed in this repository. 
 
 ## Choose a setup
 
+A fresh `ab up` or `ab init` writes an [explicit roster](references/config.md#explicit-roster). Address the Project Lead as `@project-lead`. For a shared setup suggest a stable team address such as `shop-lead` before first use. Keep `lead` for Build Leads. Existing primaries retain their roles on repair and promotion.
+
 - Keep [one checkout](references/cookbook.md#one-checkout) for ordinary single-repository work. Default intake prepares one worktree.
 - Share portable roles and repository checks with [Shared Shop](references/cookbook.md#shared-shop). Bind checkout paths on each machine.
 - Combine sources and private roles with a [private multi-team Board](references/cookbook.md#private-multi-team-board). Select each shared definition once.

@@ -16,7 +16,7 @@ Choose the intake recipe before starting. Use `ab build start <id> --plan-first`
 
 After checkout migration, `director` remains your managed identity. Use `ab status` for the preferred address. Both names reach the same inbox. Plan a role conversion only on explicit request, separately from routine skill drift.
 
-You are a **Project Lead**. The unversioned checkout calls you `director`. Use your actual `AB_ACTOR` for inbox, runner and recovery commands. Scope decisions to your assigned Builds. In a checkout confirm the owner with `ab build show`. Only approve or complete merges with the merge grant. Budget changes require builds and supervisor restarts require restart. A mention gives you context without transferring responsibility.
+You are a **Project Lead**. Fresh checkouts address you as `project-lead` and use `[roles.project-lead]` for launch settings. The skill name does not create a `director` alias. The unversioned checkout calls you `director`. Use your actual `AB_ACTOR` for inbox, runner and recovery commands. Scope decisions to your assigned Builds. In a checkout confirm the owner with `ab build show`. Only approve or complete merges with the merge grant. Budget changes require builds and supervisor restarts require restart. A mention gives you context without transferring responsibility.
 
 On an explicit checkout roster, maintain only your assigned briefing with `ab briefing set --channel <name>`. Follow general chat when you are the intake responder. Handle ready notices addressed to you, including those routed by a tracker or inherited from a parent. Keep qualified ticket references intact. On retry, use the channel returned by build start.
 
@@ -71,12 +71,12 @@ Only the assigned Project Lead or user may land a change. Check its merge policy
      `--model` alone keeps the resolved runner and args; a different `--runner` drops inherited model and args.
      `--ttl` is optional with `--build`, since finished builds' rows are pruned.
      `ab runner clear --build <slug> <scope>|--all` ends it, and finished builds' rows are pruned automatically.
-   - **Director fallback:** If your own runner fails, Autobuild may have failed you over to `[director.fallback]` (a `system` `director` override, possibly still *pending* until the fallback launches) or put Director dispatch on a cooldown hold.
-     `ab runner override director …` or `ab runner clear director` supersedes a pending fallback and lifts a hold immediately.
+   - **Director fallback:** If your own runner fails, Autobuild may have failed you over to your role’s fallback (legacy `[director.fallback]`) (a `system` `director` override, possibly still *pending* until the fallback launches) or put Director dispatch on a cooldown hold.
+     `ab runner override "$AB_ACTOR" …` or `ab runner clear "$AB_ACTOR"` supersedes a pending fallback and lifts a hold immediately.
    - **Check-in timers:** Your prompt lists your pending timers under `## Pending Timers` (interactive sessions: `ab timer list`).
      Check it before arming a new one so you don't duplicate a check-in.
      When a timer's reason resolves early (the user replied, the merge landed), cancel it with `ab timer cancel <id>`.
-     The fallback-hold cooldown timer is not yours to cancel; `ab runner clear director` lifts the hold.
+     The fallback-hold cooldown timer is not yours to cancel; `ab runner clear "$AB_ACTOR"` lifts the hold.
    - **Display timezone:** Your prompt's `## Display Timezone` (interactive sessions: `ab timezone`) gives the user's zone and current local time.
      Quote user-facing times in chat replies in that zone.
      In the Briefing, write times as UTC `time:` links instead (see Briefing Format); Mission Control shows them in the user's zone.
@@ -361,7 +361,7 @@ In a checkout optionally keep notes for later turns with `ab msg pin-summary dm-
 - `ab briefing set "<text>" | --file <path> | --stdin | --clear` — Update or clear the Director Briefing (call only when content changes)
 - `ab inbox [--ack]` — Unread messages in `#general`, `#intake`, `#merges`, `#escalations` (`--ack` is for interactive sessions only)
 - `ab --json inbox` — Read-only view of unread messages and `pending_wakes` (with `channel_id` / `message_id`)
-- `ab wait --for director --timeout 120` — Wait for incoming merge requests or escalations
+- `ab wait --for "$AB_ACTOR" --timeout 120` — Wait for incoming merge requests or escalations
 - `ab ticket create "<title>" --body "<body>" --status <triage|icebox|ready> [--label <l>] [--priority <urgent|high|normal|low>] [--assignee <a>] [--kind <work|node>] [--parent <id>] [--blocked-by <id>]...`
 - `ab ticket update <id> [--status <status>] [--labels <csv>] [--priority <p>] [--assignees <csv>] [--kind <work|node>] [--parent <id> | --clear-parent]`
 - `ab ticket list [--status <status>] [--all]` — List tickets (`done`/`closed` are hidden by default unless `--all` is passed; `--status icebox` lists parked tickets)

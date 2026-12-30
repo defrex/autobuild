@@ -1,6 +1,8 @@
 # Design: Ticket Primitives, Stdio Adapter Protocol, GitHub Issues & Linear Adapters
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. Ticket identity includes the source. Each terminal update applies to the recorded attempt on that source.
+
+## Source-qualified coordination
 
 ### Build completion and abort
 
@@ -8,9 +10,7 @@ Only the terminal decision updates the qualified ticket and releases its Build-h
 
 Resolve the recorded source and verify the current attempt before writing the adapter-local ID. Publish a fresh response and acknowledge its step in one fenced transaction. Retry done with bounded backoff and report abort reset failures as warnings. A crash after remote acceptance but before local acknowledgement can repeat the remote write. Committed Board effects run once.
 
-## Source-qualified coordination
-
-Bind the adapter and its tracker namespace to a stable source identity. Qualify claims, ticket links, event cursors, caches and terminal writes by that identity plus canonical ticket ID. Two checkouts reading the same tracker must agree on the claim. Distinct trackers can both have ticket 25. Keep short IDs in unambiguous contexts and require a source when ambiguous. Route intake through the configured Project Lead. Preserve adapter-local IDs on the wire.
+Bind the adapter and its tracker namespace to a stable source identity. Qualify claims, ticket links, event cursors, caches and terminal writes by that identity plus canonical ticket ID. Two checkouts reading the same tracker must agree on the claim. Distinct trackers can both have ticket 25. Keep short IDs in unambiguous contexts and require a source when ambiguous. Route profile intake to the selected Project Lead inbox. The user starts the Build. In a checkout a separate intake responder may triage without inheriting the owner’s authority. Preserve adapter-local IDs on the wire.
 
 Use the adapter kind and stable tracker namespace as the source ID. Local storage defaults to `local:board`. GitHub uses the lowercase `github.com/owner/repo` for a configured repo or recognized checkout origin. For Linear set `namespace` to the workspace identity. Autobuild adds the team key. Profiles require a namespace for command adapters and trackers with no configured identity. A single checkout without that information uses a legacy identity per adapter. Set a namespace before switching upstreams. Old external history binds once when opened with matching checkout configuration.
 

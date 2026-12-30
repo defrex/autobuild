@@ -1,8 +1,10 @@
 # Design: Workflow, Skills & Merge Coordination
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. Each Build coordinates one ticket. Its assigned Project Lead owns delivery decisions for that attempt.
 
 See the tested [single checkout](../../skills/guide/references/cookbook.md#one-checkout), [shared Shop](../../skills/guide/references/cookbook.md#shared-shop), [private multi-team](../../skills/guide/references/cookbook.md#private-multi-team-board), [singleton](../../skills/guide/references/cookbook.md#singleton-sysadmin) and [plain folder](../../skills/guide/references/cookbook.md#delegate-work-in-plain-folders) recipes. Before requesting ordered approvals the Lead records each repository, target, reviewed HEAD, current clean passing receipt and joint results against the exact peer revisions. After partial landing, retain settled changes, repair outstanding work and repeat affected verification, review and joint checks. Report landed SHAs and remaining work before the single terminal decision.
+
+## Intake and delivery across directories
 
 ### Build completion and abort
 
@@ -36,8 +38,6 @@ A root Build takes an explicit Project Lead, the calling Project Lead, or the so
 
 A tracker’s `project_lead` receives its ready notices and supplies the default root owner. A child inherits the owner of its same-source parent. An explicit `--project-lead` at start overrides that choice. Retries keep the ticket conversation and pin, create a new attempt slug and Lead, and leave retired instances’ DMs and wakes with those instances. Check the channel returned by start.
 
-## Intake and delivery across directories
-
 The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.
 
 1. Intake claims the ticket and records its Project Lead, provisions one channel and creates one Build Lead. Default the lead's home to the Project Lead's home unless intake selects another directory. An intake initiated by a top-level agent must identify the responsible Project Lead. Subtickets inherit that owner unless explicitly assigned elsewhere.
@@ -56,14 +56,14 @@ In Autobuild 2.0, the software development lifecycle is expressed as **written s
 
 ## 1. Reactive Director & Mission Control Workflow
 
-By default (`[director].mode = "reactive"`), the user interacts with **Director** directly inside **Mission Control** (`ab up`, which runs the local supervisor daemon alongside the foreground TUI):
+In a new checkout the user interacts with **Project Lead** (`[roles.project-lead].mode = "reactive"`) inside **Mission Control** (`ab up`, which runs the local supervisor daemon alongside the foreground TUI):
 
 1. Start the local supervisor and Mission Control TUI: `ab up`.
-2. Converse with **Director** in the `#general` chat composer (posting as `user` wakes reactive `director` turns automatically) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
+2. Converse with the intake responder in `#general` (a user post wakes `project-lead` in the starter) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
 3. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#<slug>`, merge requests to `#merges`, and problems to `#escalations`.
-4. Reactive **Director** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@director` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and strictly non-obvious, high-signal `FYI` items (omitting `FYI` by default and never repeating basic ongoing build status already shown in the Builds pane) without forcing the user to scan internal build logs. Each `FYI` carries a `time:` link `[<MM-DD HH:MMZ>](time:<RFC 3339 UTC>)`; the text stays UTC and Mission Control renders it in the display zone. `FYI`s expire actively: transient build/condition `FYI`s drop as soon as the condition clears or the build ends, resolved `FYI`s expire after 24 hours (pruned on `health_check` wakes and Briefing updates), and the section stays capped around 5 items (promoting longer-lived items to `triage` tickets). An optional `RECENTLY SHIPPED` section is a rolling 24-hour, newest-first changelog: one `time:`-prefixed bullet (with a ticket link when ticket-backed) per change landed on the base branch, omitting child merges into an integration branch until the parent ships, and pruned past 24 hours on `health_check` wakes and Briefing updates. The Director clears the Briefing (`ab briefing set --clear`) only when all three sections are empty.
+4. The default **Project Lead** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@project-lead` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and strictly non-obvious, high-signal `FYI` items (omitting `FYI` by default and never repeating basic ongoing build status already shown in the Builds pane) without forcing the user to scan internal build logs. Each `FYI` carries a `time:` link `[<MM-DD HH:MMZ>](time:<RFC 3339 UTC>)`; the text stays UTC and Mission Control renders it in the display zone. `FYI`s expire actively: transient build/condition `FYI`s drop as soon as the condition clears or the build ends, resolved `FYI`s expire after 24 hours (pruned on `health_check` wakes and Briefing updates), and the section stays capped around 5 items (promoting longer-lived items to `triage` tickets). An optional `RECENTLY SHIPPED` section is a rolling 24-hour, newest-first changelog: one `time:`-prefixed bullet (with a ticket link when ticket-backed) per change landed on the base branch, omitting child merges into an integration branch until the parent ships, and pruned past 24 hours on `health_check` wakes and Briefing updates. The Director clears the Briefing (`ab briefing set --clear`) only when all three sections are empty.
 
-If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `[director].mode = "interactive"` in `autobuild.toml` and launch `ab director` in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for director`, `ab merge approve`).
+If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `mode = "interactive"` under the Project Lead role (legacy `[director]`) and launch `ab director --project-lead project-lead` for the generated address in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for project-lead`, `ab merge approve`).
 
 ---
 

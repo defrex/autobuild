@@ -43,7 +43,7 @@ ab init --overwrite-skills          # replace the selected setup's skills and re
 ab up                               # supervisor plus terminal UI (first run: personal setup first)
 ab up --no-tui                      # headless supervisor, logs on stderr
 ab ui                               # standalone terminal UI
-ab director                         # interactive Director session (`[director].mode = "interactive"`)
+ab director --project-lead project-lead  # after setting mode = "interactive" on the role
 ab timezone                         # display timezone, its source, and the current local time
 ab timezone set America/Toronto     # change it (Director / User only)
 ab restart --reason "upgraded to <version>"   # restart ab up once idle (Director / User only)
@@ -67,9 +67,9 @@ ab upgrade --version 2.3.0 --no-restart   # a specific version, without restarti
   - **Refusals** (all before any write): a running `ab up` (stop it first), `--overwrite-skills`, invalid `.autobuild/autobuild.toml` or `.autobuild/local.toml`, an unresolved skill upgrade, an existing or tracked shared destination (`autobuild.toml`, `.agents/skills/ab-*`, `.agents/skills/.ab-pristine/ab-*`, a wrong `.claude/skills/ab-*`), a symlinked path, an unreadable Board, or an interrupted earlier promotion (the remedy prints the exact cleanup commands).
   - `--json` prints one document: a refusal adds `preview`; success is the `InitResponse` with `promotion: { preview, report }`; a failed promotion prints `{ error, cause, rolled_back, leftovers, recovery, layout }`. All failures exit `1`.
   - It never stages, commits or pushes, and never launches a setup agent.
-- `ab init` installs the board, the starter primary (`.autobuild/autobuild.toml` or `autobuild.toml`, only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
+- `ab init` installs the board, the starter primary (`.autobuild/autobuild.toml` or `autobuild.toml`, only when absent) and every skill even when it finds a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
   - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
-  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
+  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (prefer the intake runner, then an unambiguous owner if intake is absent, or the legacy Director runner on unversioned setups) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
   - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
   - `--json` always carries `layout` (the post-init resolution, the same object as `ab --json doctor`'s `layout`: `kind`, `basis`, `primary`, `skills_dir`, `guide`, `tickets`, `local`, `candidates`) and `repair` (`true` when init found an existing setup rather than a fresh checkout).
   - `--overwrite-skills` resets only the selected setup's skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared); shared also replaces non-symlink `.claude/skills/ab-*` entries.

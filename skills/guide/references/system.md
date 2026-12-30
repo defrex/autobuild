@@ -15,7 +15,7 @@ Everything else is judgment written down in skills.
 
 ## Roles and Authority
 
-The default checkout examples below use Director for the legacy Project Lead. On explicit rosters use each Build’s assigned Project Lead and check its grants. A profile resolves the skill from the declaring source and runs each instance in its own launch directory.
+A new checkout uses `project-lead` for intake and Build ownership. The address `director` in legacy examples applies to unversioned checkouts or a migrated alias. On explicit rosters use each Build’s assigned Project Lead and check its grants. A profile resolves the skill from the declaring source and runs each instance in its own launch directory.
 
 These handles describe unversioned checkouts. In an [explicit roster](config.md#explicit-roster), a Build records its Project Lead separately from its Build Lead. A peer or intake agent cannot acquire budget or merge authority by mentioning the owner or setting a Build slug.
 
@@ -317,7 +317,7 @@ Promotion never overwrites a team's shared files.
 ## Runners
 
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants) that wraps any other agent CLI (see `custom-runners.md`).
-- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
+- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; only unversioned checkouts configure a separate `[director]` in the primary.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner> --ttl <duration>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Repo-wide overrides always expire (`--ttl` is required); permanent changes go in `autobuild.toml` or `.autobuild/local.toml`. Reactive Director prompts list active overrides and any fallback hold under `## Active Runner Overrides`.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
