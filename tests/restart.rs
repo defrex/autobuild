@@ -207,6 +207,52 @@ fn restart_requests_supersede_and_report_json() {
     );
 }
 
+fn dead_holder() -> String {
+    use autobuild::supervisor::lifecycle::SupervisorHolder;
+
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead = SupervisorHolder {
+        pid: child.id(),
+        starttime: None,
+        ..SupervisorHolder::current()
+    }
+    .encode();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    dead
+}
+
+fn assert_restart_refused(root: &Path, args: &[&str]) {
+    let out = ab(root, &[], args);
+    assert!(
+        !out.status.success(),
+        "ab {args:?} unexpectedly succeeded: {out:?}"
+    );
+    assert_eq!(
+        stderr(&out).trim(),
+        "Error: no `ab up` supervisor is running (nothing to restart)"
+    );
+}
+
+#[test]
+fn restart_refuses_unexpired_lease_with_dead_holder() {
+    let (_dir, root) = init_repo(CONFIG);
+    fake_lease(&root, &dead_holder());
+    for args in [&["restart"][..], &["restart", "--now"]] {
+        assert_restart_refused(&root, args);
+        assert!(
+            board(&root)
+                .get_setting(RESTART_REQUEST_KEY)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        ab_json(&root, &[], &["restart", "--cancel"])["action"],
+        "none_pending"
+    );
+}
+
 /// #1613: `ab status` and the `ab restart` echo show the rows only while the `supervisor` lease
 /// names their holder and that holder is live; the raw rows stay untouched.
 #[test]
@@ -233,6 +279,13 @@ fn status_hides_restart_rows_without_a_live_supervisor() {
         let text = ab_ok(&root, &[], &["status"]);
         assert!(!text.contains("Restart "), "{what}: {text}");
         let echo = ab_json(&root, &[], &["restart", "--cancel"]);
+        assert_eq!(echo["action"], "cancelled", "{what}: {echo}");
+        assert!(
+            board(&root)
+                .get_setting(RESTART_REQUEST_KEY)
+                .unwrap()
+                .is_none()
+        );
         assert!(echo["supervisor_runtime"].is_null(), "{what}: {echo}");
         // `--cancel` deleted the request (the next case plants it again); the raw runtime row
         // is still there, only hidden.
@@ -248,17 +301,18 @@ fn status_hides_restart_rows_without_a_live_supervisor() {
     hidden("no lease");
 
     // The lease names a holder whose process is gone (SIGKILL, crash).
-    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-    let dead = SupervisorHolder {
-        pid: child.id(),
-        starttime: None,
-        ..SupervisorHolder::current()
-    }
-    .encode();
-    let _ = child.kill();
-    let _ = child.wait();
+    let dead = dead_holder();
     fake_lease(&root, &dead);
     plant(&dead);
+    let pending = board(&root)
+        .get_setting(RESTART_REQUEST_KEY)
+        .unwrap()
+        .unwrap();
+    assert_restart_refused(&root, &["restart"]);
+    assert_eq!(
+        board(&root).get_setting(RESTART_REQUEST_KEY).unwrap(),
+        Some(pending)
+    );
     hidden("dead holder");
 
     // A live holder that is not the one the rows name (a successor took over).

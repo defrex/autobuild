@@ -9,7 +9,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::forge::Guarded;
-use super::lifecycle::{SUPERVISOR_LEASE, lease_expired, supervisor_guard_tx};
+use super::lifecycle::{
+    SUPERVISOR_LEASE, lease_expired, read_supervisor_lease, supervisor_guard_tx,
+};
 use super::{Board, Lease, now_rfc3339};
 
 /// `board_settings` key of the running supervisor's version record.
@@ -310,8 +312,8 @@ impl Board {
     }
 
     /// `ab restart`: stamps the active supervisor lease holder as the incarnation and stores
-    /// the request. `None` when no unexpired supervisor lease exists. Returns the new request
-    /// and the one it replaced.
+    /// the request. Returns the new request and the one it replaced, or `None` without writing
+    /// if the lease is missing, expired, or eligible for takeover.
     pub fn request_restart(
         &mut self,
         mode: RestartMode,
@@ -319,23 +321,18 @@ impl Board {
         reason: &str,
     ) -> Result<Option<(RestartRequest, Option<RestartRequest>)>> {
         let tx = self.write_tx()?;
-        let lease: Option<(String, String)> = tx
-            .query_row(
-                "SELECT holder, expires_at FROM leases WHERE resource = ?1",
-                params![SUPERVISOR_LEASE],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((holder, expires_at)) = lease else {
+        let Some(lease) = read_supervisor_lease(&tx)? else {
             return Ok(None);
         };
-        if lease_expired(&expires_at) {
+        if lease_expired(&lease.expires_at)
+            || !crate::supervisor::lifecycle::supervisor_lease_live(&lease)
+        {
             return Ok(None);
         }
         let previous = read_request_tx(&tx)?;
         let req = RestartRequest {
             v: RESTART_SETTINGS_VERSION,
-            incarnation: holder,
+            incarnation: lease.holder,
             mode,
             requested_by: actor.to_string(),
             reason: reason.to_string(),
