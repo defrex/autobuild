@@ -187,14 +187,14 @@ impl RosterDocument {
     }
 }
 
-fn parse(bytes: &[u8], file: &str) -> Result<Table> {
+pub(super) fn parse(bytes: &[u8], file: &str) -> Result<Table> {
     let raw = std::str::from_utf8(bytes).with_context(|| format!("{file}: invalid UTF-8"))?;
     toml::from_str(raw).map_err(|e| anyhow!("{file}: {e}"))
 }
 
 // Structural fields stay in the primary. Other sections retain the existing
 // local policy. Merge partial fallback tables before checking required fields.
-fn local_roles(mut local: Table, base: &Table, primary: &str) -> Result<Table> {
+pub(super) fn local_roles(mut local: Table, base: &Table, primary: &str) -> Result<Table> {
     for key in ["role_version", "director", "director_migration"] {
         if local.contains_key(key) {
             bail!("{LOCAL_CONFIG_LABEL}: forbidden {key}");

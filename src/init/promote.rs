@@ -577,6 +577,14 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
         &primary_path,
     )
     .map_err(invalid_config(LOCAL_CONFIG_LABEL))?;
+    if crate::skill_upgrade::migration::incomplete(root).map_err(|err| {
+        InitRefusal::UnresolvedUpgrade {
+            kind: LayoutKind::Personal,
+            err: Some(format!("{err:#}")),
+        }
+    })? {
+        return Err(InitRefusal::IncompleteRoleMigration);
+    }
     for kind in [LayoutKind::Personal, LayoutKind::Shared] {
         match crate::skill_upgrade::unresolved_evidence(root, kind) {
             Ok(false) => {}

@@ -157,7 +157,11 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             ));
             true
         }
-        Ok(Some(bytes)) => match check_local_layer(bytes, primary_label) {
+        Ok(Some(bytes)) => match check_local_layer(
+            bytes,
+            primary_label,
+            base.as_ref().ok().and_then(|b| b.as_deref()),
+        ) {
             Ok(()) => {
                 checks.push(Check::new(
                     cat,

@@ -2261,7 +2261,7 @@ impl Supervisor {
                         .resource
                         .as_deref()
                         .map(|key| WorktreeLock::physical_path(state, key));
-                    let legacy = (build.change_count == 1)
+                    let legacy = (self.profile.is_none() && build.change_count == 1)
                         .then(|| WorktreeLock::lock_path(&self.repo_root, &build.slug));
                     for path in physical.into_iter().chain(legacy) {
                         match WorktreeLock::try_acquire_path_within(&path, ADMISSION_LOCK_GRACE) {

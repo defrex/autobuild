@@ -140,6 +140,11 @@ fn personal_recovery_and_idempotence() {
             .replace("Applied", "Applying");
         fs::write(root.join(JOURNAL), journal).unwrap();
         fs::write(root.join(FILE), bytes).unwrap();
+        let refused = run(root, root, "init --shared", false);
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("incomplete personal role migration"),
+            "{refused:?}"
+        );
         run(root, root, APPLY, true);
         assert_eq!(fs::read_to_string(root.join(FILE)).unwrap(), marked);
     }
@@ -899,4 +904,34 @@ fn role_migration_leaves_vendored_policy_and_pristine_files_alone() {
             assert_eq!(fs::read_to_string(&pristine).unwrap(), "Older default");
         }
     }
+}
+
+#[test]
+fn migrated_health_check_uses_declared_permissions_and_stored_intake() {
+    use autobuild::{
+        board::restart::RestartMode, supervisor::health_check::build_health_check_snapshot,
+    };
+    let tmp = fixture(true);
+    let root = tmp.path();
+    run(root, root, APPLY, true);
+    restart(root);
+    let mut board = service(root).open_board().unwrap();
+    board.create_ticket("waiting", "", "ready", "main").unwrap();
+    board.take_over_supervisor_lease(None, "test", 60).unwrap();
+    board
+        .request_restart(RestartMode::WhenIdle, "user", "test")
+        .unwrap()
+        .unwrap();
+    let mut cfg = Config::load(root).unwrap();
+    cfg.tickets.project_lead = Some("project-lead".into());
+    let snapshot = build_health_check_snapshot(&board, &cfg, &[]).unwrap();
+    assert_eq!(snapshot.queue.len(), 1);
+    assert!(snapshot.restart.is_some());
+    cfg.roles.get_mut("project-lead").unwrap().allow = Some(vec![]);
+    assert!(
+        build_health_check_snapshot(&board, &cfg, &[])
+            .unwrap()
+            .restart
+            .is_none()
+    );
 }

@@ -164,9 +164,9 @@ fn creator(db: &Connection, p: &ResolvedProfile, actor: &str) -> Result<Option<S
     let current = p
         .roster
         .get(&i.role)
-        .is_some_and(|r| r.allow.iter().any(|a| a == "spawn"));
+        .is_some_and(|r| r.allow.iter().any(|a| a == "spawn" || a == "*"));
     let authorized = db
-        .prepare("SELECT 1 FROM turn_bindings,json_each(grants) WHERE turn_id=? AND value='spawn'")?
+        .prepare("SELECT 1 FROM turn_bindings,json_each(grants) WHERE turn_id=? AND value IN ('spawn','*')")?
         .exists([turn])?;
     ensure!(current && authorized, "spawn permission required");
     Ok(Some(i.id))

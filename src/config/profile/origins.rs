@@ -140,6 +140,7 @@ impl Source {
                             o.layer = "default";
                         } else if group == "roles"
                             && !director
+                            && self.roster.migrated.as_deref() != Some(old.as_str())
                             && o.layer == "default"
                             && matches!(suffix.as_str(), "runner" | "args" | "model" | "home")
                             && (suffix != "home" || self.roster.get(old).unwrap().home.is_some())

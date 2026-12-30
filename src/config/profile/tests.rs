@@ -529,3 +529,21 @@ fn migrated_checkout_override_maps_before_profile_rename() -> Result<()> {
     assert!(resolve_profile(&path, &runtime).is_err());
     Ok(())
 }
+
+#[test]
+fn legacy_custom_role_import_uses_installed_builtin_skill() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("docs");
+    git(&root);
+    let layout = Layout::new(root, LayoutKind::Shared);
+    fs::write(
+        layout.primary_path(),
+        "[roles.feedback]\nkind='reactive'\nskill='director'",
+    )?;
+    let skill = layout.skills_dir().join("ab-director/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap())?;
+    fs::write(&skill, "## Repository Customizations\nKeep me")?;
+    let p = load(&write(tmp.path(), DOCS))?;
+    assert_eq!(p.skills["docs-feedback"], skill);
+    Ok(())
+}

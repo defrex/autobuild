@@ -117,7 +117,13 @@ pub fn build_health_check_snapshot(
         .tickets
         .project_lead
         .as_deref()
-        .map_or(board.is_intake(owner)?, |lead| lead == owner);
+        .map_or(board.is_intake(owner)?, |lead| {
+            config.stored_role(lead) == owner
+        });
+    let may_restart = config.roster.is_none()
+        || board
+            .instance(owner)?
+            .is_some_and(|i| config.actor_has_capability(config.declared_role(&i), "restart"));
     let mut non_terminal = board.list_builds(false)?;
     non_terminal.retain(|b| b.project_lead_instance_id == owner);
     let mut builds = Vec::with_capacity(non_terminal.len());
@@ -141,10 +147,12 @@ pub fn build_health_check_snapshot(
         },
         builds,
         only_trigger: claimed.iter().all(|w| w.reason == HEALTH_CHECK_REASON),
-        upgrades: crate::runner::format_mechanical_upgrades(
-            &board.list_open_mechanical_upgrade_prs()?,
-        ),
-        restart: if config.roster.is_none() || config.actor_has_capability(owner, "restart") {
+        upgrades: if intake {
+            crate::runner::format_mechanical_upgrades(&board.list_open_mechanical_upgrade_prs()?)
+        } else {
+            Default::default()
+        },
+        restart: if may_restart {
             RestartLine::from_board(board)
         } else {
             None

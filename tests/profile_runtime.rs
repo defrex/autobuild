@@ -823,6 +823,7 @@ case "$AB_ACTOR" in
  if test -f "$AB_BOARD_STATE/delegate"; then
     rm "$AB_BOARD_STATE/delegate"
     ab spawn helper --dir ../notes --name child --prompt Check --reply-to general
+    if test -f "$AB_BOARD_STATE/cancel-child"; then ab terminate helper:child; fi
  fi
  if ab spawn sysadmin --dir . --prompt clone --reply-to general; then touch "$log.bad"; fi
  ab msg post general checked
@@ -3728,4 +3729,24 @@ fn generated_checkout_import_is_selective() -> anyhow::Result<()> {
     );
     assert!(!docs.join("unexpected").exists());
     Ok(())
+}
+
+#[test]
+fn wildcard_managed_requester_can_spawn_and_terminate() {
+    let t = plain();
+    let r = t.path();
+    let file = r.join("profile.toml");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("[\"spawn\"]", "[\"*\"]"),
+    )
+    .unwrap();
+    let mut up = Up::start(&mut plain_cmd(r), r);
+    fs::write(r.join("state/delegate"), "").unwrap();
+    fs::write(r.join("state/cancel-child"), "").unwrap();
+    ok(profile(r).args(["msg", "post", "general", "@sysadmin delegate"]));
+    up.wait(|_| count(r,"SELECT count(*) FROM assignments WHERE requester_instance_id='sysadmin' AND state='terminated'")==1);
+    up.stop();
 }

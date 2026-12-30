@@ -726,6 +726,15 @@ fn messages(warnings: Vec<ConfigWarning>) -> Vec<String> {
 /// read as a `.autobuild/local.toml` layer: committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
 /// keys are hard errors there.
 fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning> {
+    layer_warnings(bytes, file, false)
+}
+
+fn versioned_primary(base: Option<&[u8]>) -> Option<toml::Table> {
+    let table = toml::from_str::<toml::Table>(std::str::from_utf8(base?).ok()?).ok()?;
+    (table.get("role_version")?.as_integer() == Some(1)).then_some(table)
+}
+
+fn layer_warnings(bytes: &[u8], file: &str, versioned_local: bool) -> Vec<ConfigWarning> {
     let local = file == LOCAL_CONFIG_LABEL;
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -740,7 +749,7 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
     let mut acc = WarningAcc::new(file);
 
     for (key, value) in sorted_table_entries(root) {
-        if root.contains_key("role_version")
+        if (versioned_local || root.contains_key("role_version"))
             && matches!(key, "role_version" | "roles" | "director_migration")
         {
             continue;
@@ -1271,9 +1280,13 @@ pub fn config_diagnostics(src: &ConfigSources) -> Vec<ConfigDiagnostic> {
         let errors = legacy_1x_errors_from_bytes(bytes, file)
             .into_iter()
             .map(|w| (w, DiagnosticSeverity::Error));
-        let warnings = structured_warnings_from_bytes(bytes, file)
-            .into_iter()
-            .map(|w| (w, DiagnosticSeverity::Warn));
+        let warnings = layer_warnings(
+            bytes,
+            file,
+            file == LOCAL_CONFIG_LABEL && versioned_primary(src.base.as_deref()).is_some(),
+        )
+        .into_iter()
+        .map(|w| (w, DiagnosticSeverity::Warn));
         for (w, severity) in errors.chain(warnings) {
             if out.iter().any(|d| d.message == w.message) {
                 continue;
@@ -1300,7 +1313,11 @@ pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
         .map(|bytes| messages(structured_warnings_from_bytes(bytes, src.primary_label)))
         .unwrap_or_default();
     if let Some(local) = &src.local {
-        for warning in messages(structured_warnings_from_bytes(local, LOCAL_CONFIG_LABEL)) {
+        for warning in messages(layer_warnings(
+            local,
+            LOCAL_CONFIG_LABEL,
+            versioned_primary(src.base.as_deref()).is_some(),
+        )) {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
@@ -1847,7 +1864,18 @@ fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
 /// Validates `.autobuild/local.toml` bytes on their own (parse, allowlist, types), independently
 /// of the primary, reporting every disallowed key at once. Primary-only keys are told to move to
 /// `primary_label`. Used by `ab doctor`.
-pub(crate) fn check_local_layer(bytes: &[u8], primary_label: &str) -> Result<()> {
+pub(crate) fn check_local_layer(
+    bytes: &[u8],
+    primary_label: &str,
+    base: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(primary) = versioned_primary(base) {
+        let mut layer = roster::parse(bytes, LOCAL_CONFIG_LABEL)?;
+        if let Some(marker) = migration::marker(&primary)? {
+            migration::overlay(&mut layer, &marker.project_lead, primary_label)?;
+        }
+        return roster::local_roles(layer, &primary, primary_label).map(drop);
+    }
     local_overlay(bytes, primary_label).map(drop)
 }
 
@@ -3695,10 +3723,10 @@ runner = "claude"
         ] {
             let err = local_err(Some(""), local);
             assert!(err.contains(want), "{local}: {err}");
-            check_local_layer(local.as_bytes(), CONFIG_FILE)
+            check_local_layer(local.as_bytes(), CONFIG_FILE, None)
                 .expect_err("local layer alone is rejected too");
         }
-        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n", CONFIG_FILE).unwrap();
+        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n", CONFIG_FILE, None).unwrap();
     }
 
     #[test]

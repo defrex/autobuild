@@ -82,7 +82,9 @@ pub fn other_running_turns(
 
 /// Mirrors `Service::require_capability("restart", …, false)`.
 pub fn may_restart(svc: &Service) -> bool {
-    svc.actor == "director" || svc.actor == "user" || svc.has_capability("restart")
+    (svc.actor == "director" && svc.config.roster.is_none())
+        || svc.actor == "user"
+        || svc.has_capability("restart")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

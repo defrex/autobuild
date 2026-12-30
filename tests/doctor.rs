@@ -1267,3 +1267,23 @@ fn ab_tickets_1x_content_is_reported_in_both_layouts() {
         support::assert_tree_unchanged(env.root(), &before, "ab doctor (1.x ab-tickets)");
     }
 }
+
+#[test]
+fn explicit_project_lead_local_settings_follow_primary_roster() {
+    let env = Env::new();
+    assert!(env.ab(&["init", "--shared"]).status.success());
+    let path = env.root().join(".autobuild/local.toml");
+    fs::write(&path, "[roles.project-lead]\nrunner='codex'\nmode='interactive'\nfallback_after_seconds=60\nfallback_cooldown_seconds=120\nhealth_check_interval_seconds=300\n[roles.project-lead.fallback]\nrunner='claude'").unwrap();
+    autobuild::config::Config::load(env.root()).unwrap();
+    let warnings = autobuild::config::config_warnings(env.root());
+    assert!(
+        !warnings.iter().any(|w| w.contains("project-lead")),
+        "{warnings:?}"
+    );
+    let (_, json, _) = env.doctor_json();
+    for key in ["config.local_toml", "config.effective"] {
+        assert_eq!(status(&json, key), "ok", "{}", check(&json, key));
+    }
+    fs::write(path, "[roles.project-lead]\nallow=['*']").unwrap();
+    assert_eq!(status(&env.doctor_json().1, "config.local_toml"), "error");
+}

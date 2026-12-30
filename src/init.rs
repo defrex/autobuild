@@ -100,6 +100,8 @@ pub enum InitRefusal {
     PromotionCollision { paths: Vec<String> },
     /// The personal primary (alone) or the effective config does not load.
     PromotionInvalidConfig { file: String, err: String },
+    /// Finish or roll back the personal journal before switching layouts.
+    IncompleteRoleMigration,
     /// A skill upgrade of `kind` is unresolved (or its evidence cannot be read: `err`).
     UnresolvedUpgrade {
         kind: LayoutKind,
@@ -167,6 +169,7 @@ impl InitRefusal {
             Self::PromotionInvalidConfig { file, err } => {
                 format!("cannot promote: {file} does not load: {err}")
             }
+            Self::IncompleteRoleMigration => "cannot promote during an incomplete personal role migration".into(),
             Self::UnresolvedUpgrade { kind, err } => match err {
                 Some(err) => format!(
                     "cannot promote: could not check for unresolved {kind} skill upgrades: {err}"
@@ -245,6 +248,7 @@ impl InitRefusal {
             Self::PromotionInvalidConfig { file, .. } => format!(
                 "fix {file} (`ab doctor` explains the error), then re-run `ab init --shared`"
             ),
+            Self::IncompleteRoleMigration => "finish `ab skills upgrade --migrate-roles` or run `ab skills upgrade --rollback-roles` first".into(),
             Self::UnresolvedUpgrade { .. } => "finish the skill upgrade with `ab skills upgrade` until `ab skills upgrade --check` passes, then re-run `ab init --shared`".to_string(),
             Self::PromotionPlanChanged => {
                 "re-run `ab init --shared` to preview the current setup".to_string()

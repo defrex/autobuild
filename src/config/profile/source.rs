@@ -257,9 +257,7 @@ impl Source {
             }
             return Ok(Some(path));
         }
-        let legacy_custom =
-            !self.primary.contains_key("role_version") && self.policy.custom_role(old).is_some();
-        let dir = if !legacy_custom && skills::ALL_ROLES.contains(&key.as_str()) {
+        let dir = if skills::ALL_ROLES.contains(&key.as_str()) {
             format!("ab-{key}")
         } else {
             key
