@@ -1225,7 +1225,7 @@ intake_wake = true
     let director_wakes = |board: &autobuild::board::Board| -> Vec<(String, Option<i64>)> {
         board
             .conn()
-            .prepare("SELECT reason, message_id FROM wakes WHERE target = 'director' ORDER BY id")
+            .prepare("SELECT reason, message_id FROM wakes WHERE coalesce(target_instance_id, target) = 'director' ORDER BY id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
