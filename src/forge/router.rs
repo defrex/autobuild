@@ -15,13 +15,13 @@ use ab_forge_protocol::{
     EventPrReview, EventPrUpdated, ForgeEvent,
 };
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use super::{ForgeText, short_sha};
 use crate::board::finalize::{CommitOutcome, FinalizeSource};
 use crate::board::forge::{ForgePost, Guarded, PrObservation};
 use crate::board::queries::row_to_build;
-use crate::board::{Board, Build, PostOptions};
+use crate::board::{Board, Build, Change, PostOptions};
 use crate::config::Config;
 use crate::finalize::{FinalizeEnv, FinalizeRequest, FinalizeShas, finalize_commit_for};
 
@@ -110,46 +110,102 @@ pub fn match_build(
     branch: &str,
     include_merged: bool,
 ) -> Result<Option<Build>> {
-    let ok = |b: &Build| match b.status.as_str() {
-        "aborted" => false,
-        "merged" => include_merged,
-        _ => true,
+    match_in_repo(board, None, build_id, pr_number, branch, include_merged)
+}
+
+/// Watch identifiers are hints only in the legacy lookup above. Mutations require
+/// all supplied identifiers to agree in the watcher's repository.
+fn match_event(
+    board: &Board,
+    ctx: &RouteCtx<'_>,
+    id: Option<&str>,
+    pr: Option<u64>,
+    url: Option<&str>,
+    branch: &str,
+    merged: bool,
+) -> Result<Option<(Build, Change)>> {
+    let repo = crate::git::common_dir(ctx.repo_root)?;
+    let url = url.filter(|s| !s.is_empty());
+    let id = id.filter(|s| !s.is_empty());
+    let number = pr.map(i64::try_from).transpose()?;
+    if number.is_some()
+        && url
+            .and_then(crate::forge::parse_pr_number)
+            .is_some_and(|n| Some(n) != number)
+    {
+        return Ok(None);
+    }
+    let mut q = board.conn().prepare(
+        "SELECT c.id FROM changes c JOIN build_compat b ON b.id=c.build_id
+      WHERE c.repository_id=? AND b.status!='aborted' AND c.landing_state!='aborted'
+      AND (? OR (b.status!='merged' AND c.landing_state!='merged'))
+      AND (?3 IS NULL OR c.id=?3 OR (b.change_count=1 AND (b.id=?3 OR b.slug=?3)))
+      AND (?4='' OR c.branch=?4)
+      AND (?5 IS NULL OR c.pr_number IS NULL OR c.pr_number=?5)
+      AND (?6 IS NULL OR c.pr_url IS NULL OR c.pr_url=?6)
+      AND (?3 IS NOT NULL OR ?4!='' OR c.pr_number=?5 OR c.pr_url=?6)
+      AND NOT EXISTS (SELECT 1 FROM changes other WHERE other.repository_id=c.repository_id
+        AND other.id<>c.id AND other.landing_state IN ('active','queued')
+        AND (other.pr_number=?5 OR other.pr_url=?6)) LIMIT 2",
+    )?;
+    let mut rows = q.query_map(
+        params![repo.to_str(), merged, id, branch, number, url],
+        |r| r.get::<_, String>(0),
+    )?;
+    let Some(key) = rows.next().transpose()? else {
+        return Ok(None);
     };
+    if rows.next().transpose()?.is_some() {
+        return Ok(None);
+    }
+    let c = crate::board::changes::by_id(board.conn(), &key)?;
+    let Some(b) = board.get_build_by_slug(&c.build_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((c.project(b), c)))
+}
+fn owner(board: &Board, b: &Build) -> Result<String> {
+    Ok(board
+        .instance(&b.project_lead_instance_id)?
+        .ok_or_else(|| anyhow::anyhow!("missing Project Lead"))?
+        .address)
+}
+
+fn match_in_repo(
+    board: &Board,
+    repo: Option<&str>,
+    build_id: Option<&str>,
+    pr: Option<u64>,
+    branch: &str,
+    merged: bool,
+) -> Result<Option<Build>> {
     if let Some(id) = build_id.filter(|s| !s.is_empty())
         && let Some(b) = board.get_build_by_slug(id)?
     {
-        return Ok(ok(&b).then_some(b));
+        return Ok((b.status != "aborted"
+            && (merged || b.status != "merged")
+            && b.branch.is_some()
+            && repo.is_none_or(|r| b.repository_id.as_deref() == Some(r)))
+        .then_some(b));
     }
-    if let Some(n) = pr_number {
-        let found = board
-            .conn()
-            .query_row(
-                "SELECT * FROM builds WHERE pr_number = ?1 AND status NOT IN ('merged', 'aborted')
-                 ORDER BY created_at DESC LIMIT 1",
-                params![n as i64],
-                row_to_build,
-            )
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
+    // Keep ambiguous Builds in the candidate set until uniqueness is established.
+    let mut stmt = board.conn().prepare(
+        "SELECT b.* FROM changes c JOIN build_compat b ON b.id=c.build_id
+    WHERE (?1 IS NULL OR c.repository_id=?1)
+    AND CASE WHEN ?2 THEN b.status='merged' ELSE b.status NOT IN ('merged','aborted') END
+    AND CASE WHEN ?3 IS NOT NULL THEN c.pr_number=?3 ELSE c.branch=?4 END LIMIT 2",
+    )?;
+    for (number, finished) in [(pr, false), (None, false), (None, true)] {
+        if finished && !merged {
+            break;
         }
-    }
-    if branch.is_empty() {
-        return Ok(None);
-    }
-    if let Some(b) = board.get_active_build_by_branch(branch, None)? {
-        return Ok(Some(b));
-    }
-    if include_merged {
-        return Ok(board
-            .conn()
-            .query_row(
-                "SELECT * FROM builds WHERE branch = ?1 AND status = 'merged'
-                 ORDER BY updated_at DESC LIMIT 1",
-                params![branch],
-                row_to_build,
-            )
-            .optional()?);
+        if number.is_none() && branch.is_empty() {
+            continue;
+        }
+        let mut rows = stmt.query_map(params![repo, finished, number, branch], row_to_build)?;
+        if let Some(b) = rows.next().transpose()? {
+            return Ok((rows.next().is_none() && b.branch.is_some()).then_some(b));
+        }
     }
     Ok(None)
 }
@@ -190,16 +246,25 @@ fn route_pr_updated(
     ev: &EventPrUpdated,
 ) -> Result<RouteOutcome> {
     let pr = &ev.pr;
-    let Some(build) = match_build(
+    let Some((build, selected)) = match_event(
         board,
+        ctx,
         ev.build_id.as_deref(),
         Some(pr.number).filter(|n| *n > 0),
+        Some(&pr.url),
         &ev.branch,
         false,
     )?
     else {
         return unmatched(ctx, "event.pr_updated", &ev.branch);
     };
+    if (!pr.head_branch.is_empty() && pr.head_branch != selected.branch)
+        || (!pr.base_branch.is_empty()
+            && pr.base_branch != selected.target_branch
+            && !ev.changes.iter().any(|v| v == "base_changed"))
+    {
+        return unmatched(ctx, "event.pr_updated", &ev.branch);
+    }
     let build_ch = board.build_channel(&build)?;
     let obs = PrObservation {
         url: Some(pr.url.as_str()).filter(|u| !u.is_empty()),
@@ -207,9 +272,10 @@ fn route_pr_updated(
         state: pr.state.as_board_state(),
         head_sha: Some(pr.head_sha.as_str()).filter(|h| !h.is_empty()),
     };
-    if fenced(board.apply_forge_pr_observation(ctx.guard, &build.id, &obs)?).is_none() {
+    if fenced(board.observe(ctx.guard, &build.id, &obs, Some(&selected))?).is_none() {
         return Ok(RouteOutcome::Fenced);
     }
+    let selected = crate::board::changes::by_id(board.conn(), &selected.id)?;
     let n = Some(pr.number).filter(|n| *n > 0);
     for change in &ev.changes {
         let (key_part, body) = match change.as_str() {
@@ -232,7 +298,7 @@ fn route_pr_updated(
                     pr_label(n),
                     url_part(Some(pr.url.as_str()).filter(|u| !u.is_empty())),
                     ForgeText(&pr.base_branch),
-                    build.target_branch
+                    build.target_branch.as_deref().unwrap_or("—")
                 ),
             ),
             _ => continue,
@@ -240,15 +306,16 @@ fn route_pr_updated(
         let key = format!(
             "pr:{}:{}:{}",
             n.map(|n| n.to_string())
-                .unwrap_or_else(|| build.branch.clone()),
+                .unwrap_or_else(|| build.branch.clone().unwrap_or_default()),
             change,
             key_part
         );
-        if fenced(board.record_forge_event_and_post(
+        if fenced(board.record_event(
             ctx.guard,
             &key,
             &build.id,
             &[build_post(&build_ch, body)],
+            Some(&selected),
         )?)
         .is_none()
         {
@@ -263,10 +330,12 @@ fn route_ci_status(
     ctx: &RouteCtx<'_>,
     ev: &EventCiStatus,
 ) -> Result<RouteOutcome> {
-    let Some(build) = match_build(
+    let Some((build, selected)) = match_event(
         board,
+        ctx,
         ev.build_id.as_deref(),
         ev.pr_number,
+        ev.pr_url.as_deref(),
         &ev.branch,
         false,
     )?
@@ -280,9 +349,10 @@ fn route_ci_status(
         state: None,
         head_sha: Some(ev.head_sha.as_str()).filter(|h| !h.is_empty()),
     };
-    if fenced(board.apply_forge_pr_observation(ctx.guard, &build.id, &obs)?).is_none() {
+    if fenced(board.observe(ctx.guard, &build.id, &obs, Some(&selected))?).is_none() {
         return Ok(RouteOutcome::Fenced);
     }
+    let selected = crate::board::changes::by_id(board.conn(), &selected.id)?;
     let n = ev.pr_number.or(build.pr_number.map(|n| n as u64));
     let sha7 = ForgeText(short_sha(&ev.head_sha, 7)).to_string();
     let posts = match ev.state {
@@ -324,7 +394,8 @@ fn route_ci_status(
             )];
             if build.status == "ready_to_merge" {
                 posts.push(merges_post(format!(
-                    "@director CI passed on {} for `{}` (ready to merge).",
+                    "@{} CI passed on {} for `{}` (ready to merge).",
+                    owner(board, &build)?,
                     pr_label(n),
                     build.slug
                 )));
@@ -338,13 +409,13 @@ fn route_ci_status(
     let key = format!(
         "ci:{}:{}:{}:{}",
         n.map(|n| n.to_string())
-            .unwrap_or_else(|| build.branch.clone()),
+            .unwrap_or_else(|| build.branch.clone().unwrap_or_default()),
         ev.head_sha,
         ev.state.as_str(),
         names.join(",")
     );
     Ok(
-        match board.record_forge_event_and_post(ctx.guard, &key, &build.id, &posts)? {
+        match board.record_event(ctx.guard, &key, &build.id, &posts, Some(&selected))? {
             Guarded::Fenced => RouteOutcome::Fenced,
             Guarded::Done(_) => RouteOutcome::Routed,
         },
@@ -365,10 +436,12 @@ fn route_pr_review(
     ctx: &RouteCtx<'_>,
     ev: &EventPrReview,
 ) -> Result<RouteOutcome> {
-    let Some(build) = match_build(
+    let Some((build, selected)) = match_event(
         board,
+        ctx,
         ev.build_id.as_deref(),
         ev.pr_number,
+        ev.pr_url.as_deref(),
         &ev.branch,
         false,
     )?
@@ -380,7 +453,7 @@ fn route_pr_review(
     let key = format!(
         "review:{}:{}",
         n.map(|n| n.to_string())
-            .unwrap_or_else(|| build.branch.clone()),
+            .unwrap_or_else(|| build.branch.clone().unwrap_or_default()),
         ev.event_id
     );
     // Agent-authored posts (forge.md §7.1, always) and suppressed bot activity are recorded
@@ -417,7 +490,7 @@ fn route_pr_review(
         )]
     };
     Ok(
-        match board.record_forge_event_and_post(ctx.guard, &key, &build.id, &posts)? {
+        match board.record_event(ctx.guard, &key, &build.id, &posts, Some(&selected))? {
             Guarded::Fenced => RouteOutcome::Fenced,
             Guarded::Done(_) => RouteOutcome::Routed,
         },
@@ -435,36 +508,54 @@ fn route_pr_merged(
     ctx: &RouteCtx<'_>,
     ev: &EventPrMerged,
 ) -> Result<RouteOutcome> {
-    let Some(build) = match_build(
+    let Some((build, selected)) = match_event(
         board,
+        ctx,
         ev.build_id.as_deref(),
         ev.pr_number,
+        ev.pr_url.as_deref(),
         &ev.branch,
         true,
     )?
     else {
         return unmatched(ctx, "event.pr_merged", &ev.branch);
     };
-    if build.status == "merged" {
+    if ev.target_branch != selected.target_branch || ev.branch != selected.branch {
+        return unmatched(ctx, "event.pr_merged", &ev.branch);
+    }
+    if selected.landing_state == "merged" {
         // A4: a duplicate resumes an incomplete journal (via the finalizer) or is a no-op.
-        if board
-            .get_build_finalization(&build.id)?
-            .is_some_and(|j| !j.is_complete())
-        {
+        if Board::journal_for(board.conn(), &selected.id)?.is_some_and(|j| !j.is_complete()) {
             nudge(ctx);
         }
         return Ok(RouteOutcome::Routed);
     }
-    let obs = PrObservation {
-        url: ev.pr_url.as_deref().filter(|u| !u.is_empty()),
-        number: ev.pr_number.map(|n| n as i64),
-        state: None,
-        head_sha: None,
-    };
-    if fenced(board.apply_forge_pr_observation(ctx.guard, &build.id, &obs)?).is_none() {
-        return Ok(RouteOutcome::Fenced);
+    let mut head = ev.head_sha.clone().filter(|v| !v.is_empty());
+    if head.is_none()
+        && (selected.landing_state == "queued"
+            || build.change_count > 1
+            || build.completion_mode == "explicit")
+    {
+        let got = crate::forge::client::ForgeAdapterClient::for_config(ctx.repo_root, ctx.config)?
+            .pr_get(&ab_forge_protocol::PrGetParams {
+                pr_number: ev.pr_number,
+                pr_url: ev.pr_url.clone(),
+                branch: Some(ev.branch.clone()),
+                include_merge_status: false,
+            })?;
+        let Some(pr) = got.pr else {
+            return unmatched(ctx, "event.pr_merged", &ev.branch);
+        };
+        selected.validate_pr(&pr)?;
+        anyhow::ensure!(pr.merged, "cannot confirm merged PR for event without head");
+        head = Some(pr.head_sha);
     }
-    let build = board.get_build_by_slug(&build.id)?.unwrap_or(build);
+    if (build.change_count > 1 || build.completion_mode == "explicit")
+        && ev.pr_number.is_none()
+        && ev.pr_url.as_deref().is_none_or(str::is_empty)
+    {
+        return unmatched(ctx, "event.pr_merged", &ev.branch);
+    }
     let merged_by = ev.merged_by.clone().filter(|s| !s.is_empty());
     let req = FinalizeRequest {
         source: FinalizeSource::ForgeEvent,
@@ -478,11 +569,7 @@ fn route_pr_merged(
         // The PR stays in `pr_number`, the PR label and the journal; repeating it here made
         // `ab status` print "via PR #77 PR #77 [merged]".
         summary: "Merged into target branch via the forge".to_string(),
-        shas: FinalizeShas::from_pr_fields(
-            ev.merge_commit_sha.as_deref(),
-            build.pr_head_sha.as_deref(),
-            build.head_sha.as_deref(),
-        ),
+        shas: FinalizeShas::from_pr_fields(ev.merge_commit_sha.as_deref(), head.as_deref(), None),
         pr_backed: true,
         pr_number: ev.pr_number.map(|n| n as i64).or(build.pr_number),
         merged_by,
@@ -495,7 +582,7 @@ fn route_pr_merged(
     let commit = finalize_commit_for(env, &build.id, &req);
     // The same commit point as `finalize_merged_build` (debug env hooks only on this path).
     crate::finalize::fire_env_point(&crate::finalize::FinalizePoint::BeforeCommit);
-    match board.commit_build_finalization(ctx.guard, &commit)? {
+    match board.commit_change(ctx.guard, &commit, Some(&selected))? {
         Guarded::Fenced => Ok(RouteOutcome::Fenced),
         Guarded::Done(CommitOutcome::Committed { .. }) => {
             (ctx.log)(format!(
@@ -520,10 +607,12 @@ fn route_pr_closed(
     ctx: &RouteCtx<'_>,
     ev: &EventPrClosed,
 ) -> Result<RouteOutcome> {
-    let Some(build) = match_build(
+    let Some((build, selected)) = match_event(
         board,
+        ctx,
         ev.build_id.as_deref(),
         ev.pr_number,
+        ev.pr_url.as_deref(),
         &ev.branch,
         false,
     )?
@@ -547,7 +636,8 @@ fn route_pr_closed(
     )];
     if build.status == "ready_to_merge" {
         posts.push(merges_post(format!(
-            "@director {} for `{}` was closed without merging{who}.",
+            "@{} {} for `{}` was closed without merging{who}.",
+            owner(board, &build)?,
             pr_label(n),
             build.slug
         )));
@@ -555,16 +645,18 @@ fn route_pr_closed(
     let key = format!(
         "closed:{}:{}",
         n.map(|n| n.to_string())
-            .unwrap_or_else(|| build.branch.clone()),
+            .unwrap_or_else(|| build.branch.clone().unwrap_or_default()),
         ev.closed_at.as_deref().unwrap_or("na")
     );
-    if fenced(board.record_forge_event_and_post(ctx.guard, &key, &build.id, &posts)?).is_none() {
+    if fenced(board.record_event(ctx.guard, &key, &build.id, &posts, Some(&selected))?).is_none() {
         return Ok(RouteOutcome::Fenced);
     }
-    Ok(match board.mark_forge_pr_closed(ctx.guard, &build.id)? {
-        Guarded::Fenced => RouteOutcome::Fenced,
-        Guarded::Done(_) => RouteOutcome::Routed,
-    })
+    Ok(
+        match board.close_pr(ctx.guard, &build.id, Some(&selected))? {
+            Guarded::Fenced => RouteOutcome::Fenced,
+            Guarded::Done(_) => RouteOutcome::Routed,
+        },
+    )
 }
 
 fn route_diagnostic(

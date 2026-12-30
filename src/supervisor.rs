@@ -28,10 +28,9 @@ use crate::config::{
 };
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
-    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_lead_prompt_with,
-    compose_reactive_director_prompt_with, compose_specialist_prompt_config,
-    format_pending_timers_section, fresh_launch_mode, is_shutdown_interruption,
-    run_headless_turn_with,
+    CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_assigned_lead_prompt,
+    compose_project_prompt, format_pending_timers_section, fresh_launch_mode,
+    is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::{EffectiveRunner, RunnerTarget};
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
@@ -50,6 +49,7 @@ pub mod health_check;
 pub mod lifecycle;
 mod mechanical_upgrade;
 pub mod orphan;
+pub mod ownership;
 pub mod reconcile;
 pub mod skill_upgrade_notice;
 
@@ -285,6 +285,7 @@ enum ConfigReloadOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TicketWatchConfigKey {
+    root: PathBuf,
     base_branch: String,
     tickets: TicketsConfig,
 }
@@ -329,7 +330,7 @@ impl TicketWatchWorker {
 /// spurious refusal (a sibling thread's fork-to-exec window, see `worktree_lock`) costs one tick.
 const ADMISSION_LOCK_GRACE: Duration = Duration::ZERO;
 
-/// T-76: Supervisor admission escalates a worktree-lock refusal only if the same build was already
+/// T-76: Supervisor admission escalates a worktree-lock refusal only if the same resource was already
 /// refused in an EARLIER tick, with no successful acquisition since. A single short fork-to-exec
 /// window normally overlaps one tick, so it no longer yields a stale-lock notice by itself. This is
 /// a mitigation, not a guarantee: a child descheduled between fork and exec for longer than a tick
@@ -338,37 +339,37 @@ const ADMISSION_LOCK_GRACE: Duration = Duration::ZERO;
 #[cfg_attr(not(unix), allow(dead_code))] // only Unix admission takes the lock
 struct LockRefusalStrikes {
     tick: u64,
-    /// Build key → tick of the first refusal of the current streak.
+    /// Writer resource → tick of the first refusal of the current streak.
     first_refused: HashMap<String, u64>,
 }
 
 impl LockRefusalStrikes {
-    /// Start of the admission loop: advances the tick and drops entries whose build has no queued
+    /// Start of the admission loop: advances the tick and drops entries whose resource has no queued
     /// write job in this tick's snapshot (a streak needs a continuously queued writer).
-    fn begin_tick<'a>(&mut self, queued_write_builds: impl IntoIterator<Item = &'a str>) {
+    fn begin_tick<'a>(&mut self, queued_resources: impl IntoIterator<Item = &'a str>) {
         self.tick += 1;
         if self.first_refused.is_empty() {
             return;
         }
-        let live: HashSet<&str> = queued_write_builds.into_iter().collect();
+        let live: HashSet<&str> = queued_resources.into_iter().collect();
         self.first_refused.retain(|k, _| live.contains(k.as_str()));
     }
 
     /// Records a refusal. `true` (escalation allowed) only if the streak began in an earlier tick;
     /// same-tick repeats never authorize escalation.
-    fn refused(&mut self, build_key: &str) -> bool {
-        match self.first_refused.get(build_key) {
+    fn refused(&mut self, resource: &str) -> bool {
+        match self.first_refused.get(resource) {
             Some(&first) => first < self.tick,
             None => {
-                self.first_refused.insert(build_key.to_string(), self.tick);
+                self.first_refused.insert(resource.to_string(), self.tick);
                 false
             }
         }
     }
 
     /// A successful `flock` resets the streak.
-    fn acquired(&mut self, build_key: &str) {
-        self.first_refused.remove(build_key);
+    fn acquired(&mut self, resource: &str) {
+        self.first_refused.remove(resource);
     }
 }
 
@@ -402,6 +403,9 @@ impl BoundedDedupSet {
 }
 
 pub struct Supervisor {
+    admission: Option<ownership::Admission>,
+    profile: Option<crate::context::RuntimeContext>,
+    db: PathBuf,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The layout pinned for this session (docs/design/setup.md §1); `None` while the checkout
@@ -421,12 +425,12 @@ pub struct Supervisor {
     last_config_error: Option<String>,
     last_config_warnings: Vec<String>,
     log_sink: SupervisorLogSink,
-    ticket_watch: Option<TicketWatchWorker>,
+    ticket_watch: Vec<TicketWatchWorker>,
     finalizer: Option<finalizer::FinalizerWorker>,
     skill_home: Option<PathBuf>,
     retry_upgrade: bool,
     upgrades: Option<mechanical_upgrade::Worker>,
-    forge_watch: Option<forge_watch::ForgeWatchWorker>,
+    forge_watch: Vec<forge_watch::ForgeWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
     /// Test-only `[forge].poll_interval_seconds` override applied to the forge watch worker's
@@ -492,18 +496,52 @@ impl Supervisor {
     }
 
     pub fn with_log_sink(repo_root: PathBuf, config: Config, log_sink: SupervisorLogSink) -> Self {
+        let db = board_db_path(&repo_root);
+        let layout = resolve_layout(&repo_root).layout().ok();
+        Self::construct(repo_root, config, log_sink, db, layout)
+    }
+    pub fn for_profile(
+        ctx: crate::context::RuntimeContext,
+        admission: ownership::Admission,
+    ) -> Self {
+        let mut sup = Self::construct(
+            ctx.identity.state.clone(),
+            Config {
+                runtime: ctx.current().runtime.clone(),
+                ..Default::default()
+            },
+            SupervisorLogSink::Stderr,
+            ctx.identity.db(),
+            None,
+        );
+        sup.profile = Some(ctx);
+        sup.with_admission(admission)
+    }
+    pub fn with_admission(mut self, admission: ownership::Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+    fn construct(
+        repo_root: PathBuf,
+        config: Config,
+        log_sink: SupervisorLogSink,
+        db: PathBuf,
+        layout: Option<Layout>,
+    ) -> Self {
         let fenced = Arc::new(AtomicBool::new(false));
         let hooks = {
             let sink = log_sink.clone();
             crate::hooks::manager::HookManager::new(
                 repo_root.clone(),
-                board_db_path(&repo_root),
+                db.clone(),
                 Arc::clone(&fenced),
                 Arc::new(move |line| sink.log(line)),
             )
         };
-        let layout = resolve_layout(&repo_root).layout().ok();
         Self {
+            admission: None,
+            profile: None,
+            db,
             repo_root,
             config,
             layout,
@@ -519,12 +557,12 @@ impl Supervisor {
             last_config_error: None,
             last_config_warnings: Vec::new(),
             log_sink,
-            ticket_watch: None,
+            ticket_watch: Vec::new(),
             finalizer: None,
             skill_home: std::env::var_os("HOME").map(PathBuf::from),
             retry_upgrade: false,
             upgrades: None,
-            forge_watch: None,
+            forge_watch: Vec::new(),
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
             forge_poll_interval_override: None,
@@ -622,55 +660,67 @@ impl Supervisor {
 
     /// Stops and joins the background ticket adapter watch worker, if running.
     pub fn stop_ticket_watch(&mut self) {
-        if let Some(mut worker) = self.ticket_watch.take() {
+        for mut worker in self.ticket_watch.drain(..) {
             worker.stop_and_join();
         }
     }
 
     /// Stops and joins the forge watch worker, if running.
     pub fn stop_forge_watch(&mut self) {
-        if let Some(mut worker) = self.forge_watch.take() {
+        for mut worker in self.forge_watch.drain(..) {
             worker.stop_and_join();
         }
     }
 
     /// Starts, restarts (config change) or stops (provider = local) the forge watch.
     fn sync_forge_watch(&mut self) {
-        if !self.config.forge.is_enabled() {
-            if self.forge_watch.is_some() {
-                self.stop_forge_watch();
-                self.log_sink
-                    .log("[ab up] stopped forge adapter watch (forge.provider switched to local)");
-            }
+        if self.is_fenced() {
+            self.stop_forge_watch();
             return;
         }
+        let mut desired = Vec::new();
+        if let Some(ctx) = &self.profile {
+            for (name, b) in &ctx.identity.checkouts {
+                if let Ok(repo) = ctx.current().repo(name)
+                    && repo.forge.is_enabled()
+                {
+                    desired.push(forge_watch::ForgeWatchConfigKey {
+                        root: b.main_root.clone(),
+                        base_branch: repo.base_branch.clone(),
+                        forge: repo.forge.clone(),
+                    });
+                }
+            }
+        } else if self.config.forge.is_enabled() {
+            desired.push(forge_watch::ForgeWatchConfigKey {
+                root: self.repo_root.clone(),
+                base_branch: self.config.base_branch.clone(),
+                forge: self.config.forge.clone(),
+            });
+        }
+        if self.forge_watch.iter().map(|w| &w.config_key).eq(&desired) {
+            return;
+        }
+        self.stop_forge_watch();
+        for key in desired {
+            self.start_forge_watch(key);
+        }
+    }
+    fn start_forge_watch(&mut self, desired_key: forge_watch::ForgeWatchConfigKey) {
         let Some(holder) = self.holder.clone() else {
             return;
         };
-        let desired_key = forge_watch::ForgeWatchConfigKey {
-            base_branch: self.config.base_branch.clone(),
-            forge: self.config.forge.clone(),
-        };
-        if self
-            .forge_watch
-            .as_ref()
-            .is_some_and(|w| w.config_key == desired_key)
-        {
-            return;
-        }
-        if self.forge_watch.is_some() {
-            self.stop_forge_watch();
-            self.log_sink
-                .log("[ab up] restarting forge adapter watch after config change");
-        }
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut worker_config = self.config.clone();
+        worker_config.forge = desired_key.forge.clone();
+        worker_config.base_branch = desired_key.base_branch.clone();
         if let Some(secs) = self.forge_poll_interval_override {
             worker_config.forge.poll_interval_seconds = secs;
         }
         let params = forge_watch::ForgeWatchParams {
-            repo_root: self.repo_root.clone(),
+            db: self.db.clone(),
+            repo_root: desired_key.root.clone(),
             config: worker_config,
             log_sink: self.log_sink.clone(),
             stop_signal: Arc::clone(&stop_signal),
@@ -686,7 +736,7 @@ impl Supervisor {
             .spawn(move || forge_watch::run_forge_watch_loop(params))
         {
             Ok(handle) => {
-                self.forge_watch = Some(forge_watch::ForgeWatchWorker {
+                self.forge_watch.push(forge_watch::ForgeWatchWorker {
                     config_key: desired_key,
                     stop_signal,
                     stop_flag,
@@ -700,66 +750,81 @@ impl Supervisor {
     }
 
     fn sync_ticket_watch(&mut self) {
-        if self.config.tickets.source == "local" {
-            if self.ticket_watch.is_some() {
-                self.stop_ticket_watch();
-                self.log_sink.log(
-                    "[ab up] stopped ticket adapter watch worker (tickets.source switched to local)",
-                );
-            }
+        if self.is_fenced() {
+            self.stop_ticket_watch();
             return;
         }
-
-        let desired_key = TicketWatchConfigKey {
-            base_branch: self.config.base_branch.clone(),
-            tickets: self.config.tickets.clone(),
-        };
+        let mut desired = Vec::new();
+        if let Some(ctx) = &self.profile {
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, t) in &ctx.current().trackers {
+                if t.source != "local" && seen.insert(t.source_id()) {
+                    let (root, cfg) = ctx
+                        .current()
+                        .tracker_config(name)
+                        .expect("validated tracker");
+                    if cfg.tickets.project_lead.is_some() {
+                        desired.push((root, cfg));
+                    }
+                }
+            }
+        } else if self.config.tickets.source != "local" {
+            desired.push((self.repo_root.clone(), self.config.clone()));
+        }
+        let keys: Vec<_> = desired
+            .iter()
+            .map(|(root, c)| TicketWatchConfigKey {
+                root: root.clone(),
+                base_branch: c.base_branch.clone(),
+                tickets: c.tickets.clone(),
+            })
+            .collect();
         if self
             .ticket_watch
-            .as_ref()
-            .is_some_and(|w| w.config_key == desired_key)
+            .iter()
+            .map(|w| &w.config_key)
+            .eq(keys.iter())
         {
             return;
         }
-        if self.ticket_watch.is_some() {
-            self.stop_ticket_watch();
-            self.log_sink
-                .log("[ab up] restarting ticket adapter watch worker after config change");
-        }
+        self.stop_ticket_watch();
+        for ((repo_root, config), desired_key) in desired.into_iter().zip(keys) {
+            let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let params = TicketWatchParams {
+                fenced: self.fenced.clone(),
+                repo_root,
+                db_path: self.db.clone(),
+                profile: self.profile.is_some(),
+                config,
+                log_sink: self.log_sink.clone(),
+                stop_signal: Arc::clone(&stop_signal),
+                stop_flag: Arc::clone(&stop_flag),
+                backoff_bounds: self.watch_backoff_bounds,
+                backoff_reset_after: self.watch_backoff_reset_after,
+                startup_failures: Arc::clone(&self.watch_startup_failures),
+            };
 
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let params = TicketWatchParams {
-            repo_root: self.repo_root.clone(),
-            config: self.config.clone(),
-            log_sink: self.log_sink.clone(),
-            stop_signal: Arc::clone(&stop_signal),
-            stop_flag: Arc::clone(&stop_flag),
-            backoff_bounds: self.watch_backoff_bounds,
-            backoff_reset_after: self.watch_backoff_reset_after,
-            startup_failures: Arc::clone(&self.watch_startup_failures),
-        };
-
-        match thread::Builder::new()
-            .name("ab-ticket-watch".to_string())
-            .spawn(move || run_ticket_watch_loop(params))
-        {
-            Ok(handle) => {
-                self.ticket_watch = Some(TicketWatchWorker {
-                    config_key: desired_key,
-                    stop_signal,
-                    stop_flag,
-                    handle: Some(handle),
-                });
-            }
-            Err(err) => {
-                self.log_sink.log(format!(
-                    "[ab up] warning: failed to spawn ticket adapter watch thread: {err}"
-                ));
+            match thread::Builder::new()
+                .name("ab-ticket-watch".to_string())
+                .spawn(move || run_ticket_watch_loop(params))
+            {
+                Ok(handle) => {
+                    self.ticket_watch.push(TicketWatchWorker {
+                        config_key: desired_key,
+                        stop_signal,
+                        stop_flag,
+                        handle: Some(handle),
+                    });
+                }
+                Err(err) => {
+                    self.log_sink.log(format!(
+                        "[ab up] warning: failed to spawn ticket adapter watch thread: {err}"
+                    ));
+                }
             }
         }
     }
-
     /// Registry of live headless-turn process groups owned by this supervisor.
     pub fn process_registry(&self) -> Arc<TurnProcessRegistry> {
         Arc::clone(&self.process_registry)
@@ -924,6 +989,11 @@ impl Supervisor {
             return ConfigReloadOutcome::Unchanged;
         }
 
+        if self.config.migrated_name().is_some() && observed.active == FileState::Missing {
+            self.last_config_state = Some(observed);
+            return self
+                .record_config_error("restore primary and restart ab up for role rollback".into());
+        }
         if observed.active == FileState::Missing && observed.local == FileState::Missing {
             self.last_config_state = Some(observed);
             self.last_config_error = None;
@@ -952,12 +1022,35 @@ impl Supervisor {
         // Remember the observation either way, so unchanged rejected bytes are not re-logged.
         self.last_config_state = Some(observed);
         match Config::from_sources_at(&sources, &primary_path) {
-            Ok(new_cfg) => {
-                let sync = if new_cfg.channels.values().any(|c| c.enabled) {
-                    Board::open_and_init(&board_db_path(&self.repo_root))
-                        .and_then(|mut b| b.ensure_custom_channels(&new_cfg.channels))
-                } else {
+            Ok(mut new_cfg) => {
+                if self.config.migrated_name() != new_cfg.migrated_name()
+                    || crate::skill_upgrade::migration::incomplete(&self.repo_root).unwrap_or(true)
+                {
+                    return self.record_config_error(
+                        "role transition pending, complete migration and restart ab up".into(),
+                    );
+                }
+                new_cfg.tickets.resolve_checkout(&self.repo_root);
+                let sync = if !board_db_path(&self.repo_root).exists()
+                    && !new_cfg.channels.values().any(|c| c.enabled)
+                    && new_cfg.enabled_reactive_names().is_empty()
+                {
                     Ok(())
+                } else {
+                    Board::open_for_root(
+                        &board_db_path(&self.repo_root),
+                        new_cfg.explicit_seed(),
+                        &self.repo_root,
+                    )
+                    .and_then(|mut b| {
+                        anyhow::ensure!(!self.is_fenced(), LeaseLost);
+                        b.sync_instances(&new_cfg, &self.repo_root)?;
+                        b.ensure_custom_channels(&new_cfg.channels)?;
+                        if self.admission.is_some() {
+                            b.pin_checkout(&self.repo_root, &new_cfg)?;
+                        }
+                        Ok(())
+                    })
                 };
                 if let Err(err) = sync {
                     self.last_config_state = None;
@@ -978,9 +1071,8 @@ impl Supervisor {
                     primary_label.to_string()
                 };
                 self.log_sink.log(format!(
-                    "[ab up] reloaded {files} (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
-                    self.config.director.mode,
-                    self.config.director.health_check_interval_seconds,
+                    "[ab up] reloaded {files} ({}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
+                    self.config.lead_modes(),
                     self.config.runtime.max_concurrent_turns,
                     self.config.runtime.poll_interval_ms,
                     self.config.runtime.turn_timeout_seconds,
@@ -1019,8 +1111,41 @@ impl Supervisor {
         if self.holder.is_some() {
             return Ok(());
         }
-        let db_path = board_db_path(&self.repo_root);
-        let mut board = Board::open_and_init(&db_path)?;
+        if self.admission.is_none() {
+            self.admission =
+                Some(crate::context::RuntimeContext::legacy(&self.repo_root)?.admit(&[])?);
+        }
+        let db_path = self.db.clone();
+        let identity = &self.admission.as_ref().unwrap().identity;
+        let mut board = Board::open_bound(identity)?;
+        board.migrate_as(
+            self.config.explicit_seed(),
+            &identity.checkouts.values().cloned().collect::<Vec<_>>(),
+        )?;
+        if let Some(ctx) = &self.profile {
+            board.sync_profile(ctx.current())?;
+            self.config.channels = ctx.current().channels.clone();
+            self.config.hooks = ctx.current().hooks.clone();
+            self.hooks.children = self
+                .config
+                .hooks
+                .keys()
+                .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
+                .collect::<Result<_>>()?;
+        } else {
+            if self.config.migrated_name().is_some()
+                || board.transition_pending(&self.repo_root)?
+                || board
+                    .instance("director")?
+                    .is_some_and(|i| i.address != "director")
+            {
+                self.config = crate::board::director_migration::load(&self.repo_root)?;
+            }
+            board.sync_instances(&self.config, &self.repo_root)?;
+            if Config::load(&self.repo_root).is_ok_and(|disk| disk == self.config) {
+                board.pin_checkout(&self.repo_root, &self.config)?;
+            }
+        }
         board.ensure_custom_channels(&self.config.channels)?;
         let ours = SupervisorHolder::current();
         match acquire_supervisor_lease(&mut board, &ours)? {
@@ -1065,60 +1190,65 @@ impl Supervisor {
             LEASE_RENEW_INTERVAL,
             move |line| log_sink.log(line),
         ));
-        // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
-        // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
-        // child cannot hold up exit.
-        let stop = Arc::new(AtomicBool::new(false));
-        let pass_done = Arc::new(AtomicBool::new(false));
-        let watcher = {
-            let (stop, done, signal) = (
-                Arc::clone(&stop),
-                Arc::clone(&pass_done),
-                self.shutdown.clone(),
-            );
-            thread::spawn(move || {
-                while !done.load(Ordering::SeqCst) {
-                    if signal.wait_timeout(Duration::from_millis(50)) {
-                        stop.store(true, Ordering::SeqCst);
-                        return;
+        {
+            // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
+            // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
+            // child cannot hold up exit.
+            let stop = Arc::new(AtomicBool::new(false));
+            let pass_done = Arc::new(AtomicBool::new(false));
+            let watcher = {
+                let (stop, done, signal) = (
+                    Arc::clone(&stop),
+                    Arc::clone(&pass_done),
+                    self.shutdown.clone(),
+                );
+                thread::spawn(move || {
+                    while !done.load(Ordering::SeqCst) {
+                        if signal.wait_timeout(Duration::from_millis(50)) {
+                            stop.store(true, Ordering::SeqCst);
+                            return;
+                        }
                     }
-                }
-            })
-        };
-        let log_sink = self.log_sink.clone();
-        if let Err(err) = finalizer::finalizer_pass(
-            &self.repo_root,
-            &self.config,
-            &encoded,
-            &self.workers,
-            &stop,
-            &move |line| log_sink.log(line),
-        ) {
-            self.log_sink
-                .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
-        }
-
-        // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
-        // that just landed is not reported as pending. Never fatal. The pinned layout picks the
-        // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
-        // (#1667). An unresolved dual-primary conflict (no pinned layout) skips detection.
-        if let Some(layout) = self.layout.as_ref() {
-            let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
-                &mut board,
+                })
+            };
+            let log_sink = self.log_sink.clone();
+            if let Err(err) = finalizer::pass(
+                &self.repo_root,
+                &self.config,
+                self.profile
+                    .as_ref()
+                    .map(crate::finalize::terminal::Profile::capture)
+                    .as_ref(),
                 &encoded,
-                layout,
-                &crate::skills::SkillDistribution::embedded(),
-                env!("CARGO_PKG_VERSION"),
-                self.skill_home.as_deref(),
-                stop.clone(),
-            );
-            self.retry_upgrade = outcome.outcome.retry();
-            if let Some(line) = outcome.log_line() {
-                self.log_sink.log(line);
+                &self.workers,
+                &stop,
+                &move |line| log_sink.log(line),
+            ) {
+                self.log_sink
+                    .log(format!("[ab up] startup finalizer pass failed: {err:#}"));
             }
+            // Skill-upgrade detection (ADR 017 §4.1), after the finalizer pass so an upgrade build
+            // that just landed is not reported as pending. Never fatal. The pinned layout picks the
+            // tree and scope: shared posts the `#intake` notice, personal a local `#general` notice
+            // (#1667). An unresolved dual-primary conflict (no pinned layout) skips detection.
+            if let Some(layout) = self.layout.as_ref() {
+                let outcome = skill_upgrade_notice::notify_skill_upgrade_if_pending(
+                    &mut board,
+                    &encoded,
+                    layout,
+                    &crate::skills::SkillDistribution::embedded(),
+                    env!("CARGO_PKG_VERSION"),
+                    self.skill_home.as_deref(),
+                    stop.clone(),
+                );
+                self.retry_upgrade = outcome.outcome.retry();
+                if let Some(line) = outcome.log_line() {
+                    self.log_sink.log(line);
+                }
+            }
+            pass_done.store(true, Ordering::SeqCst);
+            let _ = watcher.join();
         }
-        pass_done.store(true, Ordering::SeqCst);
-        let _ = watcher.join();
         // Durable restart (ADR 021 §4): record our version and drop requests aimed at an
         // earlier incarnation. Never fatal.
         let rt = crate::board::restart::SupervisorRuntime::new(
@@ -1159,7 +1289,7 @@ impl Supervisor {
         self.probe = Some(crate::restart::probe::VersionProbeWorker::spawn(
             crate::restart::probe::ProbeWorkerParams {
                 cmd,
-                db_path: board_db_path(&self.repo_root),
+                db_path: self.db.clone(),
                 holder,
                 running,
                 recorded: self.runtime_recorded.then_some(None),
@@ -1180,6 +1310,9 @@ impl Supervisor {
         self.finalizer = Some(finalizer::FinalizerWorker::spawn(
             self.repo_root.clone(),
             self.config.clone(),
+            self.profile
+                .as_ref()
+                .map(crate::finalize::terminal::Profile::capture),
             holder,
             self.workers.clone(),
             self.log_sink.clone(),
@@ -1209,6 +1342,7 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
         let log = move |line: String| log_sink.log(line);
         let rec = reconcile::Reconciler {
+            profile: self.profile.as_ref().map(|ctx| ctx.current()),
             repo_root: &self.repo_root,
             config: &self.config,
             guard,
@@ -1372,10 +1506,10 @@ impl Supervisor {
         if let Some(w) = &self.upgrades {
             w.stop.store(true, Ordering::SeqCst);
         }
-        if let Some(w) = &self.ticket_watch {
+        for w in &self.ticket_watch {
             w.request_stop();
         }
-        if let Some(w) = &self.forge_watch {
+        for w in &self.forge_watch {
             w.request_stop();
         }
         if let Some(f) = &self.finalizer {
@@ -1412,7 +1546,7 @@ impl Supervisor {
                 .log("[ab up] drain deadline passed before releasing the supervisor lease");
             return false;
         };
-        let res = Board::open(&board_db_path(&self.repo_root)).and_then(|mut b| {
+        let res = Board::open(&self.db).and_then(|mut b| {
             b.conn().busy_timeout(left)?;
             b.release_supervisor_and_restart_rows(holder)
         });
@@ -1500,6 +1634,109 @@ impl Supervisor {
     ///
     /// Returns the number of worker threads launched during this tick.
     pub fn tick_once(&mut self) -> Result<usize> {
+        if self.is_fenced() {
+            self.stop_ticket_watch();
+            self.stop_forge_watch();
+            return Ok(0);
+        }
+        if let Some(ctx) = &mut self.profile {
+            let mut board = ctx.open_existing()?;
+            match ctx.reload() {
+                Err(e) => self
+                    .log_sink
+                    .log(format!("[ab up] keeping previous profile: {e:#}")),
+                Ok(true) => {
+                    let p = ctx.current();
+                    if self.fenced.load(Ordering::SeqCst) {
+                        self.stop_ticket_watch();
+                        self.stop_forge_watch();
+                        return Ok(0);
+                    }
+                    let fence = self.fenced.clone();
+                    board
+                        .conn()
+                        .commit_hook(Some(move || fence.load(Ordering::SeqCst)));
+                    board.sync_profile(p)?;
+                    self.config.runtime = p.runtime.clone();
+                    board.ensure_custom_channels(&p.channels)?;
+                    self.hooks.children = p
+                        .hooks
+                        .keys()
+                        .map(|n| Ok((n.clone(), ctx.hook_child(n)?)))
+                        .collect::<Result<_>>()?;
+                    self.config.hooks = p.hooks.clone();
+                    self.config.channels = p.channels.clone();
+                    if let Some(worker) = self.finalizer.take() {
+                        worker.stop_and_join();
+                        self.start_finalizer();
+                        self.stop_forge_watch();
+                    }
+                }
+                Ok(false) => {}
+            }
+            self.sync_ticket_watch();
+            self.sync_forge_watch();
+            self.hooks
+                .sync(&self.config, self.holder.as_deref(), self.is_fenced());
+            if self.is_fenced() {
+                return Ok(0);
+            }
+            self.reconcile(&mut board, self.holder.as_deref(), false)?;
+            for turn in board.terminating(self.holder.as_deref())? {
+                self.workers.cancel(&turn, CancelReason::Terminated, None);
+            }
+            self.cancel_archived_chat_turns(&board);
+            board.refresh_homes()?;
+            board.fire_due_timers()?;
+            if let Some(holder) = self.holder.clone()
+                && let RestartStep::Hold = self.restart_step(&mut board, &holder)
+            {
+                return Ok(0);
+            }
+            let mut seen = HashSet::new();
+            let mut launched = self.dispatch_specialists(&mut board)?;
+            for wake in board.list_pending_wakes(None)? {
+                if self.is_fenced() {
+                    break;
+                }
+                let Some(i) = board.instance(&wake.target)? else {
+                    continue;
+                };
+                if !seen.insert(i.id.clone())
+                    || i.lifecycle != "active"
+                    || crate::board::assignments::check_home(board.conn(), &i.id).is_err()
+                {
+                    continue;
+                }
+                let result = match i.kind.as_str() {
+                    "reactive"
+                        if i.assignment_id.is_none()
+                            || self.active_specialist_count()
+                                < self.config.runtime.max_concurrent_turns =>
+                    {
+                        self.dispatch_reactive_custom_role(&mut board, &self.db, &i.id)
+                    }
+                    "lead" => {
+                        let slug: String = board.conn().query_row(
+                            "SELECT slug FROM builds WHERE id=? AND lead_instance_id=?",
+                            [i.build_id.as_deref().unwrap_or_default(), &i.id],
+                            |r| r.get(0),
+                        )?;
+                        self.dispatch_reactive_lead(&mut board, &self.db, &slug)
+                    }
+                    "chat" => self.dispatch_chat_agent(&mut board, &self.db, &i.id),
+                    _ => continue,
+                };
+                match result {
+                    Ok(true) => launched += 1,
+                    Ok(false) => {}
+                    Err(e) => self
+                        .log_sink
+                        .log(format!("[ab up] dispatch {}: {e:#}", i.id)),
+                }
+            }
+            return Ok(launched);
+        }
         if matches!(
             self.reload_config_if_changed(),
             ConfigReloadOutcome::Reloaded
@@ -1510,7 +1747,7 @@ impl Supervisor {
             self.start_finalizer();
             // The forge watch holds the old finalizer's nudge sender: restart it too
             // (`sync_forge_watch` respawns it unless the provider switched to local).
-            if self.forge_watch.is_some() {
+            if !self.forge_watch.is_empty() {
                 self.stop_forge_watch();
                 if !self.config.forge.is_enabled() {
                     self.log_sink.log(
@@ -1522,13 +1759,37 @@ impl Supervisor {
         self.sync_ticket_watch();
         self.sync_forge_watch();
         self.sync_upgrades();
+        if let Some(admission) = &self.admission
+            && let Some(checkout) = admission.identity.checkouts.get("default")
+        {
+            self.hooks
+                .children
+                .retain(|name, _| self.config.hooks.contains_key(name));
+            for name in self.config.hooks.keys() {
+                self.hooks.children.entry(name.clone()).or_insert_with(|| {
+                    admission
+                        .identity
+                        .child(checkout.main_root.clone(), Some("default".into()))
+                });
+            }
+        }
         // Command hooks: in-memory transitions only (no DB I/O, no blocking joins).
         self.hooks
             .sync(&self.config, self.holder.as_deref(), self.is_fenced());
 
+        if self.is_fenced() {
+            self.stop_ticket_watch();
+            return Ok(0);
+        }
         let db_path = board_db_path(&self.repo_root);
-        let mut board = Board::open_and_init(&db_path)?;
+        let mut board =
+            Board::open_for_root(&db_path, self.config.explicit_seed(), &self.repo_root)?;
+        board.bind_tracker(&self.config.tickets, false)?;
+        if self.config.roster.is_some() {
+            board.sync_instances(&self.config, &self.repo_root)?;
+        }
 
+        board.refresh_homes()?;
         // 0b. R1 (pending reconcile requests) then R2 (re-scan held turns).
         if !self.is_fenced()
             && let Err(err) = self.reconcile(&mut board, self.holder.as_deref(), false)
@@ -1579,20 +1840,38 @@ impl Supervisor {
         // 1c. Director health check. Every input is a Board row, so restarts neither reset nor
         // double it; a pending health wake blocks re-enqueue (interactive mode, fallback hold).
         if !self.is_fenced() {
-            let scope = TicketSourceScope::from_source(&self.config.tickets.source);
-            match board.enqueue_director_health_check_if_due(
-                chrono::Utc::now(),
-                self.config.director.health_check_interval_seconds,
-                scope,
-            ) {
-                Ok(Some(w)) => self.log_sink.log(format!(
-                    "[ab up] director health check enqueued (wake {})",
-                    w.id
-                )),
-                Ok(None) => {}
-                Err(err) => self
-                    .log_sink
-                    .log(format!("[ab up] director health check skipped: {err:#}")),
+            let scope = TicketSourceScope::Tracker(self.config.tickets.source_id());
+            let leads: Vec<_> = match &self.config.roster {
+                Some(rs) => rs
+                    .iter()
+                    .filter_map(|(name, r)| Some((name, r.project_lead.as_ref()?)))
+                    .collect(),
+                None => vec![("director", &self.config.director)],
+            };
+            for (name, lead) in leads {
+                let id = crate::board::instances::canonical(board.conn(), name)?;
+                match board.enqueue_owner_health(
+                    chrono::Utc::now(),
+                    lead.health_check_interval_seconds,
+                    scope.clone(),
+                    &id,
+                    self.config
+                        .tickets
+                        .project_lead
+                        .as_ref()
+                        .map_or(board.is_intake(&id)?, |lead| {
+                            self.config.stored_role(lead) == id
+                        }),
+                ) {
+                    Ok(Some(w)) => self.log_sink.log(format!(
+                        "[ab up] director health check enqueued (wake {})",
+                        w.id
+                    )),
+                    Ok(None) => {}
+                    Err(err) => self
+                        .log_sink
+                        .log(format!("[ab up] director health check skipped: {err:#}")),
+                }
             }
         }
 
@@ -1609,22 +1888,99 @@ impl Supervisor {
 
         let mut launched = 0;
 
-        // 2. Queued specialist jobs
-        let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
-        // Before the loop, so its early `break`s cannot skip the tick boundary.
-        self.lock_strikes.begin_tick(
-            queued_jobs
-                .iter()
-                .filter(|j| j.write_access)
-                .map(|j| j.build_id.as_str()),
-        );
-        for job in queued_jobs {
-            if self.active_specialist_count() >= self.config.runtime.max_concurrent_turns {
-                break;
-            }
-            let Some(build) = board.get_build_by_slug(&job.build_id)? else {
+        launched += self.dispatch_specialists(&mut board)?;
+
+        // 3. Pending wakes for reactive coordinators (`lead:<slug>`, reactive `director`, and
+        // reactive custom roles)
+        let pending_wakes = board.list_pending_wakes(None)?;
+        let mut seen_targets = HashSet::new();
+        // Coordinator turns are not capped by `max_concurrent_turns` (ADR 016 §1).
+        for w in pending_wakes {
+            let Some(i) = board.instance(&w.target)? else {
                 continue;
             };
+            if i.lifecycle != "active" || !seen_targets.insert(i.id.clone()) {
+                continue;
+            }
+
+            if i.kind == "director" {
+                let settings = self
+                    .config
+                    .roster
+                    .as_ref()
+                    .and_then(|rs| rs.get(self.config.declared_role(&i)))
+                    .and_then(|r| r.project_lead.as_ref())
+                    .unwrap_or(&self.config.director);
+                if !Path::new(&i.home).is_dir()
+                    || settings.mode == DirectorMode::Interactive
+                    || board
+                        .get_active_lease(&format!("{}:interactive", i.id))?
+                        .is_some()
+                    || board
+                        .get_active_lease(&format!("{}:fallback-hold", i.id))?
+                        .is_some()
+                {
+                    continue;
+                }
+                if self.dispatch_reactive_director(&mut board, &db_path, &i, settings)? {
+                    launched += 1;
+                }
+            } else if i.kind == "lead" {
+                if crate::board::assignments::check_home(board.conn(), &i.id).is_err() {
+                    continue;
+                }
+                let slug: String = board.conn().query_row(
+                    "SELECT slug FROM builds WHERE id=? AND lead_instance_id=?",
+                    [i.build_id.as_deref().unwrap_or_default(), &i.id],
+                    |r| r.get(0),
+                )?;
+                let slug = slug.as_str();
+                if self.dispatch_reactive_lead(&mut board, &db_path, slug)? {
+                    launched += 1;
+                }
+            } else if i.kind == "reactive" && self.config.custom_reactive(&i.role).is_some() {
+                // Reactive custom roles are uncapped too (ADR 024); disabled or removed roles
+                // keep their pending wakes until they are enabled again.
+                if self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)? {
+                    launched += 1;
+                }
+            } else if board.chat_agent(&w.target)?.is_some() {
+                // Chat agents (ADR 027) are uncapped like reactive custom roles.
+                if self.dispatch_chat_agent(&mut board, &db_path, &w.target)? {
+                    launched += 1;
+                }
+            }
+        }
+
+        Ok(launched)
+    }
+
+    fn dispatch_specialists(&mut self, board: &mut Board) -> Result<usize> {
+        let mut launched = 0;
+        let db_path = self.db.clone();
+        // 2. Queued specialist jobs
+        let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
+        let assignments = queued_jobs
+            .into_iter()
+            .map(|j| {
+                let target = board.job_target(&j.id)?;
+                let key = target.write_lease_key();
+                Ok((j, target, key))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.lock_strikes.begin_tick(
+            assignments
+                .iter()
+                .filter(|(job, _, _)| job.write_access)
+                .map(|(_, _, key)| key.as_str()),
+        );
+        'jobs: for (job, target, write_lease_key) in assignments {
+            if self.is_fenced()
+                || self.active_specialist_count() >= self.config.runtime.max_concurrent_turns
+            {
+                break;
+            }
+            let build = target.build;
             if matches!(build.status.as_str(), "merged" | "aborted") {
                 if job.retry_of_job_id.is_some() {
                     // A queued successor (resume or retry) of a finished build is cancelled:
@@ -1643,7 +1999,7 @@ impl Supervisor {
             }
             if build.turns_used >= build.turns_budget {
                 self.pause_build_on_budget(
-                    &mut board,
+                    board,
                     &build.slug,
                     build.turns_used,
                     build.turns_budget,
@@ -1651,8 +2007,25 @@ impl Supervisor {
                 continue;
             }
 
-            let write_lease_key = format!("worktree-write:{}", build.slug);
-            let ch_id = board.build_channel(&build)?;
+            if crate::board::specialists::check_pins(
+                board.conn(),
+                &job.instance_id,
+                crate::board::specialists::Phase::Launch,
+            )
+            .is_err()
+            {
+                board.refresh_homes()?;
+                continue;
+            }
+            let Some(ch_id) = board.channel_for_build(&build.id)? else {
+                self.abandon_specialist_launch(
+                    board,
+                    &build,
+                    &job,
+                    &anyhow::anyhow!("missing Build channel"),
+                );
+                continue;
+            };
             let channel = board.get_channel(&ch_id)?;
             let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
             let last_msg_before = board.latest_message_id(&ch_id)?;
@@ -1660,7 +2033,24 @@ impl Supervisor {
             let actor = format!("{}:{}", job.role, build.slug);
             // ADR 009: compose for the *effective* runner (overrides included); the launch tx
             // re-captures it and refuses if the selection changed in between.
-            let config_runner = self.config.resolve_role(&job.role);
+            let profile = self.profile.as_ref().map(|ctx| ctx.current());
+            let roster = profile.map(|p| &p.roster).or(self.config.roster.as_ref());
+            let config_runner = if let Some(rs) = roster {
+                let Some(r) = rs.get(&job.role).filter(|r| {
+                    r.instantiable && r.kind == crate::config::roster::Kind::Specialist
+                }) else {
+                    self.abandon_specialist_launch(
+                        board,
+                        &build,
+                        &job,
+                        &anyhow::anyhow!("specialist removed or disabled"),
+                    );
+                    continue;
+                };
+                r.launch.clone()
+            } else {
+                self.config.resolve_role(&job.role)
+            };
             // One target per dispatch decision, shared by the preview and the launch capture.
             let runner_target =
                 RunnerTarget::build(&job.role, &build.id, job.spawn_override.as_ref());
@@ -1669,7 +2059,38 @@ impl Supervisor {
                 .runner;
             let turn_id = new_turn_id();
             let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+            let workdir = PathBuf::from(&target.instance.home);
+            let binding = match &target.change {
+                Some(c) => format!(
+                    "Selected change `{}` (`{}`)\nCheckout: {}\nWorktree: {}\nBranch: {}\nTarget: {}",
+                    c.name, c.id, c.checkout_path, c.worktree_path, c.branch, c.target_branch
+                ),
+                None => "No change selected. Read-only assignment.".to_owned(),
+            };
+            let mut facts = format!(
+                "Job `{}` | Instance `{}` | Build `{}`\nLaunch home: {}\n{binding}",
+                job.id,
+                job.instance_id,
+                build.id,
+                workdir.display()
+            );
+            push_prompt_section(&mut facts, &crate::runner::evidence_prompt(board, &build));
+            let identity = crate::board::read_identity(board.conn())?;
+            let child = identity.as_ref().map(|id| {
+                let repo = target.change.as_ref().and_then(|c| {
+                    id.checkouts
+                        .iter()
+                        .find(|(_, r)| {
+                            r.common_dir == Path::new(&c.repository_id)
+                                && r.main_root == Path::new(&c.checkout_path)
+                                && crate::git::common_dir(&workdir).ok().as_ref()
+                                    == Some(&r.common_dir)
+                        })
+                        .map(|(n, _)| n.clone())
+                });
+                id.child(workdir.clone(), repo)
+            });
+            let resume_ctx = self.resume_context(&runner_cfg, &workdir);
 
             // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
             // re-checked here and a failing pre-check falls back to a fresh turn.
@@ -1687,7 +2108,7 @@ impl Supervisor {
                 };
                 match prev_turn {
                     Some(turn) => {
-                        match crate::resume::turn_resume_plan(&board, turn, &resume_ctx, false)? {
+                        match crate::resume::turn_resume_plan(board, turn, &resume_ctx, false)? {
                             Ok(plan) => resume_plan = Some(plan),
                             Err(reason) => {
                                 fallback_note = Some(format!(
@@ -1713,9 +2134,10 @@ impl Supervisor {
                         .launch_hwm
                         .unwrap_or(last_msg_before)
                         .min(last_msg_before);
+                    let instance = job.instance_id.clone();
                     let delta = crate::resume::read_specialist_delta(
-                        &board,
-                        &actor,
+                        board,
+                        &instance,
                         &ch_id,
                         job.thread_id,
                         since,
@@ -1739,21 +2161,30 @@ impl Supervisor {
                 }
                 None => None,
             };
-            let mut fresh_prompt = match compose_specialist_prompt_config(
-                &self.prompt_layout()?,
+            let instructions = match (|| {
+                let layout;
+                let source = if let Some(p) = profile {
+                    crate::runner::LeadSource::Profile(p)
+                } else {
+                    layout = self.prompt_layout()?;
+                    crate::runner::LeadSource::Checkout(&layout)
+                };
+                crate::runner::specialist_instructions(source, &job, &self.config)
+            })() {
+                Ok(text) => text,
+                Err(err) => {
+                    self.abandon_specialist_launch(board, &build, &job, &err);
+                    continue;
+                }
+            };
+            let mut fresh_prompt = crate::runner::specialist_prompt(
+                &instructions,
                 &build,
                 &ch_id,
                 &job,
                 channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
                 &recent,
-                &self.config,
-            ) {
-                Ok(prompt) => prompt,
-                Err(err) => {
-                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
-                    continue;
-                }
-            };
+            );
             if fallback_note.is_none()
                 && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
             {
@@ -1765,6 +2196,16 @@ impl Supervisor {
             if let Some(note) = &fallback_note {
                 fresh_prompt.push_str(&format!("\n\nNote: {note}.\n"));
             }
+            fresh_prompt.push_str(&format!("\n{facts}\n"));
+            let resume_variant = resume_variant.map(|(prompt, mode)| {
+                (
+                    format!(
+                        "{prompt}\n{instructions}\n{facts}\nChannel: #{ch_id}\nAssignment: {}",
+                        job.prompt
+                    ),
+                    mode,
+                )
+            });
             let fresh_mode = fresh_launch_mode(&runner_cfg);
             let mut delivery = PromptDelivery::new();
             delivery.launch_hwm = Some(last_msg_before);
@@ -1811,63 +2252,63 @@ impl Supervisor {
             // A single attempt (`ADMISSION_LOCK_GRACE`); a stale-lock escalation needs refusals
             // in two different ticks with no success in between (`LockRefusalStrikes`, T-76).
             #[cfg(unix)]
-            let _admission_lock = if job.write_access {
-                match crate::worktree_lock::WorktreeLock::try_acquire_within(
-                    &self.repo_root,
-                    &build.slug,
-                    ADMISSION_LOCK_GRACE,
-                ) {
-                    Ok(Some(lock)) => {
-                        self.lock_strikes.acquired(&job.build_id);
+            let admission_locks = {
+                use crate::worktree_lock::{WorktreeLock, describe_holder};
+                let mut locks = Vec::new();
+                if job.write_access {
+                    let state = db_path.parent().context("missing Board state")?;
+                    let physical = target
+                        .resource
+                        .as_deref()
+                        .map(|key| WorktreeLock::physical_path(state, key));
+                    let legacy = (self.profile.is_none() && build.change_count == 1)
+                        .then(|| WorktreeLock::lock_path(&self.repo_root, &build.slug));
+                    for path in physical.into_iter().chain(legacy) {
+                        match WorktreeLock::try_acquire_path_within(&path, ADMISSION_LOCK_GRACE) {
+                            Ok(Some(lock)) => locks.push(lock),
+                            Ok(None) => {
+                                let diag = WorktreeLock::read_diag_at(&path);
+                                let who = describe_holder(diag.as_ref());
+                                if self
+                                    .lock_refusals_logged
+                                    .insert(format!("{write_lease_key}|{who}"))
+                                {
+                                    self.log_sink.log(format!("[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` held by {who} ({write_lease_key})",job.id,build.slug));
+                                }
+                                if self.lock_strikes.refused(&write_lease_key) {
+                                    crate::finalize::parent::escalate_lock(
+                                        board,
+                                        &build.slug,
+                                        self.holder.as_deref(),
+                                        diag,
+                                    );
+                                }
+                                continue 'jobs;
+                            }
+                            Err(err) => {
+                                self.log_sink.log(format!("[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` unavailable: {err:#}",job.id,build.slug));
+                                continue 'jobs;
+                            }
+                        }
+                    }
+                    self.lock_strikes.acquired(&write_lease_key);
+                    for lock in &locks {
                         lock.mark_in_process("specialist-launch");
-                        Some(lock)
-                    }
-                    Ok(None) => {
-                        let who = crate::worktree_lock::WorktreeLock::holder_description(
-                            &self.repo_root,
-                            &build.slug,
-                        );
-                        if self
-                            .lock_refusals_logged
-                            .insert(format!("{}|{who}", build.slug))
-                        {
-                            self.log_sink.log(format!(
-                                "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` held by {who}",
-                                job.id, build.slug
-                            ));
-                        }
-                        if self.lock_strikes.refused(&job.build_id) {
-                            crate::finalize::parent::maybe_escalate_stale_lock(
-                                &mut board,
-                                &self.repo_root,
-                                &build.slug,
-                                self.holder.as_deref(),
-                            );
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        self.log_sink.log(format!(
-                            "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` unavailable: {err:#}",
-                            job.id, build.slug
-                        ));
-                        continue;
                     }
                 }
-            } else {
-                None
+                locks
             };
             let attempt = match board.launch_turn_captured(&spec) {
                 Ok(attempt) => attempt,
                 Err(err) => {
                     // The launch tx rolled back (nothing written); fail the job visibly.
-                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
+                    self.abandon_specialist_launch(board, &build, &job, &err);
                     continue;
                 }
             };
             // Admission only: the launch tx committed or refused; release the lock now.
             #[cfg(unix)]
-            drop(_admission_lock);
+            drop(admission_locks);
             let turn_run = match attempt {
                 Ok(l) => l.turn,
                 Err(LaunchRefusal::Fenced) => {
@@ -1880,6 +2321,15 @@ impl Supervisor {
                         "[ab up] specialist `{actor}` ({}) waits: held orphaned turn {} ({})",
                         job.id, hold.turn_id, hold.reason
                     ));
+                    continue;
+                }
+                Err(LaunchRefusal::BudgetExhausted) => {
+                    self.pause_build_on_budget(
+                        board,
+                        &build.slug,
+                        build.turns_budget,
+                        build.turns_budget,
+                    )?;
                     continue;
                 }
                 Err(LaunchRefusal::BuildFinished) => {
@@ -1911,9 +2361,9 @@ impl Supervisor {
                 actor: actor.clone(),
                 role: job.role.clone(),
                 build_slug: Some(build.slug.clone()),
-                build_branch: Some(build.branch.clone()),
-                target_branch: Some(build.target_branch.clone()),
-                workdir: PathBuf::from(&build.worktree_path),
+                build_branch: target.change.as_ref().map(|c| c.branch.clone()),
+                target_branch: target.change.as_ref().map(|c| c.target_branch.clone()),
+                workdir,
                 repo_root: self.repo_root.clone(),
                 prompt,
                 runner: runner_cfg,
@@ -1925,6 +2375,10 @@ impl Supervisor {
             let (worker_guard, mut ctl, fenced) =
                 self.begin_worker(&turn_run.id, WorkerKind::Specialist);
             ctl.mode = mode;
+            ctl.child = child;
+            if target.home.is_some() {
+                ctl.pinned_db = Some(db_path.clone());
+            }
             self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
             let db_path_clone = db_path.clone();
             let job_id = job.id.clone();
@@ -1956,44 +2410,6 @@ impl Supervisor {
             launched += 1;
         }
 
-        // 3. Pending wakes for reactive coordinators (`lead:<slug>`, reactive `director`, and
-        // reactive custom roles)
-        let pending_wakes = board.list_pending_wakes(None)?;
-        let mut seen_targets = HashSet::new();
-        // Coordinator turns are not capped by `max_concurrent_turns` (ADR 016 §1).
-        for w in pending_wakes {
-            if !seen_targets.insert(w.target.clone()) {
-                continue;
-            }
-
-            if w.target == "director" {
-                if self.config.director.mode == DirectorMode::Interactive
-                    || board.get_active_lease("director:interactive")?.is_some()
-                    || board.director_fallback_hold()?.is_some()
-                {
-                    continue;
-                }
-                if self.dispatch_reactive_director(&mut board, &db_path)? {
-                    launched += 1;
-                }
-            } else if let Some(slug) = w.target.strip_prefix("lead:") {
-                if self.dispatch_reactive_lead(&mut board, &db_path, slug)? {
-                    launched += 1;
-                }
-            } else if self.config.custom_reactive(&w.target).is_some() {
-                // Reactive custom roles are uncapped too (ADR 024); disabled or removed roles
-                // keep their pending wakes until they are enabled again.
-                if self.dispatch_reactive_custom_role(&mut board, &db_path, &w.target)? {
-                    launched += 1;
-                }
-            } else if board.chat_agent(&w.target)?.is_some() {
-                // Chat agents (ADR 027) are uncapped like reactive custom roles.
-                if self.dispatch_chat_agent(&mut board, &db_path, &w.target)? {
-                    launched += 1;
-                }
-            }
-        }
-
         Ok(launched)
     }
 
@@ -2018,21 +2434,19 @@ impl Supervisor {
         }
         let reason = format!("turn budget exhausted ({used}/{budget})");
         board.update_build_fields(slug, Some("blocked"), None, None, Some(Some(&reason)), None)?;
-        let _ = board.post_message(
+        let _ = board.post_message_with_options(
             "escalations",
             None,
             "system",
             &format!(
                 "@director Build `{slug}` paused: {reason}. Run `ab build budget {slug} --add <n>` to resume."
             ),
-            &[],
+            &[],crate::board::PostOptions{build_id:Some(&build.id),suppress_mentions:true,..Default::default()},
         );
         Ok(())
     }
 
-    /// Backs out of a specialist launch whose atomic launch capture failed: finalizes the
-    /// `running` job as failed, releases its write lease, posts a wake-suppressed notice, and
-    /// enqueues the usual `specialist_done` wake so the Lead is never stalled.
+    /// Settle a queued launch failure and notify its Lead in one transaction.
     fn abandon_specialist_launch(
         &self,
         board: &mut Board,
@@ -2044,82 +2458,20 @@ impl Supervisor {
             "[ab up] launch capture failed for specialist `{}` ({}): {err:#}",
             job.role, job.id
         ));
-        if let Err(e) = board.finish_specialist_job(
-            &job.id,
-            false,
-            Some(-1),
-            None,
-            Some(&format!("launch capture failed: {err:#}")),
-        ) {
+        if matches!(board.channel_for_build(&build.id), Ok(None)) {
             self.log_sink.log(format!(
-                "[ab up] failed to finish specialist_job `{}`: {e:#}",
-                job.id
+                "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
+                build.slug, job.id
             ));
         }
-        if job.write_access
-            && let Err(e) =
-                board.release_lease(&format!("worktree-write:{}", build.slug), Some(&job.id))
-        {
-            self.log_sink.log(format!(
-                "[ab up] failed to release worktree-write lease for `{}`: {e:#}",
-                job.id
-            ));
-        }
-        // A missing build channel only skips the notice: the `specialist_done` wake still goes
-        // out so the Lead learns the job ended.
-        let ch = match board.channel_for_build(&build.id) {
-            Ok(Some(ch)) => Some(ch),
-            Ok(None) => {
-                self.log_sink.log(format!(
-                    "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
-                    build.slug, job.id
-                ));
-                None
-            }
-            Err(e) => {
-                self.log_sink.log(format!(
-                    "[ab up] build channel lookup for `{}` failed, skipping launch-failure notice for `{}`: {e:#}",
-                    build.slug, job.id
-                ));
-                None
-            }
-        };
-        let msg_id = match ch.as_deref().map(|ch| {
-            board.post_message_with_options(
-                ch,
-                job.thread_id,
-                "system",
-                &format!(
-                    "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
-                    job.role, job.id
-                ),
-                &[],
-                PostOptions {
-                    suppress_lead_wake: true,
-                    suppress_mentions: true,
-                    ..PostOptions::default()
-                },
-            )
-        }) {
-            Some(Ok(m)) => Some(m.id),
-            Some(Err(e)) => {
-                self.log_sink.log(format!(
-                    "[ab up] failed to post launch failure notice for `{}`: {e:#}",
-                    job.id
-                ));
-                None
-            }
-            None => None,
-        };
-        if let Err(e) = board.enqueue_wake(
-            &format!("lead:{}", build.slug),
-            "specialist_done",
-            ch.as_deref(),
-            msg_id,
+        if let Err(e) = board.abandon_job(
+            job,
+            &format!("launch capture failed: {err:#}"),
+            self.holder.as_deref(),
         ) {
             self.log_sink.log(format!(
-                "[ab up] failed to enqueue specialist_done wake for `lead:{}`: {e:#}",
-                build.slug
+                "failed to settle {} in {}: {e:#}",
+                job.id, build.slug
             ));
         }
     }
@@ -2190,6 +2542,57 @@ impl Supervisor {
             return Ok(false);
         }
 
+        let profile = self.profile.as_ref().map(|ctx| ctx.current());
+        let config_runner = if let Some(p) = profile {
+            let Some(role) = p
+                .roster
+                .get("lead")
+                .filter(|r| r.kind == crate::config::roster::Kind::BuildLead && r.instantiable)
+            else {
+                return Ok(false);
+            };
+            role.launch.clone()
+        } else {
+            self.config.resolve_role("lead")
+        };
+        if crate::board::assignments::check_home(board.conn(), &target).is_err() {
+            board.refresh_homes()?;
+            return Ok(false);
+        }
+        let pinned = crate::board::assignments::Pin::read(board.conn(), &target)?.is_some();
+        let workdir = PathBuf::from(
+            board
+                .instance(&target)?
+                .context("missing lead instance")?
+                .home,
+        );
+        let child = if let Some(ctx) = &self.profile {
+            Some(ctx.identity.child(workdir.clone(), None))
+        } else if pinned
+            && build
+                .worktree_path
+                .as_ref()
+                .and_then(|path| fs::canonicalize(path).ok())
+                .as_ref()
+                != Some(&workdir)
+        {
+            let identity = match &self.admission {
+                Some(a) => a.identity.clone(),
+                None => crate::context::Identity::read(db_path.parent().context("missing state")?)?
+                    .context("missing managed Board identity")?,
+            };
+            Some(identity.child(workdir.clone(), None))
+        } else {
+            if pinned {
+                let registered = crate::board::changes::registered(&workdir)?;
+                anyhow::ensure!(
+                    registered == crate::context::CheckoutBinding::new(&self.repo_root)?
+                        && build.repository_id.as_deref() == registered.common_dir.to_str(),
+                    "Lead worktree registration changed"
+                );
+            }
+            None
+        };
         if build.turns_used >= build.turns_budget {
             self.pause_build_on_budget(board, slug, build.turns_used, build.turns_budget)?;
             let claimed = board.claim_wakes_for_target(&target)?;
@@ -2239,12 +2642,12 @@ impl Supervisor {
             &target,
             &cross_excluding_dm(&[&ch], dm.as_ref()),
         )?;
-        let config_runner = self.config.resolve_role("lead");
+
         let runner_target = RunnerTarget::build("lead", &build.id, None);
         let runner_cfg = board
             .preview_effective_runner(&runner_target, &config_runner)?
             .runner;
-        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&build.worktree_path));
+        let resume_ctx = self.resume_context(&runner_cfg, &workdir);
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?;
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
@@ -2257,37 +2660,97 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let forge_ctx = crate::forge::prompt_context(&self.config);
+        let mut evidence = crate::runner::evidence_prompt(board, &build);
+        if profile.is_some() || build.change_count > 1 {
+            for c in board.list_changes(&build.id)? {
+                let (repo, forge) = if let Some(ctx) = &self.profile {
+                    let (key, _) = ctx
+                        .identity
+                        .checkouts
+                        .iter()
+                        .find(|(_, v)| v.common_dir == std::path::Path::new(&c.repository_id))
+                        .context("missing change checkout")?;
+                    (key.as_str(), &ctx.current().repo(key)?.forge)
+                } else {
+                    ("default", &self.config.forge)
+                };
+                evidence.push_str(&format!(
+                    "\n--change {} --repo {} | {} -> {} | {} | forge {} | merge_policy {}",
+                    c.name,
+                    repo,
+                    c.branch,
+                    c.target_branch,
+                    c.landing_state,
+                    forge.provider,
+                    forge.merge_policy
+                ));
+            }
+        }
+        let completed = claimed
+            .iter()
+            .filter_map(|w| w.specialist_job_id.as_deref())
+            .collect::<Vec<_>>();
+        let completed = if completed.is_empty() {
+            String::new()
+        } else {
+            format!("Completed specialist jobs: {}", completed.join(", "))
+        };
+        let forge_ctx = if profile.is_none() && build.change_count == 1 {
+            crate::forge::prompt_context(&self.config)
+        } else {
+            None
+        };
         let mut fresh_delivery = PromptDelivery::new();
-        let dm_fresh_section = dm
-            .as_ref()
-            .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
-        let fresh_composed = self
-            .prompt_layout()
-            .and_then(|layout| {
-                compose_lead_prompt_with(
-                    &layout,
-                    &build,
-                    &ch,
-                    channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                    &unread,
-                    &cross_channel_msgs,
-                    &jobs,
-                    forge_ctx.as_ref(),
-                    &pending_timers,
+        let dm_fresh_section = dm.as_ref().map(|dm| {
+            if let Some(p) = profile {
+                fresh_delivery.set_through(dm.id(), dm.fresh.through);
+                crate::runner::direct_messages::profile_section(
+                    &dm.prompt_context(),
+                    &p.state_dir,
+                    true,
                 )
-            })
-            .map(|mut p| {
-                push_prompt_section(
-                    &mut p,
-                    &crate::runner::custom_specialists_section(&self.config),
-                );
-                p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
-                if let Some(section) = &dm_fresh_section {
-                    push_prompt_section(&mut p, section);
-                }
-                p
-            });
+            } else {
+                dm.fresh_section(&mut fresh_delivery, &self.repo_root)
+            }
+        });
+        let fresh_composed = (|| {
+            let layout;
+            let source = if let Some(p) = profile {
+                crate::runner::LeadSource::Profile(p)
+            } else {
+                layout = self.prompt_layout()?;
+                crate::runner::LeadSource::Checkout(&layout)
+            };
+            compose_assigned_lead_prompt(
+                source,
+                &build,
+                &ch,
+                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                &unread,
+                &cross_channel_msgs,
+                &jobs,
+                forge_ctx.as_ref(),
+                &pending_timers,
+                self.config
+                    .roster
+                    .as_ref()
+                    .and_then(|_| self.config.roles.get("lead")),
+            )
+        })()
+        .map(|mut p| {
+            push_prompt_section(&mut p, &completed);
+            push_prompt_section(&mut p, &evidence);
+            push_prompt_section(&mut p, &format!("Lead home: {}", workdir.display()));
+            push_prompt_section(
+                &mut p,
+                &crate::runner::custom_specialists_section(&self.config),
+            );
+            p.push_str(&more_unread_notice(&ch, last_seen, fresh_more));
+            if let Some(section) = &dm_fresh_section {
+                push_prompt_section(&mut p, section);
+            }
+            p
+        });
         fresh_delivery.set_through(&ch, last_seen);
         fresh_delivery.add_cross(cross_channel_msgs.iter().map(|m| m.id));
 
@@ -2328,9 +2791,19 @@ impl Supervisor {
                     &mut prompt,
                     &crate::runner::custom_specialists_section(&self.config),
                 );
+                push_prompt_section(&mut prompt, &completed);
+                push_prompt_section(&mut prompt, &evidence);
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 if let Some(dm) = &dm {
-                    push_prompt_section(&mut prompt, &dm.refresh_section());
+                    let section = match profile {
+                        Some(p) => crate::runner::direct_messages::profile_section(
+                            &dm.prompt_context(),
+                            &p.state_dir,
+                            false,
+                        ),
+                        None => dm.refresh_section(),
+                    };
+                    push_prompt_section(&mut prompt, &section);
                 }
                 Some((prompt, delivery, plan))
             }
@@ -2381,6 +2854,17 @@ impl Supervisor {
         let turn_run = match board.launch_turn_captured(&spec) {
             Ok(Ok(l)) => l.turn,
             Ok(Err(refusal)) => {
+                if matches!(refusal, LaunchRefusal::BudgetExhausted) {
+                    self.pause_build_on_budget(
+                        board,
+                        slug,
+                        build.turns_budget,
+                        build.turns_budget,
+                    )?;
+                    board.complete_wakes(&wake_ids)?;
+                    board.release_lease(&lease_key, Some(&lease_holder))?;
+                    return Ok(false);
+                }
                 let _ = board.release_unlaunched_lead_wakes(
                     &wake_ids,
                     &build.id,
@@ -2426,9 +2910,9 @@ impl Supervisor {
             actor: target.clone(),
             role: "lead".to_string(),
             build_slug: Some(build.slug.clone()),
-            build_branch: Some(build.branch.clone()),
-            target_branch: Some(build.target_branch.clone()),
-            workdir: PathBuf::from(&build.worktree_path),
+            build_branch: build.branch.clone(),
+            target_branch: build.target_branch.clone(),
+            workdir,
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
@@ -2440,6 +2924,10 @@ impl Supervisor {
         let (worker_guard, mut ctl, fenced) =
             self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
         ctl.mode = mode;
+        ctl.child = child;
+        if pinned {
+            ctl.pinned_db = Some(db_path.into());
+        }
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let holder = self.holder.clone();
@@ -2449,7 +2937,7 @@ impl Supervisor {
             "[ab up] waking `{target}` ({} coalesced wake(s))",
             wake_ids.len()
         ));
-        let repo_root = self.repo_root.clone();
+        let artifacts = db_path.parent().unwrap().join("artifacts");
         let timeout_seconds = req.timeout_seconds;
         let transcript_rel = turn_run
             .transcript_path
@@ -2465,12 +2953,13 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
-                .map(|f| CoordinatorFailure {
+            let failure = failure_in(&res, timeout_seconds, &artifacts, &transcript_rel).map(|f| {
+                CoordinatorFailure {
                     status: f.status,
                     snippet: f.snippet,
                     director: None,
-                });
+                }
+            });
             let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),
@@ -2485,9 +2974,16 @@ impl Supervisor {
         Ok(true)
     }
 
-    fn dispatch_reactive_director(&self, board: &mut Board, db_path: &Path) -> Result<bool> {
-        let target = "director".to_string();
-        let lease_key = "turn:director".to_string();
+    fn dispatch_reactive_director(
+        &self,
+        board: &mut Board,
+        db_path: &Path,
+        i: &crate::board::instances::Instance,
+        settings: &crate::config::DirectorConfig,
+    ) -> Result<bool> {
+        let target = i.id.clone();
+        let intake = board.is_intake(&target)?;
+        let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
         let got = board.acquire_lease(&lease_key, &lease_holder, lease_ttl)?;
@@ -2540,13 +3036,24 @@ impl Supervisor {
 
         // One `## Restart Ready` snapshot (ADR 021 §4) feeds both prompt variants. A read error
         // omits it rather than blocking the Director turn.
-        let restart_section = crate::runner::format_restart_section(
-            board.supervisor_runtime().ok().flatten().as_ref(),
-            board.restart_request().ok().flatten().as_ref(),
-        );
-        let upgrades = board
-            .list_open_mechanical_upgrade_prs()
+        let restart_section = if self.config.roster.is_none()
+            || self
+                .config
+                .actor_has_capability(self.config.declared_role(i), "restart")
+        {
+            crate::runner::format_restart_section(
+                board.supervisor_runtime().ok().flatten().as_ref(),
+                board.restart_request().ok().flatten().as_ref(),
+            )
+        } else {
+            None
+        };
+
+        let upgrades = intake
+            .then(|| board.list_open_mechanical_upgrade_prs())
+            .transpose()
             .ok()
+            .flatten()
             .and_then(|rows| crate::runner::format_mechanical_upgrades(&rows));
         let restart_section = match (restart_section, upgrades) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
@@ -2557,33 +3064,48 @@ impl Supervisor {
         // prompt variants. A read error omits it rather than blocking the Director turn.
         let overrides_section = (|| -> Result<Option<String>> {
             let hold = board
-                .director_fallback_hold()?
+                .get_active_lease(&format!("{target}:fallback-hold"))?
                 .map(|l| crate::runner_overrides::DirectorFallbackHold::from_lease(&l));
-            Ok(crate::runner::format_active_runner_overrides_section(
-                &board.list_runner_overrides(false)?,
-                &board.list_build_runner_overrides(None, false)?,
+            let mut repo = board.list_runner_overrides(false)?;
+            let mut builds = board.list_build_runner_overrides(None, false)?;
+            if self.config.roster.is_some() {
+                let peers = board.project_leads()?;
+                repo.retain(|r| {
+                    r.scope == i.id || !peers.iter().any(|p| self.config.stored_role(p) == r.scope)
+                });
+                for row in &mut repo {
+                    if row.scope == i.id {
+                        row.scope.clone_from(&i.address)
+                    }
+                }
+                let owned: HashSet<_> = board
+                    .list_builds(false)?
+                    .into_iter()
+                    .filter(|b| b.project_lead_instance_id == target)
+                    .map(|b| b.id)
+                    .collect();
+                builds.retain(|r| owned.contains(&r.build_id));
+            }
+            Ok(crate::runner::project_runner_overrides_section(
+                &repo,
+                &builds,
                 hold.as_ref(),
                 chrono::Utc::now(),
+                &i.address,
             ))
         })()
         .ok()
         .flatten();
 
-        let config_runner = self.config.resolve_role("director");
+        let config_runner = self.config.resolve_role(self.config.declared_role(i));
         let runner_cfg = board
-            .preview_effective_runner(&RunnerTarget::director(), &config_runner)?
+            .preview_effective_runner(&RunnerTarget::repo(&i.role), &config_runner)?
             .runner;
-        let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+        let resume_ctx = self.resume_context(&runner_cfg, Path::new(&i.home));
         let resume_plan = crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
         let turn_id = new_turn_id();
         let transcript_rel = turn_transcript_rel_path(&turn_id);
         let dm = DmTurnRead::load(board, &target)?;
-        let cross_channel_msgs = board.cross_channel_wake_messages(
-            &claimed,
-            &target,
-            &cross_excluding_dm(REPO_CHANNELS, dm.as_ref()),
-        )?;
-
         // Both prompts are composed before the launch tx; the tx re-validates the resume
         // candidate and picks one.
         let mut unread_blocks = Vec::new();
@@ -2591,7 +3113,11 @@ impl Supervisor {
         let mut fresh_notices = String::new();
         let mut deltas = Vec::new();
         let mut resume_delivery = resume_plan.as_ref().map(|p| p.prev_delivery.clone());
-        for &ch in REPO_CHANNELS {
+        let channels = board.responder_channels(&self.config, &target)?;
+        for &ch in REPO_CHANNELS
+            .iter()
+            .chain(channels.iter().filter(|c| !REPO_CHANNELS.contains(c)))
+        {
             let cur = board.get_cursor(&target, ch)?;
             let fresh = crate::resume::read_channel(board, &target, ch, cur)?;
             fresh_delivery.set_through(ch, fresh.through);
@@ -2619,6 +3145,23 @@ impl Supervisor {
             deltas.push(dm.resume_delta(board, &target, &plan.prev_delivery, delivery)?);
         }
 
+        let mut cross_channel_msgs = board.cross_channel_wake_messages(
+            &claimed,
+            &target,
+            &cross_excluding_dm(
+                if self.config.roster.is_some() {
+                    &[]
+                } else {
+                    REPO_CHANNELS
+                },
+                dm.as_ref(),
+            ),
+        )?;
+        cross_channel_msgs.retain(|m| {
+            !unread_blocks
+                .iter()
+                .any(|(_, page)| page.iter().any(|p| p.id == m.id))
+        });
         let resume_variant = match (resume_plan, resume_delivery) {
             (Some(plan), Some(mut delivery)) => {
                 let (already, new_cross): (Vec<_>, Vec<_>) = cross_channel_msgs
@@ -2662,39 +3205,53 @@ impl Supervisor {
             _ => None,
         };
         let fresh_composed = (|| {
-            let builds = board.list_builds(false)?;
+            let mut builds = board.list_builds(false)?;
             let active_ticket_ids: HashSet<&str> = builds
                 .iter()
                 .filter_map(|b| b.ticket_id.as_deref())
                 .collect();
-            let expect_local = self.config.tickets.source == "local";
+            let intake = self
+                .config
+                .tickets
+                .project_lead
+                .as_deref()
+                .map_or(intake, |lead| self.config.stored_role(lead) == target);
             let ready_tickets: Vec<_> = board
                 .list_tickets(Some("ready"))?
                 .into_iter()
-                .filter(|t| {
-                    !active_ticket_ids.contains(t.id.as_str())
-                        && if expect_local {
-                            t.source == "local"
-                        } else {
-                            t.source != "local"
-                        }
-                })
+                .filter(|t| intake && !active_ticket_ids.contains(t.id.as_str()))
                 .collect();
-            let general_channel = board.get_channel("general")?;
+            builds.retain(|b| b.project_lead_instance_id == target);
+            let mut briefings = Vec::new();
+            if intake
+                && let Some(pin) = board.get_channel("general")?.and_then(|c| c.pinned_summary)
+            {
+                briefings.push(pin)
+            }
+            for ch in &channels {
+                if !REPO_CHANNELS.contains(ch)
+                    && let Some(pin) = board.get_channel(ch)?.and_then(|c| c.pinned_summary)
+                {
+                    briefings.push(format!("#{ch}\n{pin}"))
+                }
+            }
             let forge_ctx = crate::forge::prompt_context(&self.config);
-            let mut prompt = compose_reactive_director_prompt_with(
+            let mut prompt = compose_project_prompt(
                 &self.prompt_layout()?,
                 &builds,
                 &ready_tickets,
-                general_channel
-                    .as_ref()
-                    .and_then(|c| c.pinned_summary.as_deref()),
+                (!briefings.is_empty())
+                    .then(|| briefings.join("\n"))
+                    .as_deref(),
                 &unread_blocks,
                 &cross_channel_msgs,
                 health_section.as_deref(),
                 forge_ctx.as_ref(),
                 &pending_timers,
                 Some(&display_tz_section),
+                self.config
+                    .custom_role(self.config.declared_role(i))
+                    .map(|r| (self.config.declared_role(i), r)),
             )?;
             if let Some(section) = &restart_section {
                 push_prompt_section(&mut prompt, section);
@@ -2729,8 +3286,8 @@ impl Supervisor {
         // [D6] In-flight turns keep the fallback/cooldown they launched with. The same snapshot
         // is persisted with the launch capture (T-58) so recovery cannot disagree with the
         // worker under a hot reload.
-        let fallback = self.config.director.fallback.clone();
-        let cooldown_seconds = self.config.director.fallback_cooldown_seconds;
+        let fallback = settings.fallback.clone();
+        let cooldown_seconds = settings.fallback_cooldown_seconds;
         let spec = LaunchSpec {
             turn_id: &turn_id,
             actor: &target,
@@ -2748,7 +3305,7 @@ impl Supervisor {
             specialist: None,
             resume: resume_choice,
             capture: Some(RunnerCapture {
-                target: RunnerTarget::director(),
+                target: RunnerTarget::repo(&i.role),
                 config_runner: &config_runner,
                 expected: &runner_cfg,
                 director_fallback: Some(DirectorFallbackSnapshot {
@@ -2770,7 +3327,7 @@ impl Supervisor {
                 let _ = board.release_lease(&lease_key, Some(&lease_holder));
                 if !matches!(refusal, LaunchRefusal::StampMismatch { .. }) {
                     self.log_sink.log(format!(
-                        "[ab up] reactive `director` not launched: {refusal}"
+                        "[ab up] reactive `{target}` not launched: {refusal}"
                     ));
                 }
                 return Ok(false);
@@ -2798,16 +3355,20 @@ impl Supervisor {
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),
-            role: "director".to_string(),
+            role: i.role.clone(),
             build_slug: None,
             build_branch: None,
             target_branch: None,
-            workdir: self.repo_root.clone(),
+            workdir: i.home.clone().into(),
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
             // [D4] The liveness deadline applies to EVERY reactive headless Director turn.
-            timeout_seconds: self.config.reactive_director_timeout_seconds(),
+            timeout_seconds: self
+                .config
+                .runtime
+                .turn_timeout_seconds
+                .min(settings.fallback_after_seconds),
             override_scope: turn_run.override_scope.clone(),
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
@@ -2821,7 +3382,7 @@ impl Supervisor {
         let log_sink = self.log_sink.clone();
 
         log_sink.log(format!(
-            "[ab up] waking reactive `director` ({} coalesced wake(s)) on `{}`{}",
+            "[ab up] waking reactive `{target}` ({} coalesced wake(s)) on `{}`{}",
             wake_ids.len(),
             req.runner.runner,
             if effective.is_director_fallback() {
@@ -2910,7 +3471,13 @@ fn completion_input(
         },
         Err(err) => CompletionInput {
             turn_id: turn_id.to_string(),
-            classified: if is_shutdown_interruption(&err) {
+            classified: if err.is::<crate::runner::HomeUnavailable>() {
+                Classified::new(
+                    TurnOutcome::Interrupted,
+                    Some(OutcomeCause::HomeUnavailable),
+                    None,
+                )
+            } else if is_shutdown_interruption(&err) {
                 Classified::new(
                     TurnOutcome::Interrupted,
                     Some(OutcomeCause::Shutdown),
@@ -3029,6 +3596,9 @@ pub(crate) fn wait_until_watch_stopped(stop_signal: &(Mutex<bool>, Condvar)) {
 }
 
 struct TicketWatchParams {
+    fenced: Arc<AtomicBool>,
+    db_path: PathBuf,
+    profile: bool,
     repo_root: PathBuf,
     config: Config,
     log_sink: SupervisorLogSink,
@@ -3042,6 +3612,9 @@ struct TicketWatchParams {
 
 fn run_ticket_watch_loop(params: TicketWatchParams) {
     let TicketWatchParams {
+        fenced,
+        db_path,
+        profile,
         repo_root,
         config,
         log_sink,
@@ -3055,9 +3628,22 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
     let max_backoff = max_backoff.max(min_backoff);
     let mut backoff = min_backoff;
     let mut last_startup_error: Option<String> = None;
-    let db_path = board_db_path(&repo_root);
-
-    while !is_watch_stopped(&stop_signal) {
+    let stopped = || fenced.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst);
+    let open = || -> Result<Board> {
+        anyhow::ensure!(!stopped(), LeaseLost);
+        // Startup/tick already initialized the schema. Veto commits even if
+        // ownership changed while waiting for SQLite or applying a snapshot.
+        let mut b = Board::open(&db_path)?;
+        let fence = fenced.clone();
+        let stop = stop_flag.clone();
+        b.conn().commit_hook(Some(move || {
+            fence.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst)
+        }));
+        anyhow::ensure!(!stopped(), LeaseLost);
+        b.bind_tracker(&config.tickets, profile)?;
+        Ok(b)
+    };
+    while !stopped() {
         let stderr_sink = log_sink.clone();
         let stderr_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line: String| {
             stderr_sink.log(format!("[ab up] [ticket-adapter stderr] {line}"));
@@ -3073,8 +3659,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
             Ok(h) => h,
             Err(err) => {
                 // A stop during the handshake is not a startup failure.
-                if err.downcast_ref::<SessionStopped>().is_some() || is_watch_stopped(&stop_signal)
-                {
+                if err.downcast_ref::<SessionStopped>().is_some() || stopped() {
                     break;
                 }
                 if let Some(unsup) = err.downcast_ref::<WatchUnsupportedError>() {
@@ -3101,6 +3686,10 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
             }
         };
 
+        if stopped() {
+            handle.stop();
+            return;
+        }
         last_startup_error = None;
         let adapter_name = handle.init_info().name.clone();
         let adapter_version = handle.init_info().version.clone();
@@ -3129,7 +3718,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
         let connected_at = Instant::now();
         // Reuse a single Board connection for the lifetime of this watch session (NB8),
         // reopening only if an unexpected SQLite error occurs.
-        let mut board_opt: Option<Board> = match Board::open_and_init(&db_path) {
+        let mut board_opt: Option<Board> = match open() {
             Ok(b) => Some(b),
             Err(err) => {
                 log_sink.log(format!(
@@ -3140,15 +3729,20 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
         };
 
         loop {
-            if is_watch_stopped(&stop_signal) {
+            if stopped() {
                 handle.stop();
                 return;
             }
-            match handle.events().recv_timeout(Duration::from_millis(100)) {
+            let item = handle.events().recv_timeout(Duration::from_millis(100));
+            if stopped() {
+                handle.stop();
+                return;
+            }
+            match item {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     handle.stop();
-                    if is_watch_stopped(&stop_signal) {
+                    if stopped() {
                         return;
                     }
                     log_sink.log(format!(
@@ -3170,7 +3764,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                 }) => {
                     handle.stop();
                     // Check stop_signal BEFORE logging a crash or scheduling restart (NB3).
-                    if is_watch_stopped(&stop_signal) {
+                    if stopped() {
                         return;
                     }
                     let tail = if stderr_tail.is_empty() {
@@ -3216,7 +3810,7 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                     }
                     other => {
                         if board_opt.is_none() {
-                            match Board::open_and_init(&db_path) {
+                            match open() {
                                 Ok(b) => board_opt = Some(b),
                                 Err(err) => {
                                     let key = format!("db-open:{err:#}");
@@ -3228,6 +3822,10 @@ fn run_ticket_watch_loop(params: TicketWatchParams) {
                                     continue;
                                 }
                             }
+                        }
+                        if stopped() {
+                            handle.stop();
+                            return;
                         }
                         let board = board_opt.as_mut().expect("board initialized above");
                         match other {
@@ -3404,9 +4002,20 @@ fn coordinator_failure(
     repo_root: &Path,
     transcript_rel: &str,
 ) -> Option<TurnFailureInfo> {
-    let tail_of = |rel: &str| {
-        transcript_failure_tail(&artifacts_dir(repo_root).join(rel), FAILURE_TAIL_MAX_BYTES)
-    };
+    failure_in(
+        res,
+        timeout_seconds,
+        &artifacts_dir(repo_root),
+        transcript_rel,
+    )
+}
+fn failure_in(
+    res: &Result<TurnOutput>,
+    timeout_seconds: u64,
+    artifacts: &Path,
+    transcript_rel: &str,
+) -> Option<TurnFailureInfo> {
+    let tail_of = |rel: &str| transcript_failure_tail(&artifacts.join(rel), FAILURE_TAIL_MAX_BYTES);
     match res {
         Ok(out) if out.exit_code == 0 && !out.timed_out => None,
         Ok(out) => {
@@ -3563,6 +4172,8 @@ fn push_prompt_section(prompt: &mut String, section: &str) {
 }
 
 #[cfg(test)]
+mod assignment_tests;
+#[cfg(test)]
 mod restart_tests;
 
 #[cfg(test)]
@@ -3607,6 +4218,9 @@ mod tests {
             .unwrap();
         let cancelled = board.set_timer("director", "general", "gone", 600).unwrap();
         board.cancel_timer(&cancelled.id).unwrap();
+        board
+            .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
+            .unwrap();
         let lead = board.set_timer("lead:x", "general", "lead's", 600).unwrap();
 
         let ids = |ts: Vec<Timer>| ts.into_iter().map(|t| t.id).collect::<Vec<_>>();
@@ -4102,6 +4716,38 @@ mod tests {
             sup.reload_config_if_changed_at(t),
             ConfigReloadOutcome::Reloaded
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hook_home_is_physical_and_removed_hooks_are_pruned() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        write_toml(
+            &alias,
+            "[hooks.sink]\ncommand='cat'\nevents=['message.general']\n",
+        );
+        let (mut sup, _) = buffered_supervisor(&alias, Config::load(&alias).unwrap());
+        sup.startup().unwrap();
+        sup.tick_once().unwrap();
+        assert_eq!(
+            sup.hooks.children["sink"].home,
+            root.canonicalize().unwrap()
+        );
+        write_toml(&alias, "base_branch='main'\n");
+        sup.tick_once().unwrap();
+        assert!(sup.config.hooks.is_empty());
+        assert!(sup.hooks.children.is_empty());
     }
 
     #[test]
@@ -5364,8 +6010,9 @@ poll_interval_ms = 10
         let _reset = Reset;
         health_check::FAIL_HEALTH_SNAPSHOT.with(|f| f.set(true));
 
+        let instance = board.instance("director").unwrap().unwrap();
         let err = sup
-            .dispatch_reactive_director(&mut board, &db_path)
+            .dispatch_reactive_director(&mut board, &db_path, &instance, &sup.config.director)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("injected health snapshot failure"),

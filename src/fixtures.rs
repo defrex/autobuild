@@ -61,6 +61,8 @@ pub enum FixtureScenario {
     /// blocked, ready_to_merge, and merged states, plus open tickets, threads, receipts,
     /// and realistic unread/attention badges.
     Showcase,
+    /// One ticket with separate API and web deliveries.
+    MultiDir,
     /// Freshly initialized Board with only the 4 default repo channels and zero builds/tickets.
     Empty,
     /// The Showcase workspace plus a deterministic mock newer release, so the top-bar `↑ <ver>`
@@ -72,6 +74,7 @@ impl FixtureScenario {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Showcase => "showcase",
+            Self::MultiDir => "multi-dir",
             Self::Empty => "empty",
             Self::Update => "update",
         }
@@ -81,7 +84,7 @@ impl FixtureScenario {
     /// `update`): the running version with its last numeric identifier bumped.
     pub fn mock_update(self) -> Option<AvailableUpdate> {
         match self {
-            Self::Showcase | Self::Empty => None,
+            Self::Showcase | Self::Empty | Self::MultiDir => None,
             Self::Update => {
                 let version = fixture_next_version(RUNNING_VERSION);
                 Some(AvailableUpdate {
@@ -246,7 +249,7 @@ runner = "codex"
 "#;
         // Showcase scenarios also demo a reactive custom role answering a custom channel.
         let toml = match scenario {
-            FixtureScenario::Empty => toml.to_string(),
+            FixtureScenario::MultiDir | FixtureScenario::Empty => toml.to_string(),
             FixtureScenario::Showcase | FixtureScenario::Update => {
                 format!("{toml}{CUSTOM_ROLE_FIXTURE_TOML}")
             }
@@ -272,6 +275,10 @@ runner = "codex"
 
         let sim_target = match scenario {
             FixtureScenario::Empty => None,
+            FixtureScenario::MultiDir => {
+                populate_multi_dir(&mut board, &svc)?;
+                None
+            }
             FixtureScenario::Showcase | FixtureScenario::Update => {
                 Some(populate_showcase(&repo_root, &mut board, &svc, now)?)
             }
@@ -417,6 +424,84 @@ fn write_verify_log(
     ));
     fs::write(path, content)
         .with_context(|| format!("failed to write verify log {}", path.display()))
+}
+
+fn populate_multi_dir(board: &mut Board, svc: &Service) -> Result<()> {
+    use crate::board::{BuildCoordination, NewChange, changes, finalize::FinalizeCommit};
+    use crate::context::CheckoutBinding;
+    board.create_chat_at("claude", None, Some(Path::new("/")))?;
+    let done = svc.ticket_create("Publish handbook", "Documentation", "ready", Some("main"))?;
+    let b = board.create_build(
+        "handbook",
+        Some(&done.id),
+        "main",
+        "ab/handbook",
+        "/shop/handbook",
+        Some("abcdef"),
+        25,
+    )?;
+    board.mark_build_merged(&b.id, "user", "abcdef")?;
+    for slug in ["research", "shop"] {
+        let ticket =
+            svc.ticket_create(slug, "Coordinate across directories", "ready", Some("main"))?;
+        let b = board.create_build_with_changes(
+            BuildCoordination {
+                slug,
+                ticket_id: Some(&ticket.id),
+                lead_home: Path::new("/"),
+                turns_budget: 25,
+                owner: None,
+                inherited: None,
+            },
+            &[],
+        )?;
+        if slug == "research" {
+            continue;
+        }
+        for name in ["web", "api"] {
+            let checkout = CheckoutBinding {
+                main_root: format!("/shop/{name}").into(),
+                common_dir: format!("/shop/{name}/.git").into(),
+            };
+            let tx = board.write_tx()?;
+            changes::insert(
+                &tx,
+                &b.id,
+                &NewChange {
+                    name,
+                    checkout: &checkout,
+                    worktree_path: Path::new(&format!("/shop/work/{name}")),
+                    owns_worktree: false,
+                    branch: "ab/shop",
+                    target_branch: "main",
+                    head_sha: Some("abc123"),
+                    integration_change_id: None,
+                },
+                (None, None),
+            )?;
+            tx.commit()?;
+            if name == "web" {
+                board.record_verify_receipt(
+                    &b.id,
+                    "web-check",
+                    "abc123",
+                    "def456",
+                    true,
+                    false,
+                    &[],
+                    "verify/web.log",
+                )?;
+            } else {
+                let c = board.get_change(&b.id, name)?.unwrap();
+                board.commit_change(
+                    None,
+                    &FinalizeCommit::local_merge(&b.id, "user", "abc123"),
+                    Some(&c),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn populate_showcase(
@@ -1601,6 +1686,7 @@ fn responder_message_wakes(
         let peer = board.get_channel(&wake.channel_id)?.and_then(|c| c.peer);
         let lead_slug = board.build_for_channel(&wake.channel_id)?.map(|b| b.slug);
         if reply_responder_for_channel(
+            Some(&crate::tui::data::ReplyResponder::legacy()),
             &wake.channel_id,
             peer.as_deref(),
             lead_slug.as_deref(),
@@ -1719,6 +1805,11 @@ fn rfc3339_ago(now: DateTime<Utc>, secs: i64) -> String {
 /// simulator thread starts.
 fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<()> {
     let tx = board.conn().unchecked_transaction()?;
+    crate::board::evidence::normalize_fixture_dates(&tx, || pin_dates(&tx, now))?;
+    tx.commit()?;
+    Ok(())
+}
+fn pin_dates(tx: &rusqlite::Transaction<'_>, now: DateTime<Utc>) -> Result<()> {
     let tables: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -1770,7 +1861,6 @@ fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<(
             }
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -3402,6 +3492,7 @@ mod tests {
             for ch in channels {
                 let lead_slug = h.board.build_for_channel(&ch.id).unwrap().map(|b| b.slug);
                 if reply_responder_for_channel(
+                    Some(&crate::tui::data::ReplyResponder::legacy()),
                     &ch.id,
                     None,
                     lead_slug.as_deref(),

@@ -199,9 +199,9 @@ poll_interval_ms = 50
         actor: "coder:lib-bounds".into(),
         role: "coder".into(),
         build_slug: Some(build.slug.clone()),
-        build_branch: Some(build.branch.clone()),
-        target_branch: Some(build.target_branch.clone()),
-        workdir: PathBuf::from(&build.worktree_path),
+        build_branch: build.branch.clone(),
+        target_branch: build.target_branch.clone(),
+        workdir: PathBuf::from(build.worktree_path.as_deref().unwrap()),
         repo_root: root.clone(),
         prompt: huge_prompt.clone(),
         runner: ResolvedRoleRunner {
@@ -467,7 +467,7 @@ runner = "codex"
         fs::read_to_string(record_dir.join(format!("{}.cwd.txt", coder_run.id))).unwrap();
     assert_eq!(
         fs::canonicalize(&coder_cwd).unwrap(),
-        fs::canonicalize(&build.worktree_path).unwrap(),
+        fs::canonicalize(build.worktree_path.as_deref().unwrap()).unwrap(),
         "fake agy should have executed inside the build worktree"
     );
 

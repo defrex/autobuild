@@ -94,7 +94,17 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             false
         }
         (Ok(_), Ok(Some(bytes))) => {
-            match Config::from_toml_bytes_as(bytes, Path::new(primary_label), primary_label) {
+            // Resolve homes against the checkout while keeping diagnostics
+            // relative to it, including for a personal primary.
+            let primary_path = root.join(primary_label);
+            match Config::from_sources_at(
+                &crate::config::ConfigSources {
+                    base: Some(bytes.clone()),
+                    local: None,
+                    primary_label,
+                },
+                &primary_path,
+            ) {
                 Ok(_) => {
                     checks.push(Check::new(
                         cat,
@@ -112,7 +122,7 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
                             Status::Error,
                             format!("{primary_label} does not load"),
                         )
-                        .detail(error_text(&err))
+                        .detail(error_text(&err).replacen(primary_path.to_string_lossy().as_ref(), primary_label, 1))
                         .hint(format!(
                             "fix {primary_label} (every finding below is listed separately); {MIGRATE_1X_HINT} for 1.x settings"
                         )),
@@ -147,7 +157,11 @@ pub(super) fn checks(root: &Path) -> ConfigOutcome {
             ));
             true
         }
-        Ok(Some(bytes)) => match check_local_layer(bytes, primary_label) {
+        Ok(Some(bytes)) => match check_local_layer(
+            bytes,
+            primary_label,
+            base.as_ref().ok().and_then(|b| b.as_deref()),
+        ) {
             Ok(()) => {
                 checks.push(Check::new(
                     cat,

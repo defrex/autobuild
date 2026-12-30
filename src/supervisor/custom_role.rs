@@ -16,16 +16,6 @@ use crate::runner::{
 pub const DEFAULT_MAX_TURNS_PER_HOUR: u16 = 20;
 
 impl Supervisor {
-    /// Enabled configured channels this role is the active responder for, sorted by name.
-    fn responder_channels_for(&self, name: &str) -> Vec<String> {
-        self.config
-            .channels
-            .keys()
-            .filter(|ch| self.config.active_channel_responder(ch) == Some(name))
-            .cloned()
-            .collect()
-    }
-
     /// Dispatches pending wakes for the enabled reactive custom role `name`. Returns whether a
     /// turn launched. Disabled or removed roles are skipped by the caller and keep their wakes.
     pub(super) fn dispatch_reactive_custom_role(
@@ -34,16 +24,46 @@ impl Supervisor {
         db_path: &Path,
         name: &str,
     ) -> Result<bool> {
-        let Some(role) = self.config.custom_reactive(name).cloned() else {
+        let target = name.to_owned();
+        let Some(binding) = board.instance(name)? else {
             return Ok(false);
         };
+        if !Path::new(&binding.home).is_dir() {
+            return Ok(false);
+        }
+        let name = binding.role.as_str();
+        let profile = self.profile.as_ref().map(|ctx| ctx.current());
+        let workdir = PathBuf::from(&binding.home);
+        let (role, config_runner) = if let Some(p) = profile {
+            let Some(r) = p
+                .roster
+                .get(name)
+                .filter(|r| r.kind == crate::config::roster::Kind::Reactive)
+            else {
+                return Ok(false);
+            };
+            (
+                crate::config::RoleConfig {
+                    allow: Some(board.effective_grants(&binding.id, &r.allow)?),
+                    max_turns_per_hour: r.max_turns_per_hour,
+                    ..Default::default()
+                },
+                r.launch.clone(),
+            )
+        } else {
+            let Some(role) = self.config.custom_reactive(name).cloned() else {
+                return Ok(false);
+            };
+            (role, self.config.resolve_role(name))
+        };
+
         // Cheap pre-checks; the fenced launch transaction re-validates both.
         if board.role_circuit_breaker(name)?.is_some_and(|b| b.paused)
-            || hold_blocks_launch_tx(board.conn(), name, None)?.is_some()
+            || hold_blocks_launch_tx(board.conn(), &target, None)?.is_some()
         {
             return Ok(false);
         }
-        let target = name.to_string();
+
         let lease_key = format!("turn:{target}");
         let lease_holder = format!("supervisor:{}", &Uuid::new_v4().simple().to_string()[..12]);
         let lease_ttl = self.turn_lease_ttl_seconds()?;
@@ -77,7 +97,11 @@ impl Supervisor {
             chrono::Utc::now(),
         );
 
-        let channel_names = self.responder_channels_for(name);
+        let channel_names: Vec<String> = board
+            .responder_channels(&self.config, &target)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let mut summaries = Vec::with_capacity(channel_names.len());
         for ch in &channel_names {
             match board.get_channel(ch) {
@@ -93,28 +117,36 @@ impl Supervisor {
             .zip(&summaries)
             .map(|(ch, summary)| ResponderChannelContext {
                 name: ch,
-                description: self.config.channels[ch].description.as_deref(),
+                description: self
+                    .config
+                    .channels
+                    .get(ch)
+                    .and_then(|c| c.description.as_deref()),
                 pinned_summary: summary.as_deref(),
             })
             .collect();
         let covered: Vec<&str> = channel_names.iter().map(String::as_str).collect();
 
-        let config_runner = self.config.resolve_role(name);
         let runner_target = RunnerTarget::repo(name);
+        let destinations = if profile.is_some() {
+            match board.destinations(&claimed) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    give_back(board);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let composed = (|| {
             let runner_cfg = board
                 .preview_effective_runner(&runner_target, &config_runner)?
                 .runner;
-            let resume_ctx = self.resume_context(&runner_cfg, &self.repo_root);
+            let resume_ctx = self.resume_context(&runner_cfg, &workdir);
             let resume_plan =
                 crate::resume::coordinator_resume_plan(board, &target, &resume_ctx)?.ok();
             let dm = DmTurnRead::load(board, &target)?;
-            let cross = board.cross_channel_wake_messages(
-                &claimed,
-                &target,
-                &cross_excluding_dm(&covered, dm.as_ref()),
-            )?;
-
             let mut unread_blocks = Vec::new();
             let mut fresh_delivery = PromptDelivery::new();
             let mut fresh_notices = String::new();
@@ -139,27 +171,96 @@ impl Supervisor {
                     deltas.push(read.delta);
                 }
             }
+            let mut cross = board.cross_channel_wake_messages(
+                &claimed,
+                &target,
+                &cross_excluding_dm(
+                    if self.config.roster.is_some() {
+                        &[]
+                    } else {
+                        &covered
+                    },
+                    dm.as_ref(),
+                ),
+            )?;
+            cross.retain(|m| {
+                !unread_blocks
+                    .iter()
+                    .any(|(_, page)| page.iter().any(|p| p.id == m.id))
+            });
             fresh_delivery.add_cross(cross.iter().map(|m| m.id));
-            let dm_fresh_section = dm
-                .as_ref()
-                .map(|dm| dm.fresh_section(&mut fresh_delivery, &self.repo_root));
+            let dm_fresh_section = dm.as_ref().map(|dm| {
+                if let Some(p) = profile {
+                    fresh_delivery.set_through(dm.id(), dm.fresh.through);
+                    crate::runner::direct_messages::profile_section(
+                        &dm.prompt_context(),
+                        &p.state_dir,
+                        true,
+                    )
+                } else {
+                    dm.fresh_section(&mut fresh_delivery, &self.repo_root)
+                }
+            });
             if let (Some(dm), Some(plan), Some(delivery)) =
                 (&dm, &resume_plan, resume_delivery.as_mut())
             {
                 deltas.push(dm.resume_delta(board, &target, &plan.prev_delivery, delivery)?);
             }
-            let dm_refresh_section = dm.as_ref().map(DmTurnRead::refresh_section);
+            let dm_refresh_section = dm.as_ref().map(|dm| match profile {
+                Some(p) => crate::runner::direct_messages::profile_section(
+                    &dm.prompt_context(),
+                    &p.state_dir,
+                    false,
+                ),
+                None => dm.refresh_section(),
+            });
 
-            let mut fresh_prompt = compose_custom_role_prompt(&CustomRolePromptInput {
-                layout: &self.prompt_layout()?,
-                name,
-                role: &role,
-                channels: &channels,
-                unread_blocks: &unread_blocks,
-                cross_channel_messages: &cross,
-                pending_timers: &pending_timers,
-                display_timezone: &display_tz_section,
-            })?;
+            let mut fresh_prompt = if let Some(p) = profile {
+                let skill = crate::skills::profile_skill(p, name)?;
+                let mut prompt = format!(
+                    "{skill}\nActor: {target}\nHome: {}\nBoard state: {}\n",
+                    workdir.display(),
+                    p.state_dir.display()
+                );
+                for section in custom_role_refresh_sections(
+                    &target,
+                    &role,
+                    &channels,
+                    &pending_timers,
+                    &display_tz_section,
+                ) {
+                    push_prompt_section(&mut prompt, &crate::runner::profile_guidance(&section));
+                }
+                for (ch, msgs) in &unread_blocks {
+                    push_prompt_section(
+                        &mut prompt,
+                        &crate::runner::profile_messages(ch, msgs, &p.state_dir),
+                    );
+                }
+                for msg in &cross {
+                    push_prompt_section(
+                        &mut prompt,
+                        &crate::runner::profile_messages(
+                            &msg.channel_id,
+                            std::slice::from_ref(msg),
+                            &p.state_dir,
+                        ),
+                    );
+                }
+                prompt
+            } else {
+                compose_custom_role_prompt(&CustomRolePromptInput {
+                    layout: &self.prompt_layout()?,
+                    actor: &target,
+                    name,
+                    role: &role,
+                    channels: &channels,
+                    unread_blocks: &unread_blocks,
+                    cross_channel_messages: &cross,
+                    pending_timers: &pending_timers,
+                    display_timezone: &display_tz_section,
+                })?
+            };
             fresh_prompt.push_str(&fresh_notices);
             if let Some(section) = &dm_fresh_section {
                 push_prompt_section(&mut fresh_prompt, section);
@@ -218,13 +319,20 @@ impl Supervisor {
                         cross_already_delivered: &already_ids,
                     });
                 for section in custom_role_refresh_sections(
-                    name,
+                    &target,
                     &role,
                     &channels,
                     &pending_timers,
                     &display_tz_section,
                 ) {
-                    push_prompt_section(&mut prompt, &section);
+                    if profile.is_some() {
+                        push_prompt_section(
+                            &mut prompt,
+                            &crate::runner::profile_guidance(&section),
+                        );
+                    } else {
+                        push_prompt_section(&mut prompt, &section);
+                    }
                 }
                 if let Some(section) = &dm_refresh_section {
                     push_prompt_section(&mut prompt, section);
@@ -273,7 +381,7 @@ impl Supervisor {
                 match refusal {
                     LaunchRefusal::StampMismatch { .. } => {}
                     LaunchRefusal::RolePaused => self.log_sink.log(format!(
-                        "[ab up] reactive role `{target}` paused by its circuit breaker ({cap} turns/hour); run `ab role resume {target}`"
+                        "[ab up] reactive role `{target}` paused by its circuit breaker ({cap} turns/hour); run `ab role resume {name}`"
                     )),
                     other => self
                         .log_sink
@@ -294,7 +402,7 @@ impl Supervisor {
             }
         };
 
-        let (prompt, mode) = match resume_variant {
+        let (mut prompt, mode) = match resume_variant {
             Some((prompt, _, plan)) if turn_run.resumed_from_turn_id.is_some() => {
                 (prompt, plan.mode)
             }
@@ -306,14 +414,17 @@ impl Supervisor {
             ));
         }
 
+        if let Some(destinations) = destinations {
+            prompt.push_str(&destinations);
+        }
         let req = TurnRequest {
             turn_id: turn_run.id.clone(),
             actor: target.clone(),
-            role: target.clone(),
+            role: name.to_string(),
             build_slug: None,
             build_branch: None,
             target_branch: None,
-            workdir: self.repo_root.clone(),
+            workdir: workdir.clone(),
             repo_root: self.repo_root.clone(),
             prompt,
             runner: runner_cfg,
@@ -322,9 +433,20 @@ impl Supervisor {
             process_registry: Some(Arc::clone(&self.process_registry)),
         };
 
-        let (worker_guard, mut ctl, fenced) =
-            self.begin_worker(&turn_run.id, WorkerKind::Coordinator);
+        let (worker_guard, mut ctl, fenced) = self.begin_worker(
+            &turn_run.id,
+            if binding.assignment_id.is_some() {
+                WorkerKind::Assignment
+            } else {
+                WorkerKind::Coordinator
+            },
+        );
         ctl.mode = mode;
+        if let Some(ctx) = &self.profile {
+            ctl.child = Some(ctx.identity.child(workdir, None));
+            ctl.assignment = binding.assignment_id;
+            ctl.pinned_db = Some(db_path.into());
+        }
         self.install_turn_hooks(&mut ctl, db_path, &turn_run.id);
         let db_path_clone = db_path.to_path_buf();
         let holder = self.holder.clone();
@@ -333,7 +455,7 @@ impl Supervisor {
             "[ab up] waking reactive role `{target}` ({} coalesced wake(s))",
             wake_ids.len()
         ));
-        let repo_root = self.repo_root.clone();
+        let artifacts = db_path.parent().unwrap().join("artifacts");
         let timeout_seconds = req.timeout_seconds;
         let transcript_rel = turn_run
             .transcript_path
@@ -349,12 +471,13 @@ impl Supervisor {
                 drop(worker_guard);
                 return;
             }
-            let failure = coordinator_failure(&res, timeout_seconds, &repo_root, &transcript_rel)
-                .map(|f| CoordinatorFailure {
+            let failure = failure_in(&res, timeout_seconds, &artifacts, &transcript_rel).map(|f| {
+                CoordinatorFailure {
                     status: f.status,
                     snippet: f.snippet,
                     director: None,
-                });
+                }
+            });
             let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), failure);
             finish_turn(
                 ctl.cancel.requested().and_then(|r| r.deadline),

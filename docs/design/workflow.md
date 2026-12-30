@@ -1,8 +1,42 @@
 # Design: Workflow, Skills & Merge Coordination
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. Each Build coordinates one ticket. Its assigned Project Lead owns delivery decisions for that attempt.
+
+See the tested [single checkout](../../skills/guide/references/cookbook.md#one-checkout), [shared Shop](../../skills/guide/references/cookbook.md#shared-shop), [private multi-team](../../skills/guide/references/cookbook.md#private-multi-team-board), [singleton](../../skills/guide/references/cookbook.md#singleton-sysadmin) and [plain folder](../../skills/guide/references/cookbook.md#delegate-work-in-plain-folders) recipes. Before requesting ordered approvals the Lead records each repository, target, reviewed HEAD, current clean passing receipt and joint results against the exact peer revisions. After partial landing, retain settled changes, repair outstanding work and repeat affected verification, review and joint checks. Report landed SHAs and remaining work before the single terminal decision.
 
 ## Intake and delivery across directories
+
+### Build completion and abort
+
+After joint acceptance, the Build Lead reports each landing, verification evidence and any remaining work. The user or assigned Project Lead with current and pinned `builds` authority runs `ab build complete SLUG --summary TEXT` for planned Builds, including zero or one change, and for automatic Builds extended to multiple changes. A nonblank summary records the outcome. Successful closure sets status and stage to `merged`. A retry keeps the original summary. Generic updates cannot close or reopen a Build.
+
+The same authority can run `ab build abort SLUG [--reason TEXT]` in either layout. Review already-landed changes and outstanding PRs. No rollback occurs. A pending abort can resume, a settled abort rejects repetition, and neither outcome can replace the other.
+
+### Landing a named change
+
+The assigned Project Lead or user approves each change independently. Apply the selected repository’s policy and hand human-policy PRs to the user. Use neutral ticket references on intermediate PRs. Check all live consumers of the selected source in its repository, including unrelated tickets. A node needs no branch. A sibling targeting base does not block a separate integration branch. A change targeting an active sibling branch binds to that sibling and uses the same writer locks, verification invalidation and Lead notification as a cross-Build landing. Refuse a landing if an active destination lacks its recorded binding. Only automatic completion with exactly one change finishes a Build on landing.
+
+### Parallel assignments
+
+Assign independent specialists to named changes in the same ticket channel. Use `--change` again for retries and reviews. While the job runs, its own Build-channel updates including `@lead` stay quiet. Other authors and escalations retain normal routing. Each terminal job wakes the Lead independently, so check peer status before proceeding.
+
+### Extend a live Build
+
+The user, assigned Project Lead with builds authority or active Build Lead can add a named change. Keep the original ticket claim, channel, Lead home, completion mode and existing evidence. Select a local target distinct from the change branch. Creation defaults the base to the target. Registration accepts an attached linked worktree even when dirty or diverged. An explicit base records a resolved commit without an ancestry requirement. An omitted registration base stays unknown. Registration runs no setup. Only initial `--take-ownership` opts into later Git cleanup.
+
+Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and abort leave pending Git resources for manual inspection.
+
+### Choosing the intake recipe
+
+A checkout starts with one owned change and automatic completion. The Lead launches in the prepared worktree after setup succeeds. Use `ab build start <id> --plan-first` for coordination without Git provisioning. Profile starts always use this recipe, even with one repository. Planning records explicit completion and uses the assigned Project Lead’s home. Either recipe accepts `--lead-dir PATH` to choose another existing directory relative to the caller. This leaves ownership and Git selection unchanged. Only a provisioning start accepts `--target`.
+
+Start a coordination-only node first. Start each child independently, using its ticket target unless explicitly overridden. Only select a parent branch for children delivering into an actual integration change. After an interruption retry the same request. Resolve any reported uncertainty before proceeding.
+
+### Assigned Project Leads in a checkout
+
+A root Build takes an explicit Project Lead, the calling Project Lead, or the sole candidate for a human. An independent intake agent must name the owner. Subtickets inherit the same-source parent’s active owner or unambiguous historical owner across branches. Explicit selection overrides inheritance. A disabled or ambiguous parent requires selection. Only the human or the assigned Project Lead with the relevant grant may approve or complete merges and increase budgets.
+
+A tracker’s `project_lead` receives its ready notices and supplies the default root owner. A child inherits the owner of its same-source parent. An explicit `--project-lead` at start overrides that choice. Retries keep the ticket conversation and pin, create a new attempt slug and Lead, and leave retired instances’ DMs and wakes with those instances. Check the channel returned by start.
 
 The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.
 
@@ -22,14 +56,14 @@ In Autobuild 2.0, the software development lifecycle is expressed as **written s
 
 ## 1. Reactive Director & Mission Control Workflow
 
-By default (`[director].mode = "reactive"`), the user interacts with **Director** directly inside **Mission Control** (`ab up`, which runs the local supervisor daemon alongside the foreground TUI):
+In a new checkout the user interacts with **Project Lead** (`[roles.project-lead].mode = "reactive"`) inside **Mission Control** (`ab up`, which runs the local supervisor daemon alongside the foreground TUI):
 
 1. Start the local supervisor and Mission Control TUI: `ab up`.
-2. Converse with **Director** in the `#general` chat composer (posting as `user` wakes reactive `director` turns automatically) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
+2. Converse with the intake responder in `#general` (a user post wakes `project-lead` in the starter) to discuss what to build next, settle architectural decisions in `docs/`, create tickets (`ab ticket create ...`), and launch Builds (`ab build start <ticket_id>`).
 3. Each Build runs autonomously in the background via its reactive **Build Lead** and **Specialists**, posting updates to `#<slug>`, merge requests to `#merges`, and problems to `#escalations`.
-4. Reactive **Director** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@director` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and strictly non-obvious, high-signal `FYI` items (omitting `FYI` by default and never repeating basic ongoing build status already shown in the Builds pane) without forcing the user to scan internal build logs. Each `FYI` carries a `time:` link `[<MM-DD HH:MMZ>](time:<RFC 3339 UTC>)`; the text stays UTC and Mission Control renders it in the display zone. `FYI`s expire actively: transient build/condition `FYI`s drop as soon as the condition clears or the build ends, resolved `FYI`s expire after 24 hours (pruned on `health_check` wakes and Briefing updates), and the section stays capped around 5 items (promoting longer-lived items to `triage` tickets). An optional `RECENTLY SHIPPED` section is a rolling 24-hour, newest-first changelog: one `time:`-prefixed bullet (with a ticket link when ticket-backed) per change landed on the base branch, omitting child merges into an integration branch until the parent ships, and pruned past 24 hours on `health_check` wakes and Briefing updates. The Director clears the Briefing (`ab briefing set --clear`) only when all three sections are empty.
+4. The default **Project Lead** triages `#general`, `#intake`, `#merges`, `#escalations`, and cross-channel `@project-lead` mentions; coordinates merge order (`ab merge approve <slug>`); and maintains the concise **Briefing** (`#general`'s pinned summary) via `ab briefing show` / `ab briefing set` so Mission Control surfaces `NEEDS YOUR INPUT` decisions and strictly non-obvious, high-signal `FYI` items (omitting `FYI` by default and never repeating basic ongoing build status already shown in the Builds pane) without forcing the user to scan internal build logs. Each `FYI` carries a `time:` link `[<MM-DD HH:MMZ>](time:<RFC 3339 UTC>)`; the text stays UTC and Mission Control renders it in the display zone. `FYI`s expire actively: transient build/condition `FYI`s drop as soon as the condition clears or the build ends, resolved `FYI`s expire after 24 hours (pruned on `health_check` wakes and Briefing updates), and the section stays capped around 5 items (promoting longer-lived items to `triage` tickets). An optional `RECENTLY SHIPPED` section is a rolling 24-hour, newest-first changelog: one `time:`-prefixed bullet (with a ticket link when ticket-backed) per change landed on the base branch, omitting child merges into an integration branch until the parent ships, and pruned past 24 hours on `health_check` wakes and Briefing updates. The Director clears the Briefing (`ab briefing set --clear`) only when all three sections are empty.
 
-If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `[director].mode = "interactive"` in `autobuild.toml` and launch `ab director` in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for director`, `ab merge approve`).
+If you prefer running **Director** manually inside a native interactive coding CLI (`claude`, `codex`, `agy`), set `mode = "interactive"` under the Project Lead role (legacy `[director]`) and launch `ab director --project-lead project-lead` for the generated address in a second terminal — it uses the exact same `director` skill, Briefing commands, and `ab` CLI contract (`ab status`, `ab inbox`, `ab wait --for project-lead`, `ab merge approve`).
 
 ---
 

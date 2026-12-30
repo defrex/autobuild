@@ -2,9 +2,28 @@
 
 # `ab` CLI Quick Reference
 
+Use `ab build list --all` for attempt history and `ab build show SLUG --json` for `build.delivery` and `build.changes`. Run `ab agent list --all` and `ab agent show ADDRESS` to inspect a current or retired instance. Use the exact address for DMs and timers. Both command groups support profiles. See the [examples](cookbook.md#inspect-a-delivery-and-its-agents).
+
+## Checkout role migration
+
+Use `ab skills upgrade --migrate-roles --plan --json` to compare effective settings without writing. Optionally pass `--project-lead NAME` to both plan and apply. Drop `--plan` to apply. Personal recovery uses `ab skills upgrade --rollback-roles`. Shared rollback uses a reviewed Git revert. Ordinary skill plans and checks remain separate.
+
 Key commands and flags only.
 `ab <command> --help` is authoritative for the installed version.
 Placeholders are written `<like-this>`.
+
+### Contact an existing instance
+
+With an active `ops:west` and a responder-free `alerts` channel, the operator can check both acknowledgement paths.
+
+```sh
+ab msg post alerts '@ops:west check queue'
+ab wait --for ops:west --ack --timeout 1
+ab msg post alerts '@ops:west check queue'
+ab inbox --actor ops:west --ack
+```
+
+These commands leave the default `ops` inbox alone. Use the exact address for DM and timer targets. A mention cannot create an assignment.
 
 - `--json` is global: `ab --json <command>` (or `ab <command> --json`) prints machine-readable output.
 - `ab --json ticket list` and `ab --json ticket search` print an object with a `tickets` array, not a bare array.
@@ -24,7 +43,7 @@ ab init --overwrite-skills          # replace the selected setup's skills and re
 ab up                               # supervisor plus terminal UI (first run: personal setup first)
 ab up --no-tui                      # headless supervisor, logs on stderr
 ab ui                               # standalone terminal UI
-ab director                         # interactive Director session (`[director].mode = "interactive"`)
+ab director --project-lead project-lead  # after setting mode = "interactive" on the role
 ab timezone                         # display timezone, its source, and the current local time
 ab timezone set America/Toronto     # change it (Director / User only)
 ab restart --reason "upgraded to <version>"   # restart ab up once idle (Director / User only)
@@ -48,9 +67,9 @@ ab upgrade --version 2.3.0 --no-restart   # a specific version, without restarti
   - **Refusals** (all before any write): a running `ab up` (stop it first), `--overwrite-skills`, invalid `.autobuild/autobuild.toml` or `.autobuild/local.toml`, an unresolved skill upgrade, an existing or tracked shared destination (`autobuild.toml`, `.agents/skills/ab-*`, `.agents/skills/.ab-pristine/ab-*`, a wrong `.claude/skills/ab-*`), a symlinked path, an unreadable Board, or an interrupted earlier promotion (the remedy prints the exact cleanup commands).
   - `--json` prints one document: a refusal adds `preview`; success is the `InitResponse` with `promotion: { preview, report }`; a failed promotion prints `{ error, cause, rolled_back, leftovers, recovery, layout }`. All failures exit `1`.
   - It never stages, commits or pushes, and never launches a setup agent.
-- `ab init` installs the board, the starter primary (`.autobuild/autobuild.toml` or `autobuild.toml`, only when absent) and every skill *before* it loads the config, so it never fails on a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
+- `ab init` installs the board, the starter primary (`.autobuild/autobuild.toml` or `autobuild.toml`, only when absent) and every skill even when it finds a broken or 1.x `autobuild.toml` / `.autobuild/local.toml`; it then prints the `ab doctor` report and a pointer to this guide (plus `references/migrate-1x.md` for a 1.x repository).
   - **Agent mode** (a coding-agent harness, an Autobuild turn's `AB_TURN_ID` / `AB_ROLE` / `AB_ACTOR` / `AB_BUILD`, stdin or stdout not a terminal, `--no-agent`, `--json` or `--validate`): it stops there, so the calling agent drives the setup.
-  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (the configured `[director].runner` first, when installed) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
+  - **Interactive mode** (a human terminal): unless the report is already `healthy`, it launches a setup agent in `claude`, `codex` or `agy` (prefer the intake runner, then an unambiguous owner if intake is absent, or the legacy Director runner on unversioned setups) seeded with the report and this guide, and waits for it; with none on `PATH` it prints the next steps.
   - It exits `0` once that mechanical phase succeeds, whatever the report says; `--json` adds `config_error` (when the config did not load) and `guide` (the paths to read next).
   - `--json` always carries `layout` (the post-init resolution, the same object as `ab --json doctor`'s `layout`: `kind`, `basis`, `primary`, `skills_dir`, `guide`, `tickets`, `local`, `candidates`) and `repair` (`true` when init found an existing setup rather than a fresh checkout).
   - `--overwrite-skills` resets only the selected setup's skills (`.autobuild/skills/ab-*` personal, `.agents/skills/ab-*` shared); shared also replaces non-symlink `.claude/skills/ab-*` entries.
@@ -80,7 +99,7 @@ Mission Control shows every time in that stored zone; agent-facing CLI text and 
 ```sh
 ab status --all                     # builds, turns, wakes and tickets (including finished builds)
 ab inbox                            # unread messages and pending wakes (read-only)
-ab wait --for director --timeout 300
+ab wait --for project-lead --timeout 300  # fresh setup, use the address from ab agent list
 ab wait --ack --timeout 0           # an external agent listening, with no deadline, for its own mentions
 ab wait --ack --timeout 600
 ab inbox --as <name>                # an external agent's pending mentions (wake-only)
@@ -165,6 +184,8 @@ ab ticket import .autobuild/tickets --status triage,icebox,ready
 
 ## Builds
 
+Existing checkout commands create a single change. Use `ab build show <slug>` to inspect the Build. With zero or multiple changes, Git fields are null in JSON. You can still post messages and update the summary. Select one change for verification, PR updates, write-access jobs and merges. For planned or multi-change work use Build completion after joint acceptance. Completion and abort also work without changes and accept a profile without selecting a checkout. Inspect `landed`, `effects_pending` and `warnings` in JSON. Run `ab up` to resume pending effects.
+
 ```sh
 ab build start <id>
 ab build start <id> --slug <slug> --target ab/<slug>
@@ -175,18 +196,40 @@ ab build update --blocked "<reason>"
 ab build update --unblock
 ab build update --pr <url>
 ab build budget <slug> --add 25
+ab build complete <slug> --summary "<outcome>"
 ab build abort <slug> --reason "<text>"
 ab build reconcile <slug> --assume-dead --reason "<text>"
 ab build reconcile --director --assume-dead --reason "<text>"
 ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
 
+Use `ab build start <id> --plan-first` for a plain-directory investigation. With a Shop profile and existing research directory run `ab --profile profile.toml --source shop build start 25 --plan-first --lead-dir ./research`. Profile starts always plan first. Omit `--lead-dir` to use the Project Lead’s home for planning or the prepared worktree for default checkout starts. Supply `--target` only for provisioning. Read `channel_id` and `lead_home` from start JSON. On a profile use `status` and `msg read` or `msg post` to follow the Build.
+
 `--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
 role's dispatch is held meanwhile. The role must still be configured (`enabled = false`
 is enough), so restore a removed role before reconciling it. A chat agent
 (`--role claude-1`) is accepted the same way.
 
+## Named worktrees
+
+With Shop checkouts `api`, `web` and `mobile`, start ticket 25 and set `B` to the returned Build slug. Here `./mobile-wt` is an existing linked mobile worktree on its own branch.
+
+```sh
+ab --profile profile.toml --source shop build start 25 --plan-first
+ab --profile profile.toml --repo api worktree create api --build "$B" --base main --target main
+ab --profile profile.toml --repo web worktree create web --build "$B"
+ab --profile profile.toml --json worktree list --build "$B"
+ab --profile profile.toml --repo mobile worktree register mobile --path ./mobile-wt --build "$B"
+ab --profile profile.toml --json worktree list --build "$B"
+```
+
+Omit `--build` with `AB_BUILD` set. On a single checkout omit `--repo`. Use `--branch` to pick a new branch or check an existing one. Create accepts an unused `--path` directly under the isolated root. Register preserves edits and skips setup. Supply `--base REF` to record a known base and `--take-ownership` only to authorize eventual cleanup.
+
+If creation stops, read `pending` and inspect the files and refs. Retry identical arguments only when ownership is clear. For interrupted setup, the user or authorized Project Lead can run `ab --profile profile.toml worktree dismiss mobile --attempt "$ATTEMPT" --build "$B"` with the listed ID of an inactive mobile attempt. This releases the reservation and leaves Git untouched. Review the warnings before reusing any resources.
+
 ## Specialists and Timers
+
+Use `ab spawn ROLE --build SLUG --change NAME --prompt TEXT` in a checkout or profile. Omit `--build` when `AB_BUILD` is set. A sole change is implicit. Otherwise select a change for writes. Unselected readers use the Lead home. `--dir PATH` pins a different launch home while keeping the same Git target. Use the same change on retries. `--force` allows duplicate jobs but writers to the same worktree still wait. JSON returns the job, instance, Build and change IDs.
 
 ```sh
 ab spawn planner --prompt "<assignment>"
@@ -231,6 +274,7 @@ Bare `ab runner clear --all` also clears every per-build override.
 ## Verification and Merge
 
 ```sh
+ab verify --build SLUG --change NAME   # optional --repo KEY checks the binding
 ab verify   # build from --build, AB_BUILD, or the build worktree you are in
 ab merge approve <slug>
 ab merge approve <slug> --waive-verify "<reason>"
@@ -282,8 +326,21 @@ identity, durable metadata (`kind`, `peer` for DMs), `description`, `responder`
 
 ### `ab dm open|new|archive|list` (user only)
 
+Use the active instance address from `ab agent list` for both `dm open` and
+`wait --for`. A fresh checkout uses `project-lead`. An unversioned checkout
+uses `director`. After migration the preferred address and the old alias can
+open the same conversation, so always use the channel ID printed by `dm open`.
+
 ```sh
-ab dm open director            # prints dm-director (creates it on first use)
+channel=$(ab dm open project-lead)
+ab msg post "$channel" "hello"
+ab wait --for project-lead --timeout 1
+```
+
+A user post wakes the peer. Its reply wakes nobody. With a running supervisor
+the peer may already have handled the wake by the time you wait.
+
+```sh
 ab dm open feedback            # an enabled reactive custom role
 ab dm open lead:<slug>         # the Lead of a build that is not merged/aborted
 ab dm new claude               # starts chat agent claude-<n>: prints `claude-1 dm-claude-1`
@@ -291,14 +348,12 @@ ab dm new codex --model <m>    # codex | agy too; omit --model for the harness d
 ab dm archive claude-1         # read-only and hidden; drops its wakes, cancels its turn
 ab dm list                     # id, @peer, active | read-only (reason), runner/model
 ab dm list --archived          # archived chats only
-ab msg post dm-director "..."  # a user post wakes the peer; its reply wakes nobody
 ```
 
 A DM is one-to-one: only `user` and the peer may post or pin (plus `system`
-notices), and `@mentions` inside it wake nobody. Ids are `dm-<peer>` with `:`
-replaced by `-`. Once the peer is gone (build ended, role removed or disabled)
+notices), and `@mentions` inside it wake nobody. Once the peer is gone (build ended, role removed or disabled)
 or the chat is archived, the DM is read-only and keeps its history. Reopening
-an archived Director, role or Lead chat with `ab dm open` unarchives it; a chat
+an archived Project Lead, reactive agent or Build Lead chat with `ab dm open` unarchives it; a chat
 agent's archive is final, so start a new one with `ab dm new`.
 
 A chat agent (`<runner>-<n>`, ADR 027) is a raw harness session in the main
@@ -341,3 +396,29 @@ pause notice is posted in its own chat. Unknown and specialist names are rejecte
 `ab role list` and `ab status --json` include `responder_for`, `paused` and
 `circuit_breaker` details for custom roles. A disabled role may still list its
 configured responder channels; `enabled` determines whether it is active.
+
+## Offline profile check
+
+Run `ab doctor --profile PATH [--json]` anywhere. Success exits 0 and shows candidate paths, policy summaries, active names and field origins. Failure exits 1 with a diagnostic. Check the reported source and key, repair paths or select unique aliases and retry. This command neither launches agents nor checks adapter health. See the [tested example](cookbook.md#preview-shop-and-private-docs-together).
+
+## Live profile commands
+
+Use global `--profile PATH` with `up [--no-tui]`, `status [--all]`, `msg post`, `msg read`, `inbox`, `ticket`, `restart`, `worktree`, `verify`, `merge`, `build start`, `build complete`, `build abort`, PR-only `build update`, `spawn`, `terminate`, `dm`, `timer` and `role resume`. Use [Shared Shop](cookbook.md#shared-shop) for a complete command sequence.
+
+Inspect Builds and agents with `build list [--all]`, `build show [SLUG]`, `agent list [--all]` and `agent show ADDRESS`. All four accept `--json`. Profile supervision is headless. Only the user can open Mission Control separately with `ab --profile PATH ui` on an existing Board.
+
+Profiles exclude general Build updates, `msg pin-summary`, `briefing`, `runner`, `skills` and `tail`. Inspection with `status --checkout` requires a unique binding. Use `status --repo NAME` to select explicitly. A user can repeat `up --handoff-from STATE_DIR` for stopped owners. See the [live recipe](cookbook.md#run-a-board-outside-git).
+
+For standalone work use `ab --profile PATH spawn ROLE --dir DIR [--name QUALIFIER] --prompt TEXT --reply-to CHANNEL [--thread ID]`. Supply a shared channel. Keep the returned address for follow-ups. The user or original creator with spawn permission can run `ab --profile PATH terminate ADDRESS`. The address stays reserved. Build spawn accepts a launch directory independently of the selected change. Reserve name and reply destination flags for standalone assignments.
+
+Use `dm open ADDRESS`, `dm new RUNNER --dir DIR`, `dm list` and `dm archive ADDRESS` as the user. Agents can read and post only to their own DM. Use `timer set --in 5m --note TEXT --target ADDRESS`, `timer list` and `timer cancel ID` for reminders. Managed agents can manage their own timers. Use `role resume ROLE` after investigating an hourly pause, even when that role has no default instance. See the [worked example](cookbook.md#delegate-work-in-plain-folders).
+
+## Named Project Leads
+
+Use `ab build start <id> --project-lead <address>` for explicit delegation. In a checkout check `ab build show <slug>` or the JSON Build field `project_lead_instance_id`. Subtickets inherit the parent assignment unless overridden. In a checkout open one session with `ab director --project-lead <address>`. Target a named runner with `ab runner clear <address>`. Inspect held turns before using `ab build reconcile --role <address> --assume-dead --reason "…"`. Select a responder pin with `ab briefing show --channel <channel>` or `ab briefing set --channel <channel> --clear`.
+
+Use `--source NAME` on ticket operations to select a tracker. A checkout accepts `--source default` on ticket commands and build start. See the [tested two-tracker recipe](cookbook.md#select-one-of-two-trackers).
+
+## Landing named changes
+
+Use `--change NAME` on merge approve, merge complete and PR linkage. An optional global `--repo KEY` must match. A bound assignment selects only its own change.

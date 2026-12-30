@@ -393,7 +393,8 @@ pub fn snapshot_worktree(root: &Path) -> BTreeMap<PathBuf, Entry> {
 /// rewriting every row that references it, so a test can exercise a pre-ADR-028 build. Mirrors
 /// the crate's `#[cfg(test)]` board helper. Returns the legacy channel id.
 pub fn rename_build_channel_to_legacy(db: &Path, build_id: &str) -> String {
-    let conn = rusqlite::Connection::open(db).expect("open board");
+    let board = autobuild::board::Board::open(db).unwrap();
+    let conn = board.conn();
     let old: String = conn
         .query_row(
             "SELECT id FROM channels WHERE kind = 'build' AND build_id = ?1",
@@ -405,6 +406,8 @@ pub fn rename_build_channel_to_legacy(db: &Path, build_id: &str) -> String {
     conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
     for sql in [
         "UPDATE channels SET id = ?2 WHERE id = ?1",
+        "UPDATE build_channels SET channel_id=?2 WHERE channel_id=?1",
+        "UPDATE ticket_channels SET channel_id=?2 WHERE channel_id=?1",
         "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
         "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
         "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",
@@ -414,4 +417,52 @@ pub fn rename_build_channel_to_legacy(db: &Path, build_id: &str) -> String {
     }
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     legacy
+}
+
+pub fn running_writer(board: &mut autobuild::board::Board, slug: &str, role: &str) -> String {
+    let b = board.get_build_by_slug(slug).unwrap().unwrap();
+    let j = board
+        .enqueue_specialist_job(&b.id, role, None, "link PR", true, true)
+        .unwrap();
+    assert!(board.mark_specialist_running(&j.id).unwrap());
+    j.id
+}
+
+/// Back simulated managed CLI environments with the exact live job and turn.
+pub fn managed_turn(root: &Path, role: &str, slug: &str, turn: &str) {
+    let mut board =
+        autobuild::board::Board::open_and_init(&autobuild::config::board_db_path(root)).unwrap();
+    let build = board.get_build_by_slug(slug).unwrap().unwrap_or_else(|| {
+        board
+            .create_build(
+                slug,
+                None,
+                "main",
+                &format!("ab/{slug}"),
+                root.to_str().unwrap(),
+                None,
+                10,
+            )
+            .unwrap()
+    });
+    let job = board
+        .enqueue_specialist_job(&build.id, role, None, "test", false, true)
+        .unwrap();
+    board
+        .start_turn_run(
+            Some(turn),
+            &format!("{role}:{slug}"),
+            Some(&build.id),
+            "sh:true",
+            None,
+            None,
+        )
+        .unwrap();
+    board
+        .conn()
+        .execute(
+            "UPDATE specialist_jobs SET turn_id=?1,status='running' WHERE id=?2",
+            rusqlite::params![turn, job.id],
+        )
+        .unwrap();
 }

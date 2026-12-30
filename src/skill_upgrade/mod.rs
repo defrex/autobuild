@@ -18,6 +18,7 @@
 
 mod evidence;
 mod merge;
+pub mod migration;
 mod plan;
 pub mod procedure;
 #[cfg(test)]

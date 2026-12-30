@@ -217,6 +217,17 @@ pub fn envelope_line(env: &Envelope<'_>) -> Vec<u8> {
     line
 }
 
+pub fn profile_line(env: &Envelope<'_>, child: &crate::context::Child) -> Vec<u8> {
+    let mut value = serde_json::json!(env);
+    value["board_id"] = serde_json::json!(child.id);
+    value["board_state"] = serde_json::json!(child.state);
+    value["repo"] = serde_json::json!(child.checkout.as_ref().map(|(name, _)| name));
+    value["repo_root"] = serde_json::json!(child.checkout.as_ref().map(|(_, root)| root));
+    let mut line = value.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

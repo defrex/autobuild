@@ -486,6 +486,13 @@ impl App {
         if key.code != KeyCode::Char('u') || !key.modifiers.is_empty() {
             return None;
         }
+        if self.inspection.profile && !self.composer_capturing_keys() {
+            self.show_toast(
+                super::app::ToastKind::Warn("Upgrade filing requires a checkout".into()),
+                std::time::Instant::now(),
+            );
+            return Some(AppAction::None);
+        }
         if self.composer_capturing_keys()
             || !matches!(
                 self.update_badge(),

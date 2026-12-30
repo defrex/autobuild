@@ -174,6 +174,14 @@ fn archived_chats_are_read_only_hidden_and_drop_their_wakes() {
     user.msg_post("dm-claude-1", "hi", None, &[]).unwrap();
     assert!(err_text(svc(&root, "director").dm_archive("claude-1")).contains("requires `user`"));
     let out = user.dm_archive("@claude-1").unwrap();
+    let mut loader = autobuild::tui::data::TuiDataLoader::new(root.clone());
+    let snapshot = loader.load_full(None).unwrap();
+    let history = &snapshot.inspection.conversations["claude-1"];
+    assert!(
+        history.contains("read-only history")
+            && history.contains("archived")
+            && history.contains("hi")
+    );
     assert_eq!(out.wakes_dropped, 1);
     assert!(out.channel.archived_at.is_some());
     assert!(pending_wakes(&root, "claude-1").is_empty());
@@ -226,13 +234,15 @@ fn dm_open_reopens_role_chats_but_a_chat_agent_archive_is_final() {
 
     new_chat(&root, &bin, "claude", None);
     assert_eq!(user.dm_open("claude-1").unwrap().id, "dm-claude-1");
+    let choices = err_text(user.dm_open("claude-9"));
+    assert!(choices.contains("claude-1"), "{choices}");
     user.dm_archive("claude-1").unwrap();
     let e = err_text(user.dm_open("claude-1"));
     assert!(e.contains("archives are final"), "{e}");
     assert!(e.contains("ab dm new claude"), "{e}");
     assert!(board(&root).chat_is_archived("claude-1").unwrap());
     let e = err_text(user.dm_open("claude-9"));
-    assert!(e.contains("or a chat agent"), "{e}");
+    assert!(e.contains("director") && !e.contains("claude-1"), "{e}");
 }
 
 #[test]
@@ -649,4 +659,30 @@ fn archiving_a_chat_cancels_its_running_turn_and_the_next_chat_is_numbered_after
     assert_eq!(active, 0);
     assert!(user.msg_post("dm-claude-1", "x", None, &[]).is_err());
     assert_eq!(new_chat(&root, &bin, "claude", None), "claude-2");
+}
+
+#[test]
+fn explicit_chat_directory_outside_checkout_keeps_its_board() {
+    let (_repo, root, log, bin) = setup_up();
+    let home = TempDir::new().unwrap();
+    let (chat, _) = Service::chat_at(
+        &mut board(&root),
+        "claude",
+        None,
+        Some(bin.path().as_os_str()),
+        home.path(),
+    )
+    .unwrap();
+    let _up = start_up(&root, &bin);
+    post_and_wait(&root, &chat.peer, "inspect", 1);
+    let turn = &ended_turns(&root, &chat.peer)[0];
+    assert_eq!(
+        read(log.path(), &turn.id, "cwd").trim(),
+        home.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        replies(&root, "dm-claude-1", "claude-1"),
+        [format!("reply from {}", turn.id)]
+    );
+    assert!(!home.path().join(".autobuild").exists());
 }

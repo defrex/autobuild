@@ -97,6 +97,7 @@ impl Fixture {
 
     fn spec<'a>(&'a self, command: &'a str) -> HookCommandSpec<'a> {
         HookCommandSpec {
+            child: None,
             hook: "h",
             command,
             repo_root: self.dir.path(),
@@ -129,6 +130,7 @@ fn run_in_thread_fenced(
     let log = fx.log.clone();
     thread::spawn(move || {
         let spec = HookCommandSpec {
+            child: None,
             hook: "h",
             command: &command,
             repo_root: &root,

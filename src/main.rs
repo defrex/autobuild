@@ -1,3 +1,4 @@
+use autobuild::service::inspection;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
 use std::path::Path;
@@ -19,6 +20,7 @@ use autobuild::cli::{
     TimerCmd, TimezoneCmd, UpUiFlags, resolve_up_ui,
 };
 use autobuild::config::{Config, Layout, supervisor_log_path};
+use autobuild::context::{self, RuntimeContext};
 use autobuild::fixtures::{FixtureWorkspace, fixture_fixed_now};
 use autobuild::runner::launch_interactive_director;
 use autobuild::runner_overrides::{
@@ -31,6 +33,7 @@ use autobuild::service::{
 };
 #[cfg(feature = "desktop-launcher")]
 use autobuild::supervisor::lifecycle::{SupervisorBusy, supervisor_lease_live};
+use autobuild::supervisor::ownership::Admission;
 use autobuild::supervisor::{
     DEFAULT_LOG_BUFFER_CAPACITY, ExitAction, Supervisor, SupervisorLogBuffer, SupervisorLogSink,
 };
@@ -313,18 +316,22 @@ fn write_messageless_wakes(out: &mut String, wakes: &[autobuild::board::Wake]) {
 }
 
 /// Unread messages grouped under `#channel` headers, as in `ab inbox` / `ab wait` text output.
-fn write_unread(out: &mut String, unread: &[InboxChannel], repo_root: &Path) {
+fn write_unread(out: &mut String, unread: &[InboxChannel], state_dir: &Path) {
     for ch in unread {
         let _ = writeln!(out, "\n#{}", ch.channel_id);
         for m in &ch.messages {
-            let atts = format_attachments_inline(&m.attachments, repo_root);
+            let atts = m
+                .attachments
+                .iter()
+                .map(|a| format!(" [{}]", a.label_in_state(state_dir)))
+                .collect::<String>();
             let _ = writeln!(out, "{}", inbox_line(m, &atts));
         }
     }
 }
 
 /// `ab inbox` text output.
-fn render_inbox_text(res: &InboxResponse, repo_root: &Path) -> String {
+fn render_inbox_text(res: &InboxResponse, state_dir: &Path) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -336,7 +343,7 @@ fn render_inbox_text(res: &InboxResponse, repo_root: &Path) -> String {
     if res.unread.is_empty() {
         let _ = writeln!(out, "  (no unread messages)");
     }
-    write_unread(&mut out, &res.unread, repo_root);
+    write_unread(&mut out, &res.unread, state_dir);
     out
 }
 
@@ -359,7 +366,11 @@ fn render_wait_text(res: &WaitResponse, timeout: u64, repo_root: &Path) -> Strin
         res.unread.len()
     );
     write_messageless_wakes(&mut out, &res.wakes);
-    write_unread(&mut out, &res.unread, repo_root);
+    write_unread(
+        &mut out,
+        &res.unread,
+        &autobuild::config::state_dir(repo_root),
+    );
     if !res.acked_wake_ids.is_empty() {
         let _ = writeln!(out, "\n{}", acked_wakes_line(&res.acked_wake_ids));
     }
@@ -538,13 +549,32 @@ fn format_status_build_line(b: &autobuild::board::Build) -> String {
         .as_deref()
         .map(|r| format!(" BLOCKED: {r}"))
         .unwrap_or_default();
+    if let Some(summary) = b.coordination_summary() {
+        return format!(
+            "{} [{} | {} | {summary} | {} completion | owner {} | turns:{}/{}] {}{blocked}",
+            b.slug,
+            b.status,
+            b.stage,
+            b.completion_mode,
+            b.project_lead_instance_id,
+            b.turns_used,
+            b.turns_budget,
+            b.summary
+        );
+    }
     let pr = b
         .pr_inline_label()
         .map(|l| format!(" | {l}"))
         .unwrap_or_default();
     format!(
         "{} [{} | {} | verify:{} | turns:{}/{}{pr}] {}{blocked}",
-        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary,
+        b.slug,
+        b.status,
+        b.stage,
+        b.verify_status.as_deref().unwrap_or("—"),
+        b.turns_used,
+        b.turns_budget,
+        b.summary,
     )
 }
 
@@ -1189,10 +1219,12 @@ fn print_init_summary(
     println!();
 }
 
-/// The coding CLI that hosts an interactive setup session: the configured `[director].runner`
+/// The coding CLI that hosts an interactive setup session: the intake or Project Lead runner
 /// when it is a supported CLI on `PATH`, else the first supported one found.
 fn select_setup_cli(root: &Path) -> Option<(autobuild::init::SetupCli, std::path::PathBuf)> {
-    let preferred = Config::load(root).ok().map(|c| c.director.runner);
+    let preferred = Config::load(root)
+        .ok()
+        .and_then(|c| c.setup_runner().map(str::to_owned));
     let path = std::env::var_os("PATH");
     autobuild::init::select_setup_cli(preferred.as_deref(), path.as_deref())
 }
@@ -1360,8 +1392,756 @@ fn run_attached(
     run_live(opts).map(|_| ())
 }
 
+fn check_up(ctx: &mut RuntimeContext, grants: &[std::path::PathBuf]) -> Result<()> {
+    if !grants.is_empty()
+        && (autobuild::service::caller()? != "user"
+            || context::managed()
+            || std::env::var_os("AB_BUILD").is_some())
+    {
+        bail!("--handoff-from requires a standalone user")
+    }
+    autobuild::restart::validate_record(ctx, !grants.is_empty())
+}
+fn inspect_checkout(ctx: &RuntimeContext, base: &str) -> Result<()> {
+    let name = ctx.selected.as_ref().context("missing checkout")?;
+    let root = &ctx.identity.checkouts[name].main_root;
+    let head = if autobuild::git::ref_exists(root, "HEAD")? {
+        Some(autobuild::git::head_sha(root)?)
+    } else {
+        None
+    };
+    print_json(
+        &serde_json::json!({"board_id":ctx.identity.id,"name":name,"main_root":root,"head":head,"base_branch":base}),
+    )
+}
+fn ticket_input(cmd: &mut TicketCmd) -> Option<&mut String> {
+    match cmd {
+        TicketCmd::Show { id }
+        | TicketCmd::Update { id, .. }
+        | TicketCmd::Block { id, .. }
+        | TicketCmd::Unblock { id, .. } => Some(id),
+        _ => None,
+    }
+}
+fn select_tracker(
+    ctx: &RuntimeContext,
+    name: Option<&str>,
+    id: Option<&mut String>,
+    writing: bool,
+    actor: String,
+) -> Result<Service> {
+    use autobuild::tickets::identity::TicketKey;
+    let p = ctx.current();
+    let mut choices = std::collections::BTreeMap::new();
+    let key = id
+        .as_deref()
+        .map(|s| TicketKey::parse(s))
+        .transpose()?
+        .flatten();
+    for (alias, cfg) in &p.trackers {
+        if name.is_some_and(|n| n != alias) || key.as_ref().is_some_and(|k| k.0 != cfg.source_id())
+        {
+            continue;
+        }
+        choices.entry(cfg.source_id()).or_insert(alias);
+    }
+    if choices.is_empty() {
+        bail!("unknown or mismatched tracker binding")
+    }
+    let select = |name: &str| -> Result<Service> {
+        let svc = Service::for_tracker(ctx, name, actor.clone())?;
+        if writing && svc.config.tickets.project_lead.is_none() {
+            bail!("select a tracker project_lead for intake")
+        }
+        Ok(svc)
+    };
+    if choices.len() == 1 {
+        return select(choices.into_values().next().unwrap());
+    }
+    let Some(id) = id else {
+        bail!(
+            "select --source from {:?}",
+            choices.values().collect::<Vec<_>>()
+        )
+    };
+    let mut found = Vec::new();
+    for name in choices.values() {
+        let svc = Service::for_tracker(ctx, name, actor.clone())?;
+        if let Some(canonical) = svc
+            .probe_ticket(id)
+            .with_context(|| format!("incomplete lookup in {name}"))?
+        {
+            found.push((*name, canonical))
+        }
+    }
+    if found.is_empty() {
+        bail!("ticket not found: {id}")
+    }
+    if found.len() != 1 {
+        bail!(
+            "ambiguous ticket {id}, select --source from {:?}",
+            found.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        )
+    }
+    let (name, canonical) = found.pop().unwrap();
+    *id = TicketKey(p.tracker(name)?.source_id(), canonical).link();
+    select(name)
+}
+
+fn ticket_json(svc: &Service, value: &impl Serialize) -> Result<()> {
+    let mut v = serde_json::to_value(value)?;
+    if svc.profile_tracker() {
+        let source = svc.config.tickets.source_id();
+        v["source_id"] = serde_json::json!(source.0);
+        if let Some(id) = v
+            .get("ticket")
+            .unwrap_or(&v)
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::to_owned)
+        {
+            v["ticket_ref"] =
+                serde_json::json!(autobuild::tickets::identity::TicketKey(source, id).link());
+        }
+    }
+    print_json(&v)
+}
+
+fn landing_args(cmd: &Commands) -> Result<Option<(Option<&str>, Option<&str>)>> {
+    match cmd {
+        Commands::Merge {
+            cmd: MergeCmd::Approve { slug, change, .. } | MergeCmd::Complete { slug, change, .. },
+        } => Ok(Some((Some(slug), change.as_deref()))),
+        Commands::Build {
+            cmd:
+                BuildCmd::Update {
+                    build,
+                    change,
+                    pr,
+                    pr_number,
+                    clear_pr,
+                    ..
+                },
+        } => {
+            let linked = pr.is_some() || pr_number.is_some() || *clear_pr;
+            anyhow::ensure!(linked || change.is_none(), "--change requires a PR update");
+            Ok(linked.then_some((build.as_deref(), change.as_deref())))
+        }
+        _ => Ok(None),
+    }
+}
+fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
+    use Commands::*;
+    let as_flag = match &cli.command {
+        Msg {
+            cmd: MsgCmd::Post { as_actor, .. },
+        }
+        | Inbox { as_actor, .. } => Some(as_actor.as_deref()),
+        Up { tui: true, .. } => bail!("profile supervision is headless, omit --tui"),
+        #[cfg(feature = "desktop-launcher")]
+        Up {
+            choose: Some(_), ..
+        } => bail!("--choose conflicts with --profile"),
+        Up { .. }
+        | Ui { .. }
+        | Agent { .. }
+        | Worktree { .. }
+        | Verify { .. }
+        | Merge { .. }
+        | Build {
+            cmd:
+                BuildCmd::List { .. }
+                | BuildCmd::Show { .. }
+                | BuildCmd::Update { .. }
+                | BuildCmd::Complete { .. }
+                | BuildCmd::Abort { .. },
+        }
+        | Status { .. }
+        | Msg {
+            cmd: MsgCmd::Read { .. },
+        }
+        | Build {
+            cmd: BuildCmd::Start { .. },
+        }
+        | Ticket { .. }
+        | Restart { .. }
+        | Spawn { .. }
+        | Terminate { .. }
+        | Dm { .. }
+        | Timer { .. }
+        | Role {
+            cmd: autobuild::cli::RoleCommands::Resume { .. },
+        } => None,
+        Director { .. }
+        | Init { .. }
+        | Doctor
+        | Role {
+            cmd: autobuild::cli::RoleCommands::List { .. },
+        }
+        | Schedule { .. }
+        | Channel { .. }
+        | Wait { .. }
+        | Build { .. }
+        | Msg {
+            cmd: MsgCmd::PinSummary { .. },
+        }
+        | Briefing { .. }
+        | Timezone { .. }
+        | Runner { .. }
+        | Upgrade { .. }
+        | Skills { .. }
+        | Tail { .. } => bail!("command unavailable for a profile Board"),
+    };
+    let actor = match as_flag {
+        Some(flag) => autobuild::service::message_caller(flag)?,
+        None => autobuild::service::caller()?,
+    };
+    if matches!(cli.command, Restart { .. }) && actor != "user" {
+        bail!("permission denied: profile restart requires user")
+    }
+    let require_user = || -> Result<()> {
+        if actor != "user" {
+            bail!("user required")
+        }
+        Ok(())
+    };
+    if actor != "user"
+        && !autobuild::board::is_external_agent_actor(&actor)
+        && (!context::managed() || std::env::var_os("AB_TURN_ID").is_none())
+    {
+        bail!("managed turn required")
+    }
+    let mut ctx = if matches!(cli.command, Up { .. }) && !context::managed() {
+        RuntimeContext::profile_for_up(path)?
+    } else {
+        RuntimeContext::profile(path)?
+    };
+    if let Ui {
+        fixture,
+        dump_frame,
+        keys,
+        ..
+    } = cli.command
+    {
+        require_user()?;
+        anyhow::ensure!(fixture.is_none(), "--fixture conflicts with --profile");
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        ctx.open_existing()?;
+        if let Some(size) = dump_frame {
+            let (w, h) = parse_frame_size(&size)?;
+            let events = keys
+                .as_deref()
+                .map(parse_input_script)
+                .transpose()?
+                .unwrap_or_default();
+            println!("{}", autobuild::tui::render_profile(ctx, w, h, &events)?);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            "profile ui requires an interactive TTY or --dump-frame"
+        );
+        let mut opts = TuiOptions::standalone(ctx.identity.state.clone(), None);
+        opts.profile = Some(Arc::new(ctx));
+        return run_live(opts).map(|_| ());
+    }
+    let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
+    if matches!(
+        cli.command,
+        Build {
+            cmd: BuildCmd::Complete { .. }
+                | BuildCmd::Abort { .. }
+                | BuildCmd::List { .. }
+                | BuildCmd::Show { .. }
+        } | Agent { .. }
+    ) {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return run_repo_command(
+            cli.command,
+            cli.json,
+            Service::for_profile_spawn(&ctx, actor),
+            None,
+        );
+    }
+    if let Some((slug, name)) = landing_args(&cli.command)? {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        let svc = Service::for_profile_spawn(&ctx, actor);
+        let svc = if matches!(cli.command, Merge { .. }) {
+            svc.select_merge(
+                Some(&ctx),
+                slug.context("missing merge build")?,
+                name,
+                cli.repo.as_deref(),
+            )?
+        } else {
+            svc.select_landing(Some(&ctx), slug, name, cli.repo.as_deref())?
+        };
+        return run_repo_command(cli.command, cli.json, svc, None);
+    }
+    if matches!(
+        cli.command,
+        Build {
+            cmd: BuildCmd::Update { .. }
+        }
+    ) {
+        bail!("profile build update requires a PR update")
+    }
+    if let Verify { build, change } = cli.command {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return render_verify(
+            autobuild::service::verification::profile(
+                &ctx,
+                &actor,
+                build,
+                change.as_deref(),
+                cli.repo.as_deref(),
+            )?,
+            cli.json,
+        );
+    }
+    if let Worktree { cmd } = cli.command {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return render_worktrees(
+            autobuild::service::worktree::profile(&ctx, &actor, cli.repo.as_deref(), cmd)?,
+            cli.json,
+        );
+    }
+    ctx.validate(&std::env::current_dir()?, cli.repo.as_deref(), inspect)?;
+    if let Up { handoff_from, .. } = &cli.command {
+        let mut launch = autobuild::restart::LaunchContext::capture();
+        check_up(&mut ctx, handoff_from)?;
+        let admission = ctx.admit(handoff_from)?;
+        launch.bind(&ctx.identity)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&shutdown);
+        ctrlc::set_handler(move || {
+            if signal.swap(true, Ordering::SeqCst) {
+                std::process::exit(130)
+            }
+        })?;
+        eprintln!(
+            "[ab up] supervising Board {} at {}",
+            ctx.identity.id,
+            ctx.identity.state.display()
+        );
+        let mut sup = Supervisor::for_profile(ctx, admission).with_restart(
+            Arc::new(AtomicBool::new(false)),
+            autobuild::restart::probe_command(&launch),
+        );
+        sup.run_until_shutdown(shutdown)?;
+        let action = sup.exit_action();
+        drop(sup);
+        handle_exit(action, &launch);
+        return Ok(());
+    }
+    let _guard = ctx.writer()?;
+    let p = ctx.current();
+    if inspect {
+        return inspect_checkout(&ctx, &p.repos[ctx.selected.as_ref().unwrap()].base_branch);
+    }
+    if let Build {
+        cmd: BuildCmd::Start {
+            ticket_id, target, ..
+        },
+    } = &mut cli.command
+    {
+        ctx.open_existing()?;
+        anyhow::ensure!(target.is_none(), "--target requires worktree provisioning");
+        let svc = select_tracker(&ctx, cli.source.as_deref(), Some(ticket_id), false, actor)?;
+        return run_repo_command(cli.command, cli.json, svc, None);
+    }
+    if let Ticket { mut cmd } = cli.command {
+        let writing = matches!(
+            &cmd,
+            TicketCmd::Create { .. }
+                | TicketCmd::Block { .. }
+                | TicketCmd::Unblock { .. }
+                | TicketCmd::Update { .. }
+                | TicketCmd::Import { dry_run: false, .. }
+        );
+        let svc = select_tracker(
+            &ctx,
+            cli.source.as_deref(),
+            ticket_input(&mut cmd),
+            writing,
+            actor,
+        )?;
+        return run_repo_command(Ticket { cmd }, cli.json, svc, None);
+    }
+    let mut board = ctx.open_existing()?;
+    if let Spawn {
+        name: None,
+        reply_to: None,
+        ref role,
+        ..
+    } = cli.command
+    {
+        autobuild::skills::profile_skill(p, role)?;
+        return run_repo_command(
+            cli.command,
+            cli.json,
+            Service::for_profile_spawn(&ctx, actor),
+            None,
+        );
+    }
+    match cli.command {
+        Spawn {
+            change,
+            role,
+            dir,
+            name,
+            prompt,
+            reply_to,
+            thread,
+            build,
+            force,
+            fresh,
+            runner,
+            model,
+            args,
+        } => {
+            if build.is_some()
+                || change.is_some()
+                || force
+                || fresh
+                || runner.is_some()
+                || model.is_some()
+                || !args.is_empty()
+            {
+                bail!("Build and runner flags are unavailable for standalone assignments")
+            }
+            let output = board.assign(
+                p,
+                &actor,
+                autobuild::board::assignments::Request {
+                    role: &role,
+                    dir: dir.as_deref().context("--dir required")?,
+                    name: name.as_deref(),
+                    prompt: prompt.as_deref().context("--prompt required")?,
+                    channel: &autobuild::board::normalize_channel_id(
+                        &reply_to.context("--reply-to required")?,
+                    ),
+                    thread,
+                },
+            )?;
+            if cli.json {
+                print_json(&output)
+            } else {
+                println!(
+                    "{} {} {} {}",
+                    output.address, output.role, output.home, output.assignment_id
+                );
+                Ok(())
+            }
+        }
+        Terminate { address } => {
+            board.terminate_assignment(p, &actor, &address)?;
+            print_json(&serde_json::json!({"termination_requested":address}))
+        }
+        Role {
+            cmd: autobuild::cli::RoleCommands::Resume { name, .. },
+        } => {
+            require_user()?;
+            if !p
+                .roster
+                .get(&name)
+                .is_some_and(|r| r.kind == autobuild::config::roster::Kind::Reactive)
+                && board.chat_agent(&name)?.is_none()
+            {
+                bail!("unknown reactive role")
+            }
+            print_json(&board.resume_role(&name, &actor)?)
+        }
+        Dm { cmd } => {
+            use autobuild::cli::DmCommands::*;
+            require_user()?;
+            match cmd {
+                New { runner, model, dir } => {
+                    let (agent, ch) = Service::chat_at(
+                        &mut board,
+                        &runner,
+                        model.as_deref(),
+                        std::env::var_os("PATH").as_deref(),
+                        dir.as_deref().context("--dir required")?,
+                    )?;
+                    if cli.json {
+                        print_json(
+                            &serde_json::json!({"id":ch.id,"peer":agent.peer,"runner":agent.runner,"model":agent.model}),
+                        )
+                    } else {
+                        println!("{} {}", agent.peer, ch.id);
+                        Ok(())
+                    }
+                }
+                Open { peer } => {
+                    let peer = board.profile_target(p, peer.trim_start_matches('@'))?;
+                    let id = board.ensure_dm_channel(&peer)?;
+                    board.unarchive_dm(&peer)?;
+                    if cli.json {
+                        print_json(&board.get_channel(&id)?)
+                    } else {
+                        println!("{id}");
+                        Ok(())
+                    }
+                }
+                Archive { peer } => {
+                    let peer = autobuild::board::instances::recipient(board.conn(), &peer)?;
+                    print_json(&board.archive_dm(&peer)?.channel)
+                }
+                List { archived } => print_json(
+                    &board
+                        .list_dm_channels()?
+                        .into_iter()
+                        .map(|(ch, _)| ch)
+                        .filter(|ch| ch.archived_at.is_some() == archived)
+                        .collect::<Vec<_>>(),
+                ),
+            }
+        }
+        Timer { cmd } => match cmd {
+            TimerCmd::Set {
+                delay,
+                note,
+                channel,
+                target,
+            } => {
+                let target = board.profile_target(
+                    p,
+                    target.as_deref().unwrap_or(&actor).trim_start_matches('@'),
+                )?;
+                if actor != "user" && target != actor {
+                    bail!("only self timers allowed")
+                }
+                let channel =
+                    autobuild::board::normalize_channel_id(channel.as_deref().unwrap_or("general"));
+                let ch = board.get_channel(&channel)?.context("unknown channel")?;
+                if ch.archived_at.is_some()
+                    || (ch.kind == "dm" && ch.peer.as_deref() != Some(&target))
+                    || (ch.kind == "custom" && !p.channels.get(&channel).is_some_and(|c| c.enabled))
+                {
+                    bail!("timer channel unavailable")
+                }
+                let secs = parse_duration_seconds(&delay)?;
+                if secs <= 0 {
+                    bail!("timer duration must be positive")
+                }
+                print_json(&board.set_timer(&target, &channel, &note, secs)?)
+            }
+            TimerCmd::List { status, target } => {
+                let filter = autobuild::service::timer_list_target(&actor, target.as_deref());
+                let filter = filter
+                    .map(|t| autobuild::board::instances::recipient(board.conn(), &t))
+                    .transpose()?;
+                if actor != "user" && filter.as_deref() != Some(&actor) {
+                    bail!("only own timers visible")
+                }
+                print_json(&board.list_timer_entries(status.as_filter(), filter.as_deref())?)
+            }
+            TimerCmd::Cancel { id } => {
+                if actor != "user"
+                    && !board
+                        .list_timers(Some("pending"))?
+                        .iter()
+                        .any(|t| t.id == id && t.target == actor)
+                {
+                    bail!("not your timer")
+                }
+                print_json(&board.cancel_timer(&id)?)
+            }
+        },
+        Status { all, .. } => {
+            board.refresh_homes()?;
+            let restart = board.live_restart_rows()?;
+            let hooks = autobuild::hooks::status::statuses_in_state(
+                &p.hooks,
+                &board.list_hook_cursors()?,
+                board.latest_event_id()?,
+                &p.state_dir,
+            );
+            print_json(&serde_json::json!({
+                "board_id":ctx.identity.id,
+                "state_dir":p.state_dir,
+                "instances":board.profile_instances()?, "repos":p.repos.keys().collect::<Vec<_>>(),
+                "activity":{
+                    "builds":board.inspect_builds(&board.list_builds(all)?)?,
+                    "running_turns":board.list_active_turn_runs()?,
+                    "latest_event":board.latest_event_id()?
+                },
+                "hooks":hooks,
+                "supervisor_runtime":restart.supervisor_runtime,
+                "restart_request":restart.restart_request
+            }))
+        }
+        Msg {
+            cmd:
+                MsgCmd::Post {
+                    channel,
+                    body,
+                    thread,
+                    attachments,
+                    ..
+                },
+        } => {
+            let channel = autobuild::board::normalize_channel_id(&channel);
+            let m = board.profile_post(
+                p,
+                &channel,
+                thread,
+                &actor,
+                &body,
+                &parse_attachments(&attachments)?,
+            )?;
+            if cli.json {
+                print_json(&m)
+            } else {
+                println!("Posted [#{}] to #{} as {}", m.id, m.channel_id, m.author);
+                Ok(())
+            }
+        }
+        Msg {
+            cmd:
+                MsgCmd::Read {
+                    channel,
+                    thread,
+                    since,
+                    limit,
+                },
+        } => {
+            let channel = autobuild::board::normalize_channel_id(&channel);
+            if let Some(ch) = board.get_channel(&channel)?
+                && ch.kind == "dm"
+                && actor != "user"
+                && ch.peer.as_deref() != Some(&actor)
+            {
+                bail!("private DM")
+            }
+            let messages = if since.is_some() {
+                board.read_messages(Some(&channel), thread, since, limit)?
+            } else {
+                board.read_recent_messages(Some(&channel), thread, limit)?
+            };
+            if cli.json {
+                return print_json(&messages);
+            }
+            if messages.is_empty() {
+                println!("(no messages)")
+            }
+            for m in &messages {
+                let atts = m
+                    .attachments
+                    .iter()
+                    .map(|a| format!(" [{}]", a.label_in_state(&p.state_dir)))
+                    .collect::<String>();
+                println!(
+                    "{}",
+                    read_entry(
+                        m,
+                        &m.thread_id
+                            .map(|id| format!(" (thread #{id})"))
+                            .unwrap_or_default(),
+                        &atts
+                    )
+                );
+            }
+            Ok(())
+        }
+        Inbox {
+            actor: target, ack, ..
+        } => {
+            Service::profile_inbox(&mut board, &actor, target.as_deref(), ack, p, &mut |res| {
+                let text = if cli.json {
+                    json_text(res)?
+                } else {
+                    render_inbox_text(res, &p.state_dir)
+                };
+                write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
+            })?;
+            Ok(())
+        }
+        Restart {
+            now,
+            cancel,
+            reason,
+        } => {
+            let res = Service::restart_board(&mut board, &actor, now, cancel, reason.as_deref())?;
+            if cli.json {
+                print_json(&res)
+            } else {
+                print!("{}", format_restart_text(&res));
+                Ok(())
+            }
+        }
+        _ => unreachable!("profile command checked before admission"),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli();
+    let landing = landing_args(&cli.command)?.is_some();
+    let worktree = landing
+        || matches!(
+            cli.command,
+            Commands::Worktree { .. } | Commands::Verify { .. }
+        );
+    if cli.repo.is_some()
+        && !landing
+        && !matches!(
+            cli.command,
+            Commands::Status { .. }
+                | Commands::Verify { .. }
+                | Commands::Worktree {
+                    cmd: autobuild::cli::WorktreeCmd::List { .. }
+                        | autobuild::cli::WorktreeCmd::Create { .. }
+                        | autobuild::cli::WorktreeCmd::Register { .. }
+                }
+        )
+    {
+        bail!(
+            "--repo requires status or worktree list/create/register or verify, merge or a PR update"
+        )
+    }
+    if cli.source.is_some()
+        && !matches!(
+            cli.command,
+            Commands::Ticket { .. }
+                | Commands::Build {
+                    cmd: BuildCmd::Start { .. }
+                }
+        )
+    {
+        bail!("--source applies to ticket commands and build start")
+    }
+    if let (Commands::Doctor, Some(path)) = (&cli.command, &cli.profile) {
+        if !autobuild::doctor::profile::run(path, cli.json) {
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
+    if let Some(path) = context::profile_selector(cli.profile.as_deref())? {
+        return run_profile(cli, &path);
+    }
+    if matches!(cli.command, Commands::Terminate { .. }) {
+        bail!("terminate requires --profile")
+    }
+    if context::managed() {
+        let cwd = std::env::current_dir()?;
+        RuntimeContext::managed_checkout(&cwd, if worktree { None } else { cli.repo.as_deref() })?;
+        autobuild::service::caller()?;
+        #[cfg(feature = "desktop-launcher")]
+        if matches!(
+            cli.command,
+            Commands::Up {
+                choose: Some(_),
+                ..
+            }
+        ) {
+            bail!("--choose cannot change a managed Board")
+        }
+    }
     #[cfg(feature = "desktop-launcher")]
     let mut cli = cli;
     #[cfg(feature = "desktop-launcher")]
@@ -1397,11 +2177,123 @@ fn main() -> Result<()> {
     }
     let cwd = std::env::current_dir()?;
 
-    if matches!(cli.command, Commands::Up { .. }) {
-        // First-run setup before `Service::from_env`, the Board, the lease and the TUI.
-        prepare_up(&cwd, cli.json)?;
+    if let Commands::Skills {
+        cmd:
+            SkillsCmd::Upgrade {
+                migrate_roles,
+                rollback_roles,
+                project_lead,
+                plan,
+                ..
+            },
+    } = &cli.command
+        && (*migrate_roles || *rollback_roles)
+    {
+        let report = autobuild::skill_upgrade::migration::run(
+            &cwd,
+            *plan,
+            *rollback_roles,
+            project_lead.as_deref(),
+        )?;
+        print_json(&report)?;
+        if report.status == "blocked" {
+            exit_flushed(1)
+        }
+        return Ok(());
     }
-
+    let mut admission = None;
+    let mut _writer = None;
+    if let Commands::Up { handoff_from, .. } = &cli.command {
+        let root = autobuild::git::resolve_main_repo_root(&cwd)?;
+        if let Err(refusal) = autobuild::init::check_destinations(&root) {
+            print_init_refusal(cli.json, &root, &refusal)?;
+            exit_flushed(1);
+        }
+        let mut ctx = RuntimeContext::legacy_for_up(&root)?;
+        use autobuild::first_run::{UpGate, classify, is_pending};
+        let gate = classify(&autobuild::config::resolve_layout(&root), is_pending(&root));
+        match gate {
+            UpGate::Conflict | UpGate::SharedRepair { .. } => return prepare_up(&cwd, cli.json),
+            UpGate::Proceed => {
+                autobuild::service::caller()?;
+            }
+            UpGate::FirstRun { .. } => {}
+        }
+        check_up(&mut ctx, handoff_from)?;
+        if matches!(gate, UpGate::FirstRun { .. }) {
+            ctx.preflight(handoff_from)?;
+            prepare_up(&cwd, cli.json)?;
+        }
+        let result = ctx.admit(handoff_from);
+        #[cfg(feature = "desktop-launcher")]
+        if matches!(
+            cli.command,
+            Commands::Up {
+                choose: Some(_),
+                ..
+            }
+        ) && result.as_ref().is_err_and(|e| e.is::<SupervisorBusy>())
+        {
+            return run_attached(
+                &Service::from_env(&cwd)?,
+                None,
+                autobuild::restart::LaunchContext::capture(),
+            );
+        }
+        admission = Some(result?);
+    } else if matches!(
+        cli.command,
+        Commands::Init { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Ui { fixture: None, .. }
+            | Commands::Skills {
+                cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. }
+            }
+            | Commands::Status { checkout: true, .. }
+    ) || (matches!(cli.command, Commands::Status { .. }) && cli.repo.is_some())
+    {
+        // These paths act before Service construction. A user-level install
+        // or standalone upgrade can also run outside a Git checkout.
+        let root = autobuild::git::resolve_main_repo_root(&cwd);
+        if std::env::var_os("AB_REPO_ROOT").is_some()
+            && let Err(err) = root.as_ref()
+        {
+            bail!("{err:#}")
+        }
+        if let Ok(root) = root {
+            if let Commands::Init { shared, .. } = &cli.command {
+                use autobuild::config::layout::LayoutBasis;
+                let preflight = autobuild::init::check_destinations(&root).and_then(|()| {
+                    if !shared
+                        && root.join(".git").exists()
+                        && matches!(
+                            autobuild::config::resolve_layout(&root).basis,
+                            LayoutBasis::PersonalPrimary | LayoutBasis::Fresh
+                        )
+                    {
+                        autobuild::init::check_untracked(&root)?;
+                    }
+                    Ok(())
+                });
+                if let Err(refusal) = preflight {
+                    print_init_refusal(cli.json, &root, &refusal)?;
+                    exit_flushed(1);
+                }
+            }
+            let mut ctx = RuntimeContext::legacy(&root)?;
+            let inspect = matches!(cli.command, Commands::Status { checkout: true, .. })
+                || cli.repo.is_some();
+            ctx.validate(&cwd, cli.repo.as_deref(), inspect)?;
+            _writer = Some(ctx.writer()?);
+            if inspect {
+                autobuild::service::caller()?;
+                return inspect_checkout(
+                    &ctx,
+                    &autobuild::board::load_active_config(&root)?.base_branch,
+                );
+            }
+        }
+    }
     match cli.command {
         Commands::Doctor => return run_doctor(&cwd, cli.json),
         Commands::Upgrade {
@@ -1503,9 +2395,18 @@ fn main() -> Result<()> {
                     (Some(ws), root, label, fixed_now, None)
                 } else {
                     let svc = Service::from_env(&cwd)?;
-                    let _ = svc.open_board()?;
-                    svc.seed_display_timezone()?;
-                    if dump_frame.is_none() {
+                    if headless_dump {
+                        // A checkout's first UI invocation records its display zone, even
+                        // for a dump. Do not synchronize roles or channels to do this.
+                        use autobuild::timezone::{DISPLAY_TIMEZONE_KEY, detect_host_zone};
+                        let db = autobuild::config::board_db_path(&svc.repo_root);
+                        anyhow::ensure!(db.exists(), "missing Board");
+                        let mut board = Board::open(&db)?;
+                        if board.get_setting(DISPLAY_TIMEZONE_KEY)?.is_none() {
+                            board.seed_setting(DISPLAY_TIMEZONE_KEY, &detect_host_zone())?;
+                        }
+                    } else {
+                        svc.seed_display_timezone()?;
                         for warning in svc.layout.warnings() {
                             eprintln!("[ab ui] warning: {warning}");
                         }
@@ -1562,18 +2463,63 @@ fn main() -> Result<()> {
                 }
                 _ => Service::from_env(&cwd)?,
             };
-            run_repo_command(other, cli.json, svc)?;
+            if let Some(name) = cli.source.as_deref() {
+                anyhow::ensure!(
+                    name == "default" || name == svc.config.tickets.source_id().0,
+                    "unknown tracker binding {name}"
+                )
+            }
+            if let Commands::Verify { build, change } = other {
+                emit_config_warnings(&svc.layout, cli.json);
+                return render_verify(
+                    svc.verify_selected(
+                        build.as_deref(),
+                        Some(&cwd),
+                        change.as_deref(),
+                        cli.repo.as_deref(),
+                    )?,
+                    cli.json,
+                );
+            }
+            if let Commands::Worktree { cmd } = other {
+                return render_worktrees(
+                    autobuild::service::worktree::checkout(&svc, cli.repo.as_deref(), cmd)?,
+                    cli.json,
+                );
+            }
+            let svc = if let Some((slug, name)) = landing_args(&other)? {
+                if matches!(other, Commands::Merge { .. }) {
+                    svc.select_merge(
+                        None,
+                        slug.context("missing merge build")?,
+                        name,
+                        cli.repo.as_deref(),
+                    )?
+                } else {
+                    svc.select_landing(None, slug, name, cli.repo.as_deref())?
+                }
+            } else {
+                svc
+            };
+            run_repo_command(other, cli.json, svc, admission)?;
         }
     }
 
     Ok(())
 }
 
-fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
+fn run_repo_command(
+    command: Commands,
+    json: bool,
+    svc: Service,
+    admission: Option<Admission>,
+) -> Result<()> {
     let cli_json = json;
     match command {
         Commands::Ui { .. } => unreachable!("Commands::Ui handled before Service::from_env"),
-        Commands::Doctor => unreachable!("Commands::Doctor handled before Service::from_env"),
+        Commands::Doctor => {
+            unreachable!("Commands::Doctor handled before Service::from_env")
+        }
         Commands::Upgrade { .. } => {
             unreachable!("Commands::Upgrade handled before Service::from_env")
         }
@@ -1581,6 +2527,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
         Commands::Init { .. } => unreachable!("Commands::Init handled before Service::from_env"),
 
         Commands::Up {
+            handoff_from: _,
             tui,
             no_tui,
             no_ui,
@@ -1590,7 +2537,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             #[cfg(feature = "desktop-launcher")]
             let desktop = choose.is_some();
             // Before anything can replace the binary on disk (ADR 021 §4).
-            let launch = autobuild::restart::LaunchContext::capture();
+            let admission = admission.context("missing admission")?;
+            let mut launch = autobuild::restart::LaunchContext::capture();
+            launch.bind(&admission.identity)?;
             #[cfg(feature = "desktop-launcher")]
             let launch = {
                 let mut launch = launch;
@@ -1625,13 +2574,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     eprintln!("\n[ab up] shutting down...");
                 })?;
                 eprintln!(
-                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    "[ab up] supervising {} (base_branch={}, {}, max_concurrent_turns={})",
                     svc.repo_root.display(),
                     svc.config.base_branch,
-                    svc.config.director.mode,
+                    svc.config.lead_modes(),
                     svc.config.runtime.max_concurrent_turns
                 );
                 let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
+                    .with_admission(admission)
                     .with_layout(svc.layout.clone())
                     .with_restart(unsent_draft, probe_cmd);
                 sup.run_until_shutdown(shutdown)?;
@@ -1645,10 +2595,10 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     supervisor_log_path(&svc.repo_root),
                 );
                 log_sink.log(format!(
-                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    "[ab up] supervising {} (base_branch={}, {}, max_concurrent_turns={})",
                     svc.repo_root.display(),
                     svc.config.base_branch,
-                    svc.config.director.mode,
+                    svc.config.lead_modes(),
                     svc.config.runtime.max_concurrent_turns
                 ));
 
@@ -1669,6 +2619,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let sup_sink = log_sink.clone();
                 let sup_unsent_draft = Arc::clone(&unsent_draft);
                 let tui_opts = TuiOptions {
+                    profile: None,
                     launch: launch.clone(),
                     repo_root: svc.repo_root.clone(),
                     fixture_label: None,
@@ -1686,6 +2637,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     move |shutdown| {
                         let mut sup =
                             Supervisor::with_log_sink(sup_repo_root, sup_config, sup_sink)
+                                .with_admission(admission)
                                 .with_layout(sup_layout)
                                 .with_restart(sup_unsent_draft, probe_cmd);
                         let result = sup.run_until_shutdown(Arc::clone(&shutdown));
@@ -1712,9 +2664,24 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
 
-        Commands::Director => {
+        Commands::Director { project_lead } => {
+            anyhow::ensure!(
+                svc.actor == "user",
+                "permission denied: interactive session requires user"
+            );
             let mut board = svc.open_board()?;
-            let code = launch_interactive_director(&svc.layout, &svc.config, &mut board)?;
+            board.pin_checkout(&svc.repo_root, &svc.config)?;
+            let code = if let Some(name) = project_lead {
+                autobuild::runner::launch_project_lead(
+                    &svc.layout,
+                    &svc.config,
+                    &mut board,
+                    Some(&name),
+                    &mut Default::default(),
+                )?
+            } else {
+                launch_interactive_director(&svc.layout, &svc.config, &mut board)?
+            };
             if code != 0 {
                 std::process::exit(code);
             }
@@ -1846,9 +2813,13 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         }
         Commands::Dm {
-            cmd: autobuild::cli::DmCommands::New { runner, model },
+            cmd: autobuild::cli::DmCommands::New { runner, model, dir },
         } => {
-            let (agent, channel) = svc.dm_new(&runner, model.as_deref())?;
+            let (agent, channel) = svc.dm_new_at(
+                &runner,
+                model.as_deref(),
+                dir.as_deref().unwrap_or(&svc.repo_root),
+            )?;
             if cli_json {
                 print_json(&serde_json::json!({
                     "peer": agent.peer,
@@ -1918,9 +2889,40 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 }
             }
         }
-        Commands::Status { all } => {
+        Commands::Agent { cmd } => {
+            use autobuild::cli::AgentCmd;
+            let board = svc.open_board()?;
+            match cmd {
+                AgentCmd::List { all } => {
+                    let rows = board.agents(all, None)?;
+                    if cli_json {
+                        print_json(&rows)?
+                    } else {
+                        for a in rows {
+                            println!("{}", inspection::agent_text(&a))
+                        }
+                    }
+                }
+                AgentCmd::Show { address } => {
+                    let id = autobuild::board::instances::recipient(board.conn(), &address)?;
+                    let mut a = board
+                        .agents(true, Some(&id))?
+                        .pop()
+                        .context("unknown instance")?;
+                    board.agent_history(&mut a, &svc.actor)?;
+                    if cli_json {
+                        print_json(&a)?
+                    } else {
+                        println!("{}", inspection::agent_text(&a))
+                    }
+                }
+            }
+        }
+        Commands::Status { all, .. } => {
             emit_config_warnings(&svc.layout, cli_json);
             let res = svc.status(all)?;
+            let board = svc.open_board()?;
+            let views = board.inspect_builds(&res.builds)?;
             if !cli_json {
                 let reactive: Vec<_> = res
                     .custom_roles
@@ -1974,12 +2976,23 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 }
             }
             if cli_json {
-                print_json(&res)?;
+                let mut status = serde_json::to_value(&res)?;
+                status["builds"] = serde_json::Value::Array(views);
+                status["instances"] = serde_json::json!(board.profile_instances()?);
+                print_json(&status)?;
             } else {
+                let legacy_mode = if svc.config.roster.is_none() {
+                    format!(" | director={}", res.director_mode)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Autobuild 2.0 | repo={} | base={} | director={}",
-                    res.repo_root, res.base_branch, res.director_mode
+                    "Autobuild 2.0 | repo={} | base={}{legacy_mode}",
+                    res.repo_root, res.base_branch
                 );
+                for p in &res.project_leads {
+                    println!("  Project Lead {p} · {}", p.home);
+                }
                 for line in format_restart_status_lines(
                     res.supervisor_runtime.as_ref(),
                     res.restart_request.as_ref(),
@@ -1995,8 +3008,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 if res.builds.is_empty() {
                     println!("  (none)");
                 }
-                for b in &res.builds {
-                    println!("  - {}", format_status_build_line(b));
+                for (b, v) in res.builds.iter().zip(views) {
+                    println!(
+                        "  - {} · {}",
+                        format_status_build_line(b),
+                        inspection::summary(&v)
+                    );
                 }
                 let (external_wakes, coordinator_wakes): (Vec<&Wake>, Vec<&Wake>) = res
                     .pending_wakes
@@ -2041,7 +3058,9 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 for j in &res.spawn_runner_overrides {
                     println!("  - spawn {}", format_job_override_line(j));
                 }
-                if let Some(h) = &res.director_fallback_hold {
+                if svc.config.roster.is_none()
+                    && let Some(h) = &res.director_fallback_hold
+                {
                     println!("\n{}", format_hold_line(h, now));
                 }
                 if !res.hooks.is_empty() {
@@ -2063,7 +3082,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 let text = if cli_json {
                     json_text(res)?
                 } else {
-                    render_inbox_text(res, &svc.repo_root)
+                    render_inbox_text(res, &autobuild::config::state_dir(&svc.repo_root))
                 };
                 write_stdout(&text).map_err(|e| output_error("ab inbox", ack, e))
             })?;
@@ -2086,279 +3105,329 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             })?;
         }
 
-        Commands::Ticket { cmd } => match cmd {
-            TicketCmd::Create {
-                title,
-                body,
-                body_file,
-                status,
-                target,
-                labels,
-                priority,
-                assignees,
-                kind,
-                parent,
-                blocked_by,
-            } => {
-                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?
-                    .unwrap_or_default();
-                let opts = CreateTicketOptions {
+        Commands::Ticket { cmd } => {
+            if svc.profile_tracker() && !cli_json {
+                println!("Tracker {}", svc.config.tickets.source_id().0);
+            }
+            match cmd {
+                TicketCmd::Create {
+                    title,
+                    body,
+                    body_file,
+                    status,
+                    target,
                     labels,
                     priority,
                     assignees,
-                    blocked_by,
                     kind,
-                    parent_id: parent,
-                    external_url: None,
-                };
-                let t = svc.ticket_create_with_options(
-                    &title,
-                    &body,
-                    &status,
-                    target.as_deref(),
-                    opts,
-                )?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Created ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::List { status, all } => {
-                let report = svc.ticket_list_report(status.as_deref(), all)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else if report.tickets.is_empty() {
-                    println!("(no tickets)");
-                } else {
-                    for t in &report.tickets {
-                        println!("{}", format_ticket_list_line(t));
+                    parent,
+                    blocked_by,
+                } => {
+                    let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?
+                        .unwrap_or_default();
+                    let opts = CreateTicketOptions {
+                        labels,
+                        priority,
+                        assignees,
+                        blocked_by,
+                        kind,
+                        parent_id: parent,
+                        external_url: None,
+                    };
+                    let t = svc.ticket_create_with_options(
+                        &title,
+                        &body,
+                        &status,
+                        target.as_deref(),
+                        opts,
+                    )?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Created ticket {}", format_ticket_list_line(&t));
                     }
                 }
-            }
-            TicketCmd::Search {
-                query,
-                status,
-                limit,
-            } => {
-                let report = svc.ticket_search_report(&query, status.as_deref(), limit)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else if report.tickets.is_empty() {
-                    println!("(no tickets)");
-                } else {
-                    for t in &report.tickets {
-                        println!("{}", format_ticket_list_line(t));
+                TicketCmd::List { status, all } => {
+                    let report = svc.ticket_list_report(status.as_deref(), all)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else if report.tickets.is_empty() {
+                        println!("(no tickets)");
+                    } else {
+                        for t in &report.tickets {
+                            println!("{}", format_ticket_list_line(t));
+                        }
                     }
                 }
-            }
-            TicketCmd::Show { id } => {
-                let report = svc.ticket_show_report(&id)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
+                TicketCmd::Search {
+                    query,
+                    status,
+                    limit,
+                } => {
+                    let report = svc.ticket_search_report(&query, status.as_deref(), limit)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else if report.tickets.is_empty() {
+                        println!("(no tickets)");
+                    } else {
+                        for t in &report.tickets {
+                            println!("{}", format_ticket_list_line(t));
+                        }
+                    }
                 }
-                let Some(t) = &report.ticket else {
-                    bail!("ticket not found: {}", report.lookup_id);
-                };
-                if !cli_json {
-                    print_ticket_show(t);
+                TicketCmd::Show { id } => {
+                    let report = svc.ticket_show_report(&id)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    }
+                    let Some(t) = &report.ticket else {
+                        bail!("ticket not found: {}", report.lookup_id);
+                    };
+                    if !cli_json {
+                        print_ticket_show(t);
+                    }
                 }
-            }
-            TicketCmd::Update {
-                id,
-                title,
-                body,
-                body_file,
-                status,
-                target,
-                labels,
-                priority,
-                assignees,
-                kind,
-                parent,
-                clear_parent,
-            } => {
-                let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?;
-                let parsed_labels = match labels.as_deref() {
-                    Some(raw) => Some(parse_csv_list(raw, "--labels")?),
-                    None => None,
-                };
-                let parsed_assignees = match assignees.as_deref() {
-                    Some(raw) => Some(parse_csv_list(raw, "--assignees")?),
-                    None => None,
-                };
-                let parent_opt = if clear_parent {
-                    Some(None)
-                } else {
-                    parent.map(Some)
-                };
-                let opts = UpdateTicketOptions {
+                TicketCmd::Update {
+                    id,
                     title,
                     body,
+                    body_file,
                     status,
-                    target_branch: target,
-                    labels: parsed_labels,
+                    target,
+                    labels,
                     priority,
-                    assignees: parsed_assignees,
+                    assignees,
                     kind,
-                    parent_id: parent_opt,
-                    external_url: None,
-                };
-                let t = svc.ticket_update_with_options(&id, opts)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Updated ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Block { id, by } => {
-                let t = svc.ticket_block(&id, &by)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Blocked ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Unblock { id, by } => {
-                let t = svc.ticket_unblock(&id, &by)?;
-                if cli_json {
-                    print_json(&t)?;
-                } else {
-                    println!("Unblocked ticket {}", format_ticket_list_line(&t));
-                }
-            }
-            TicketCmd::Export {
-                dir,
-                status,
-                all,
-                force,
-            } => {
-                let statuses = parse_status_filter(status.as_deref())?;
-                let report = svc.ticket_export(&dir, statuses, all, force)?;
-                warn_ticket_adapter_diagnostics(&report.diagnostics);
-                if cli_json {
-                    print_json(&report)?;
-                } else {
-                    println!("{}", format_export_summary(&report));
-                }
-            }
-            TicketCmd::Import {
-                dir,
-                status,
-                dry_run,
-                map_file,
-            } => {
-                let statuses = parse_status_filter(status.as_deref())?;
-                let report = svc.ticket_import(
-                    &dir,
-                    TicketImportOptions {
-                        statuses,
-                        dry_run,
-                        map_file,
-                    },
-                )?;
-                if cli_json {
-                    print_json(&report)?;
-                } else {
-                    for line in format_import_lines(&report) {
-                        println!("{line}");
-                    }
-                    for w in &report.warnings {
-                        eprintln!("warning: {w}");
-                    }
-                    for e in &report.errors {
-                        eprintln!("error: {e}");
+                    parent,
+                    clear_parent,
+                } => {
+                    let body = resolve_body(body, body_file, &mut std::io::stdin().lock())?;
+                    let parsed_labels = match labels.as_deref() {
+                        Some(raw) => Some(parse_csv_list(raw, "--labels")?),
+                        None => None,
+                    };
+                    let parsed_assignees = match assignees.as_deref() {
+                        Some(raw) => Some(parse_csv_list(raw, "--assignees")?),
+                        None => None,
+                    };
+                    let parent_opt = if clear_parent {
+                        Some(None)
+                    } else {
+                        parent.map(Some)
+                    };
+                    let opts = UpdateTicketOptions {
+                        title,
+                        body,
+                        status,
+                        target_branch: target,
+                        labels: parsed_labels,
+                        priority,
+                        assignees: parsed_assignees,
+                        kind,
+                        parent_id: parent_opt,
+                        external_url: None,
+                    };
+                    let t = svc.ticket_update_with_options(&id, opts)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Updated ticket {}", format_ticket_list_line(&t));
                     }
                 }
-                if !report.errors.is_empty() {
-                    std::process::exit(1);
+                TicketCmd::Block { id, by } => {
+                    let t = svc.ticket_block(&id, &by)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Blocked ticket {}", format_ticket_list_line(&t));
+                    }
+                }
+                TicketCmd::Unblock { id, by } => {
+                    let t = svc.ticket_unblock(&id, &by)?;
+                    if cli_json {
+                        ticket_json(&svc, &t)?;
+                    } else {
+                        println!("Unblocked ticket {}", format_ticket_list_line(&t));
+                    }
+                }
+                TicketCmd::Export {
+                    dir,
+                    status,
+                    all,
+                    force,
+                } => {
+                    let statuses = parse_status_filter(status.as_deref())?;
+                    let report = svc.ticket_export(&dir, statuses, all, force)?;
+                    warn_ticket_adapter_diagnostics(&report.diagnostics);
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else {
+                        println!("{}", format_export_summary(&report));
+                    }
+                }
+                TicketCmd::Import {
+                    dir,
+                    status,
+                    dry_run,
+                    map_file,
+                } => {
+                    let statuses = parse_status_filter(status.as_deref())?;
+                    let report = svc.ticket_import(
+                        &dir,
+                        TicketImportOptions {
+                            statuses,
+                            dry_run,
+                            map_file,
+                        },
+                    )?;
+                    if cli_json {
+                        ticket_json(&svc, &report)?;
+                    } else {
+                        for line in format_import_lines(&report) {
+                            println!("{line}");
+                        }
+                        for w in &report.warnings {
+                            eprintln!("warning: {w}");
+                        }
+                        for e in &report.errors {
+                            eprintln!("error: {e}");
+                        }
+                    }
+                    if !report.errors.is_empty() {
+                        std::process::exit(1);
+                    }
+                }
+                TicketCmd::Validate => {
+                    let res = svc.ticket_validate()?;
+                    if cli_json {
+                        ticket_json(&svc, &res)?;
+                    } else {
+                        print_ticket_validation(&res);
+                    }
+                    if !res.ok {
+                        std::process::exit(1);
+                    }
                 }
             }
-            TicketCmd::Validate => {
-                let res = svc.ticket_validate()?;
-                if cli_json {
-                    print_json(&res)?;
-                } else {
-                    print_ticket_validation(&res);
-                }
-                if !res.ok {
-                    std::process::exit(1);
-                }
-            }
-        },
-
+        }
+        Commands::Worktree { .. } => unreachable!("handled with repository selection"),
         Commands::Build { cmd } => match cmd {
             BuildCmd::Start {
+                plan_first,
+                lead_dir,
+                project_lead,
                 ticket_id,
                 slug,
                 target,
                 ignore_blockers,
             } => {
-                emit_config_warnings(&svc.layout, cli_json);
+                if !svc.profile_tracker() {
+                    emit_config_warnings(&svc.layout, cli_json);
+                }
                 let started = svc.build_start_detailed(
                     &ticket_id,
                     slug.as_deref(),
                     target.as_deref(),
-                    &BuildStartOptions { ignore_blockers },
+                    &BuildStartOptions {
+                        plan_first,
+                        lead_dir,
+                        ignore_blockers,
+                        project_lead,
+                    },
                 )?;
                 for w in &started.warnings {
                     eprintln!("warning: {w}");
                 }
-                let b = started.build;
+                let b = &started.build;
                 if cli_json {
-                    print_json(&b)?;
+                    print_json(&started)?;
+                } else if b.change_count == 0 {
+                    println!(
+                        "Started build `{}` (planning, channel `#{}`, owner {}, explicit completion, home {})",
+                        b.slug, started.channel_id, b.project_lead_instance_id, started.lead_home
+                    );
                 } else {
                     println!(
                         "Started build `{}` (branch `{}`, target `{}`, channel `#{}`)",
-                        b.slug, b.branch, b.target_branch, started.channel_id
+                        b.slug,
+                        b.branch.as_deref().unwrap_or("—"),
+                        b.target_branch.as_deref().unwrap_or("—"),
+                        started.channel_id
                     );
-                    println!("  worktree: {}", b.worktree_path);
+                    println!(
+                        "  Project Lead: {} | completion: {} | Lead home: {}",
+                        b.project_lead_instance_id, b.completion_mode, started.lead_home
+                    );
+                    println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                 }
             }
             BuildCmd::List { all } => {
                 let list = svc.build_list(all)?;
+                let views = svc.open_board()?.inspect_builds(&list)?;
                 if cli_json {
-                    print_json(&list)?;
+                    print_json(&views)?;
                 } else if list.is_empty() {
                     println!("(no builds)");
                 } else {
-                    for b in &list {
+                    for (b, v) in list.iter().zip(views) {
                         println!(
-                            "{} [{} | {} | verify:{} | turns:{}/{}] {}",
-                            b.slug,
-                            b.status,
-                            b.stage,
-                            b.verify_status,
-                            b.turns_used,
-                            b.turns_budget,
-                            b.summary
+                            "[{} · {}] {} · {}",
+                            b.project_lead_instance_id,
+                            b.completion_mode,
+                            format_status_build_line(b),
+                            inspection::summary(&v)
                         );
                     }
                 }
             }
             BuildCmd::Show { slug } => {
                 let detail = svc.build_show(slug.as_deref())?;
+                let view = &detail.inspection;
                 if cli_json {
-                    print_json(&detail)?;
+                    let mut out = serde_json::to_value(&detail)?;
+                    out["build"] = detail.inspection;
+                    print_json(&out)?;
                 } else {
                     let b = &detail.build;
                     println!("Build `{}` ({})", b.slug, b.id);
+                    println!("  {}", inspection::summary(view));
+                    for c in view["changes"].as_array().unwrap() {
+                        println!("  {}", inspection::change_text(c))
+                    }
+                    println!("  Project Lead: {}", b.project_lead_instance_id);
                     println!(
-                        "  ticket: {:?} | target: {} | branch: {}",
-                        b.ticket_id, b.target_branch, b.branch
+                        "  Lead home: {} | completion: {}",
+                        detail.lead_home, b.completion_mode
                     );
+                    if let Some(summary) = b.coordination_summary() {
+                        println!("  ticket: {:?} | {summary}", b.ticket_id);
+                    } else {
+                        println!(
+                            "  ticket: {:?} | target: {} | branch: {}",
+                            b.ticket_id,
+                            b.target_branch.as_deref().unwrap_or("—"),
+                            b.branch.as_deref().unwrap_or("—")
+                        );
+                    }
                     println!(
                         "  status: {} | stage: {} | turns: {}/{}",
                         b.status, b.stage, b.turns_used, b.turns_budget
                     );
-                    println!(
-                        "  verify: {} (sha={:?}, receipt={:?})",
-                        b.verify_status, b.verify_sha, b.verify_receipt_id
-                    );
-                    println!("  worktree: {}", b.worktree_path);
+                    if b.change_count == 1 {
+                        println!(
+                            "  verify: {} (sha={:?}, receipt={:?})",
+                            inspection::field(view, "verify_status"),
+                            b.verify_sha,
+                            b.verify_receipt_id
+                        );
+                        println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
+                    }
+                    for row in &detail.evidence {
+                        println!("  evidence: {row}");
+                    }
                     if let Some(ch) = &detail.channel {
                         println!("  channel: #{}", ch.id);
                     }
@@ -2430,6 +3499,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 pr,
                 pr_number,
                 clear_pr,
+                change: _,
             } => {
                 let blocked_arg = if unblock {
                     Some(None)
@@ -2456,7 +3526,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     pr_arg,
                 )?;
                 if cli_json {
-                    print_json(&b)?;
+                    print_json(&svc.landing_json(&b)?)?;
                 } else {
                     println!(
                         "Updated `{}` -> [{} | {}] {}",
@@ -2551,6 +3621,26 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     std::process::exit(3);
                 }
             }
+            BuildCmd::Complete { slug, summary } => {
+                let res = svc.build_complete(&slug, &summary)?;
+                if cli_json {
+                    print_json(&res)?
+                } else {
+                    println!(
+                        "Completed build `{}` — {}",
+                        res.build.slug, res.build.summary
+                    );
+                    for c in res.landed {
+                        println!("  Landed {c}")
+                    }
+                    if res.effects_pending {
+                        println!("  Terminal effects pending")
+                    }
+                    for w in res.warnings {
+                        eprintln!("warning: {w}")
+                    }
+                }
+            }
             BuildCmd::Abort { slug, reason } => {
                 let res = svc.build_abort(&slug, reason.as_deref())?;
                 if cli_json {
@@ -2565,6 +3655,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                         res.worktree_removed,
                         res.branch_deleted
                     );
+                    for c in res.landed {
+                        println!("  Landed {c}")
+                    }
+                    if res.effects_pending {
+                        println!("  Terminal effects pending")
+                    }
                     if res.ticket_reset
                         && let Some(tid) = &res.build.ticket_id
                     {
@@ -2625,45 +3721,53 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         },
 
-        Commands::Briefing { cmd } => match cmd {
-            BriefingCmd::Show => {
-                let res = svc.briefing_show()?;
-                if cli_json {
-                    print_json(&res)?;
-                } else if let Some(text) = &res.briefing {
-                    println!("{text}");
-                } else {
-                    println!("(no briefing set)");
+        Commands::Briefing { cmd, channel } => {
+            let svc = svc.with_briefing_channel(&channel);
+            match cmd {
+                BriefingCmd::Show => {
+                    let res = svc.briefing_show()?;
+                    if cli_json {
+                        print_json(&res)?;
+                    } else if let Some(text) = &res.briefing {
+                        println!("{text}");
+                    } else {
+                        println!("(no briefing set)");
+                    }
+                }
+                BriefingCmd::Set {
+                    text,
+                    file,
+                    stdin,
+                    clear,
+                } => {
+                    let res = if clear {
+                        svc.briefing_set(None)?
+                    } else if let Some(path) = file {
+                        svc.briefing_set_from_file(&path)?
+                    } else if stdin {
+                        svc.briefing_set_from_reader(std::io::stdin().lock())?
+                    } else if let Some(inline) = text {
+                        svc.briefing_set(Some(&inline))?
+                    } else {
+                        bail!("one of <text>, --file, --stdin, or --clear is required");
+                    };
+                    if cli_json {
+                        print_json(&res)?;
+                    } else if res.briefing.is_some() {
+                        println!("Updated Director Briefing.");
+                    } else {
+                        println!("Cleared Director Briefing.");
+                    }
                 }
             }
-            BriefingCmd::Set {
-                text,
-                file,
-                stdin,
-                clear,
-            } => {
-                let res = if clear {
-                    svc.briefing_set(None)?
-                } else if let Some(path) = file {
-                    svc.briefing_set_from_file(&path)?
-                } else if stdin {
-                    svc.briefing_set_from_reader(std::io::stdin().lock())?
-                } else if let Some(inline) = text {
-                    svc.briefing_set(Some(&inline))?
-                } else {
-                    bail!("one of <text>, --file, --stdin, or --clear is required");
-                };
-                if cli_json {
-                    print_json(&res)?;
-                } else if res.briefing.is_some() {
-                    println!("Updated Director Briefing.");
-                } else {
-                    println!("Cleared Director Briefing.");
-                }
-            }
-        },
+        }
 
+        Commands::Terminate { .. } => bail!("terminate requires --profile"),
         Commands::Spawn {
+            change,
+            dir,
+            name,
+            reply_to,
             role,
             prompt,
             thread,
@@ -2674,12 +3778,17 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             model,
             args,
         } => {
+            if name.is_some() || reply_to.is_some() {
+                bail!("standalone flags require --profile")
+            }
             let job = svc.spawn_specialist_opts(
                 &role,
                 &autobuild::service::SpawnOptions {
                     prompt: prompt.as_deref(),
                     thread_id: thread,
                     build: build.as_deref(),
+                    change: change.as_deref(),
+                    dir: dir.as_deref(),
                     force,
                     fresh,
                     runner_override: PartialRunnerOverride::from_flags(
@@ -2693,8 +3802,12 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                 print_json(&job)?;
             } else {
                 println!(
-                    "Queued specialist `{}` ({}) for build {}",
-                    job.role, job.id, job.build_id
+                    "Queued specialist `{}` ({}) for build {} instance {} change {}",
+                    job.role,
+                    job.id,
+                    job.build_id,
+                    job.instance_id,
+                    job.change_id.as_deref().unwrap_or("none")
                 );
                 if let Some(o) = &job.spawn_override {
                     println!("  runner override: {}", o.describe());
@@ -2927,45 +4040,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             }
         },
 
-        Commands::Verify { build } => {
-            emit_config_warnings(&svc.layout, cli_json);
-            let cwd = std::env::current_dir()?;
-            let receipt = svc.verify_build_in(build.as_deref(), Some(&cwd))?;
-            let log_file = svc.verify_log_file(&receipt);
-            if cli_json {
-                /// The receipt plus the absolute log path (`log_path` stays artifact-relative).
-                #[derive(Serialize)]
-                struct VerifyOutput<'a> {
-                    #[serde(flatten)]
-                    receipt: &'a autobuild::board::VerifyReceipt,
-                    log_file: String,
-                }
-                print_json(&VerifyOutput {
-                    receipt: &receipt,
-                    log_file: log_file.display().to_string(),
-                })?;
-            } else {
-                let status = if !receipt.clean {
-                    "DIRTY"
-                } else if receipt.passed {
-                    "PASSED"
-                } else {
-                    "FAILED"
-                };
-                println!(
-                    "Verify {} | receipt={} | commit={} | clean={} | log={}",
-                    status,
-                    receipt.id,
-                    &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
-                    receipt.clean,
-                    log_file.display()
-                );
-            }
-            if !receipt.passed || !receipt.clean {
-                std::process::exit(1);
-            }
-        }
-
+        Commands::Verify { .. } => unreachable!("handled with repository selection"),
         Commands::Skills {
             cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. },
         } => unreachable!("`ab skills install|uninstall` handled before Service::from_env"),
@@ -2976,6 +4051,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     check,
                     ticket_body,
                     plan,
+                    ..
                 },
         } => {
             let cwd = std::env::current_dir()?;
@@ -3021,6 +4097,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
             MergeCmd::Approve {
                 slug,
                 waive_verify,
+                change: _,
                 allow_active_children,
                 local,
                 method,
@@ -3033,9 +4110,14 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     method: method.map(|m| m.as_str().to_string()),
                     auto,
                 };
+                let destination = svc.landing_destination()?;
+                eprintln!("Approving {destination}");
                 let res = svc.merge_approve_with(&slug, &opts)?;
+                if !cli_json {
+                    println!("{destination}");
+                }
                 if cli_json {
-                    print_json(&res)?;
+                    print_json(&svc.landing_json(&res)?)?;
                 } else {
                     let pr = res
                         .pr_number
@@ -3044,14 +4126,18 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     match res.outcome.as_str() {
                         "queued" => println!(
                             "Queued{pr} `{}` for merge into `{}`; finalization runs when the forge reports the merge",
-                            res.build.slug, res.target_branch
+                            svc.landing_label(&res.build),
+                            res.target_branch
                         ),
                         "already_merged" if !res.resumed => {
-                            println!("`{}` is already merged and finalized", res.build.slug)
+                            println!(
+                                "`{}` is already merged and finalized",
+                                svc.landing_label(&res.build)
+                            )
                         }
                         _ => println!(
                             "Merged `{}`{pr} into `{}` at {}",
-                            res.build.slug,
+                            svc.landing_label(&res.build),
                             res.target_branch,
                             res.merged_sha.as_deref().unwrap_or("(pending)")
                         ),
@@ -3076,13 +4162,20 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                     }
                 }
             }
-            MergeCmd::Complete { slug, force } => {
+            MergeCmd::Complete {
+                slug,
+                force,
+                change: _,
+            } => {
                 let res = svc.merge_complete(&slug, force)?;
                 if cli_json {
-                    print_json(&res)?;
+                    print_json(&svc.landing_json(&res)?)?;
                 } else {
                     if res.already_finalized {
-                        println!("`{}` is already merged and finalized", res.build.slug);
+                        println!(
+                            "`{}` is already merged and finalized",
+                            svc.landing_label(&res.build)
+                        );
                     } else {
                         println!(
                             "{} `{}` merged at {} ({})",
@@ -3091,7 +4184,7 @@ fn run_repo_command(command: Commands, json: bool, svc: Service) -> Result<()> {
                             } else {
                                 "Completed:"
                             },
-                            res.build.slug,
+                            svc.landing_label(&res.build),
                             res.merged_sha.as_deref().unwrap_or("(unknown)"),
                             res.merged_sha_kind.as_deref().unwrap_or("-")
                         );
@@ -3242,12 +4335,80 @@ fn write_tail_entry(m: &Message, json: bool) -> Result<bool> {
     }
 }
 
+fn render_verify(out: autobuild::service::verification::Output, json: bool) -> Result<()> {
+    let r = &out.receipt;
+    if json {
+        print_json(&out)?;
+    } else {
+        let status = if !r.clean {
+            "DIRTY"
+        } else if r.passed {
+            "PASSED"
+        } else {
+            "FAILED"
+        };
+        println!(
+            "Verify {} | receipt={} | commit={} | clean={} | change={} ({}) | repo={} ({}) | integrity={} | log={}",
+            status,
+            r.id,
+            &r.commit_sha[..r.commit_sha.len().min(10)],
+            r.clean,
+            out.change,
+            r.change_id,
+            out.repo,
+            r.repository_id,
+            out.integrity,
+            out.log_file.display()
+        );
+    }
+    if !r.passed || !r.clean {
+        exit_flushed(1);
+    }
+    Ok(())
+}
+
+fn render_worktrees(value: serde_json::Value, json: bool) -> Result<()> {
+    if json {
+        return print_json(&value);
+    }
+    for key in ["changes", "pending", "change", "dismissed"] {
+        if let Some(entry) = value.get(key) {
+            println!("{key}");
+            for item in entry
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(entry))
+            {
+                if let Some(fields) = item.as_object() {
+                    for (name, v) in fields {
+                        println!(
+                            "  {name}  {}",
+                            v.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string())
+                        );
+                    }
+                } else {
+                    println!("{item}")
+                }
+            }
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for w in warnings {
+            eprintln!("warning: {}", w.as_str().unwrap_or("unknown warning"))
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn message(author: &str) -> Message {
         Message {
+            author_instance_id: None,
             id: 7,
             channel_id: "general".into(),
             thread_id: None,
@@ -3416,7 +4577,7 @@ mod tests {
             "branch": "ab/feat", "worktree_path": "/tmp/feat", "status": status,
             "stage": status, "summary": summary, "head_sha": null, "verify_receipt_id": null,
             "verify_sha": null, "verify_status": "passed", "blocked_reason": null,
-            "turns_used": 1, "turns_budget": 25, "merge_approved_by": null,
+            "turns_used": 1, "project_lead_instance_id":"director","turns_budget": 25, "merge_approved_by": null,
             "merge_approved_sha": null, "merge_approved_at": null,
             "pr_url": null, "pr_number": pr.map(|p| p.0), "pr_state": pr.map(|p| p.1),
             "pr_head_sha": null, "created_at": "t", "updated_at": "t",

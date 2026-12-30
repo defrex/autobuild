@@ -263,6 +263,12 @@ fn exercise_commands(from: From) {
     let receipt = run(&wt, &["--json", "verify", "--build", "work"]);
     assert_ok(&receipt, &format!("ab --json verify ({from:?})"));
     let receipt: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    let log = repo
+        .root
+        .join(".autobuild/artifacts/verify")
+        .join(format!("{}.log", receipt["id"].as_str().unwrap()));
+    assert_eq!(receipt["log_file"], log.to_str().unwrap());
+    assert!(log.is_file());
     assert_eq!(receipt["passed"], Value::Bool(true));
     assert_eq!(receipt["clean"], Value::Bool(true));
     if !matches!(from, From::MainCheckout) {
@@ -939,11 +945,73 @@ fn make_legacy(repo: &Repo, slug: &str) -> PathBuf {
     let updated = board
         .conn()
         .execute(
-            "UPDATE builds SET worktree_path = ?1 WHERE slug = ?2",
+            "UPDATE changes SET worktree_path = ?1 WHERE build_id=(SELECT id FROM builds WHERE slug = ?2)",
             rusqlite::params![legacy.to_str().unwrap(), slug],
         )
         .unwrap();
     assert_eq!(updated, 1);
+    // Emulate a Board upgraded after the move. Both bindings were recorded
+    // with the legacy path, before the immutable instance trigger was installed.
+    let ddl: String = board
+        .conn()
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='instance_binding'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    board
+        .conn()
+        .execute_batch("DROP TRIGGER instance_binding")
+        .unwrap();
+    assert_eq!(
+        board
+            .conn()
+            .execute(
+                "UPDATE instances SET home=? WHERE id=?",
+                rusqlite::params![legacy.to_str(), format!("lead:{slug}")]
+            )
+            .unwrap(),
+        1
+    );
+    board.conn().execute_batch(&ddl).unwrap();
+    // Emulate the change origin and directory pin captured on upgrade too.
+    let id = board.get_build_by_slug(slug).unwrap().unwrap().id;
+    let c = board.single_change(&id).unwrap();
+    board.conn().execute("UPDATE change_pins SET pin=json_set(pin,'$.home',?1,'$.requested',?1) WHERE change_id=?2",rusqlite::params![legacy.to_str(),c.id]).unwrap();
+    let trigger: String = board
+        .conn()
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='immutable_origin'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    board
+        .conn()
+        .execute_batch("DROP TRIGGER immutable_origin")
+        .unwrap();
+    board
+        .conn()
+        .execute(
+            "UPDATE change_origins SET physical_path=? WHERE change_id=?",
+            rusqlite::params![legacy.to_str(), c.id],
+        )
+        .unwrap();
+    board.conn().execute_batch(&trigger).unwrap();
+    // Move the fixture's launch pin with its two path records. The move
+    // preserves the inode, which dispatch must still check before launching.
+    assert_eq!(
+        board
+            .conn()
+            .execute(
+                "UPDATE instance_home_pins SET requested=?1,home=?1
+             WHERE instance_id=?2 AND requested=?3 AND home=?3",
+                rusqlite::params![legacy.to_str(), format!("lead:{slug}"), ext.to_str()],
+            )
+            .unwrap(),
+        1
+    );
     assert_eq!(repo.worktree_path(slug), legacy);
     legacy
 }

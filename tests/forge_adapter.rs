@@ -183,6 +183,9 @@ fn pr_only_updates_are_allowed_for_own_write_specialists() {
         number: None,
     };
 
+    let mut board = svc(&root, "user", None).open_board().unwrap();
+    support::running_writer(&mut board, "feat", "coder");
+    support::running_writer(&mut board, "feat", "reconciler");
     // Coder on its own build: PR-only succeeds and parses the number.
     let coder = svc(&root, "coder:feat", Some("feat"));
     let b = coder
@@ -748,7 +751,7 @@ mod finalize_support {
 
     pub fn commit_and_verify(svc: &Service, slug: &str) {
         let detail = svc.build_show(Some(slug)).unwrap();
-        let wt = PathBuf::from(&detail.build.worktree_path);
+        let wt = PathBuf::from(detail.build.worktree_path.as_deref().unwrap());
         fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
         run_git(&wt, &["add", "."]);
         run_git(&wt, &["commit", "-m", "implement feature"]);
@@ -766,9 +769,9 @@ mod finalize_support {
         let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
         let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+        d.build_start(&tc.id, Some("child"), parent.branch.as_deref())
             .unwrap();
         commit_and_verify(&d, "child");
         (tmp, root)
@@ -890,7 +893,7 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     b.post_message("feat", None, "user", "@lead:feat please continue", &[])
         .unwrap();
     assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
-    // A queued approval (A5) must survive the commit.
+    // A queued approval cannot authorize a different local source revision.
     let build = b
         .set_build_pr(
             "feat",
@@ -900,12 +903,26 @@ fn finalize_commit_is_idempotent_and_drains_work() {
             },
         )
         .unwrap();
+    b.record_verify_receipt(
+        &build.id,
+        "vfy",
+        "approvedsha",
+        "tree",
+        true,
+        true,
+        &[],
+        "log",
+    )
+    .unwrap();
     let recorded = b
         .record_merge_queued(&autobuild::board::forge::QueuedMergeRequest {
             build_id: &build.id,
             actor: "director",
             head_sha: "approvedsha",
-            approval: &Default::default(),
+            approval: &autobuild::board::finalize::ApprovalContext {
+                receipt_id: Some("vfy".into()),
+                ..Default::default()
+            },
             requested: &autobuild::board::forge::PrIdentity::of(&build),
             notices: &[],
         })
@@ -927,8 +944,9 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     };
     assert_eq!(merged.status, "merged");
     assert_eq!(merged.head_sha.as_deref(), Some("mergesha"));
-    assert_eq!(merged.merge_approved_by.as_deref(), Some("director"));
-    assert_eq!(merged.merge_approved_sha.as_deref(), Some("approvedsha"));
+    assert_eq!(merged.merge_approved_by, None);
+    assert_eq!(merged.merge_approved_sha, None);
+    assert_eq!(journal.approval, Default::default());
     assert_eq!(journal.cleanup_state, "pending");
     assert_eq!(journal.ticket_state, "not_applicable");
     assert_eq!(journal.refresh_state, "not_applicable");
@@ -983,7 +1001,8 @@ fn finalize_resumes_after_crash_at_every_point_exactly_once() {
                 .get_build_by_slug("child")
                 .unwrap()
                 .unwrap()
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let err = merge_with_hooks(&root, "child", Some(crash_at(point.clone())))
             .expect_err("injected crash must surface");
@@ -1042,14 +1061,14 @@ fn finalize_durable_inputs_survive_crash_after_commit() {
         let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
         let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("child"), Some(&parent.branch))
+        d.build_start(&tc.id, Some("child"), parent.branch.as_deref())
             .unwrap();
         // T-dep is blocked only by the parent's ticket and otherwise ready-eligible.
         let dep = d.ticket_create("Dep", "Body", "ready", None).unwrap();
         d.ticket_block(&dep.id, &tp.id).unwrap();
-        let wt = PathBuf::from(&parent.worktree_path);
+        let wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
         fs::write(wt.join("p.txt"), "x\n").unwrap();
         run_git(&wt, &["add", "."]);
         run_git(&wt, &["commit", "-m", "parent"]);
@@ -1340,7 +1359,13 @@ fn finalize_defers_cleanup_while_a_turn_is_open() {
     let d = svc(&root, "director", None);
     commit_and_verify(&d, "feat");
     insert_open_turn(&root, "feat", "trn_open1", Some("sup-other"));
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
 
     let res = d.merge_approve("feat", None, false).unwrap();
     assert!(res.cleanup_deferred);
@@ -1379,11 +1404,19 @@ fn finalize_cleanup_warning_is_rendered_not_claimed_removed() {
     // Make `git branch -D` fail: the branch stays checked out in a scratch worktree.
     let scratch_dir = TempDir::new().unwrap();
     let scratch = scratch_dir.path().join("scratch-wt");
-    let wt = PathBuf::from(&build.worktree_path);
+    let wt = PathBuf::from(build.worktree_path.as_deref().unwrap());
     run_git(&wt, &["checkout", "--detach"]);
+    assert!(d.merge_approve("feat", None, false).is_err());
+    run_git(&wt, &["checkout", build.branch.as_deref().unwrap()]);
     run_git(
         &root,
-        &["worktree", "add", scratch.to_str().unwrap(), &build.branch],
+        &[
+            "worktree",
+            "add",
+            "--force",
+            scratch.to_str().unwrap(),
+            build.branch.as_deref().unwrap(),
+        ],
     );
 
     d.merge_approve("feat", None, false).unwrap();
@@ -1513,7 +1546,13 @@ fn finalize_is_fenced_by_supervisor_ownership() {
         let (_tmp, root) = repo_with_build("feat");
         let d = svc(&root, "director", None);
         commit_and_verify(&d, "feat");
-        let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+        let wt = PathBuf::from(
+            d.build_show(Some("feat"))
+                .unwrap()
+                .build
+                .worktree_path
+                .unwrap(),
+        );
         // Commit through the CLI with a crash right after the commit: the journal is pending.
         merge_with_hooks(&root, "feat", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
         insert_supervisor_lease(&root, "sup-A");
@@ -1648,8 +1687,11 @@ fn forge_build_with_pr(extra: &[&str]) -> (TempDir, PathBuf, PathBuf, PathBuf, S
     d.build_start(&t.id, Some("feat"), None).unwrap();
     commit_and_verify(&d, "feat");
     let build = d.build_show(Some("feat")).unwrap().build;
-    let head = run_git(Path::new(&build.worktree_path), &["rev-parse", "HEAD"]);
-    seed_pr(&state, 42, &build.branch, &head);
+    let head = run_git(
+        Path::new(build.worktree_path.as_deref().unwrap()),
+        &["rev-parse", "HEAD"],
+    );
+    seed_pr(&state, 42, build.branch.as_deref().unwrap(), &head);
     d.build_update_detailed(
         Some("feat"),
         None,
@@ -1683,7 +1725,13 @@ fn approve_opts(
 fn merge_approve_via_pr_merge_finalizes() {
     let (_tmp, root, _state, trace, head) = forge_build_with_pr(&[]);
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     let main_before = run_git(&root, &["rev-parse", "main"]);
 
     let res = d
@@ -1750,7 +1798,7 @@ fn merge_approve_sha_mismatch_fails_cleanly() {
     let b = board(&root);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
     assert_ne!(build.status, "merged");
-    assert!(Path::new(&build.worktree_path).exists());
+    assert!(Path::new(build.worktree_path.as_deref().unwrap()).exists());
     assert!(b.get_active_lease("merge:main").unwrap().is_none());
 
     seed_pr(&state, 42, "ab/feat", &head);
@@ -1820,6 +1868,16 @@ fn merge_approve_local_fallback_and_no_pr_child() {
 fn merge_complete_confirms_via_pr_get_or_force() {
     let (_tmp, root, state, _trace, _head) = forge_build_with_pr(&[]);
     let d = svc(&root, "director", None);
+    assert!(
+        board(&root)
+            .acquire_lease("merge:main", "other", 60)
+            .unwrap()
+    );
+    let busy = d.merge_complete("feat", false).unwrap_err();
+    assert!(format!("{busy:#}").contains("merge lock"));
+    board(&root)
+        .release_lease("merge:main", Some("other"))
+        .unwrap();
     let err = d.merge_complete("feat", false).unwrap_err();
     assert!(
         format!("{err:#}").contains("PR #42 is `open`, not merged"),
@@ -1883,7 +1941,8 @@ fn finalization_resumes_after_crash_between_effects() {
                 .get_build_by_slug("child")
                 .unwrap()
                 .unwrap()
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let out = ab_cmd(&root)
             .args(["merge", "complete", "child", "--force"])
@@ -2081,6 +2140,14 @@ fn forge_supervised_config(root: &Path, extra: &[&str]) -> PathBuf {
     events
 }
 
+fn mark_queued_pr_merged(state: &Path) {
+    let mut data: Value = serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+    data["prs"]["42"]["merged"] = json!(true);
+    data["prs"]["42"]["state"] = json!("merged");
+    data["prs"]["42"]["merge_commit_sha"] = json!("f00df00df00d");
+    fs::write(state, data.to_string()).unwrap();
+}
+
 fn pr_merged_event(slug_branch: &str, sha: &str) -> Value {
     json!({"notify": "event.pr_merged", "params": {
         "branch": slug_branch, "target_branch": "main", "pr_number": 42,
@@ -2098,7 +2165,8 @@ fn event_pr_merged_auto_finalizes_idempotently() {
             .build_show(Some("feat"))
             .unwrap()
             .build
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let sup = RunningSupervisor::start(&root);
     append_jsonl(&events, &pr_merged_event("ab/feat", "abcabcabcabc"));
@@ -2149,7 +2217,7 @@ fn event_pr_merged_auto_finalizes_idempotently() {
 /// F7.
 #[test]
 fn merge_approve_queued_then_event_pr_merged_finalizes() {
-    let (_tmp, root, _state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
+    let (_tmp, root, state, _trace, _head) = forge_build_with_pr(&["--merge-mode", "queued"]);
     let res = svc(&root, "director", None)
         .merge_approve_with("feat", &approve_opts(None, true, false))
         .unwrap();
@@ -2165,6 +2233,7 @@ fn merge_approve_queued_then_event_pr_merged_finalizes() {
             .is_none()
     );
 
+    mark_queued_pr_merged(&state);
     let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
     let _sup = RunningSupervisor::start(&root);
     append_jsonl(&events, &pr_merged_event("ab/feat", "f00df00df00d"));
@@ -2213,7 +2282,7 @@ fn merge_approve_unknown_or_missing_status_fails_closed() {
         let (_tmp, root, _state, trace, _head) = forge_build_with_pr(&["--merge-mode", mode]);
         let d = svc(&root, "director", None);
         let before = d.build_show(Some("feat")).unwrap().build;
-        let wt = PathBuf::from(&before.worktree_path);
+        let wt = PathBuf::from(before.worktree_path.as_deref().unwrap());
         let err = d
             .merge_approve_with("feat", &approve_opts(None, false, false))
             .unwrap_err();
@@ -2233,7 +2302,11 @@ fn merge_approve_unknown_or_missing_status_fails_closed() {
         );
         assert!(wt.exists(), "{mode}: worktree preserved");
         assert!(
-            !run_git(&root, &["branch", "--list", &build.branch]).is_empty(),
+            !run_git(
+                &root,
+                &["branch", "--list", build.branch.as_deref().unwrap()]
+            )
+            .is_empty(),
             "{mode}: branch preserved"
         );
         let tid = build.ticket_id.clone().unwrap();
@@ -2264,7 +2337,7 @@ fn queued_approval_context_survives_restart_into_journal() {
                 &feat.id,
                 &head,
                 &run_git(
-                    Path::new(&feat.worktree_path),
+                    Path::new(feat.worktree_path.as_deref().unwrap()),
                     &["rev-parse", "HEAD^{tree}"],
                 ),
             )
@@ -2272,9 +2345,9 @@ fn queued_approval_context_survives_restart_into_journal() {
             .expect("verified receipt")
             .id;
         let tc = d
-            .ticket_create("Child", "Body", "ready", Some(&feat.branch))
+            .ticket_create("Child", "Body", "ready", feat.branch.as_deref())
             .unwrap();
-        d.build_start(&tc.id, Some("kid"), Some(&feat.branch))
+        d.build_start(&tc.id, Some("kid"), feat.branch.as_deref())
             .unwrap();
 
         let opts = autobuild::service::MergeApproveOptions {
@@ -2288,6 +2361,7 @@ fn queued_approval_context_survives_restart_into_journal() {
         drop(d);
 
         // "Restart": everything below opens fresh services / a fresh Supervisor.
+        mark_queued_pr_merged(&state);
         if via_event {
             let events = forge_supervised_config(&root, &["--merge-mode", "queued"]);
             let _sup = RunningSupervisor::start(&root);
@@ -2296,12 +2370,6 @@ fn queued_approval_context_survives_restart_into_journal() {
                 journal_opt(&root, "feat").is_some_and(|j| j.is_complete())
             }));
         } else {
-            let mut data: Value =
-                serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
-            data["prs"]["42"]["merged"] = json!(true);
-            data["prs"]["42"]["state"] = json!("merged");
-            data["prs"]["42"]["merge_commit_sha"] = json!("f00df00df00d");
-            fs::write(&state, data.to_string()).unwrap();
             let out = svc(&root, "director", None)
                 .merge_complete("feat", false)
                 .unwrap();
@@ -2727,7 +2795,17 @@ fn pr_review_wakes_lead_suppresses_bots_and_neutralizes_mentions() {
         wakes_from(&root, "lead:feat", "please rename") + wakes_from(&root, "lead:feat", "mallory"),
     );
     assert_eq!(wakes_from(&root, "lead:feat", "please rename"), 1);
-    assert!(board(&root).forge_event_seen("review:42:r4").unwrap());
+    assert!(
+        board(&root)
+            .forge_event_seen(
+                &board(&root)
+                    .single_change(&board(&root).get_build_by_slug("feat").unwrap().unwrap().id)
+                    .unwrap()
+                    .id,
+                "review:42:r4"
+            )
+            .unwrap()
+    );
     assert_eq!(count_msgs(&root, "feat", "bot noise"), 0, "bots suppressed");
     assert_eq!(count_msgs(&root, "feat", "please rename"), 1, "dedupe");
     assert_eq!(wakes_from(&root, "director", "mallory"), 0);
@@ -2958,7 +3036,8 @@ fn forge_routing_and_finalizer_respect_supervisor_ownership() {
             .build_show(Some("feat"))
             .unwrap()
             .build
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let log = root.join("sup-f23.log");
     {
@@ -3469,7 +3548,13 @@ fn event_pr_merged_terminates_active_turn_before_cleanup() {
     let side = TempDir::new().unwrap();
     add_coder_runner(&root, &heartbeat_runner(side.path()));
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     d.spawn_specialist("coder", "work", None, Some("feat"), false)
         .unwrap();
     let _sup = RunningSupervisor::start(&root);
@@ -3543,7 +3628,13 @@ fn cli_finalize_defers_cleanup_while_turn_active_and_supervisor_completes() {
     );
     add_coder_runner(&root, &heartbeat_runner(side.path()));
     let d = svc(&root, "director", None);
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     d.spawn_specialist("coder", "work", None, Some("feat"), false)
         .unwrap();
     let _sup = RunningSupervisor::start(&root);
@@ -3634,7 +3725,8 @@ fn cleanup_gate_fails_closed_for_held_and_unowned_turns() {
                 .build_show(Some("feat"))
                 .unwrap()
                 .build
-                .worktree_path,
+                .worktree_path
+                .unwrap(),
         );
         let _sup = RunningSupervisor::start(&root);
         assert!(wait_until(Duration::from_secs(20), || !traced_requests(
@@ -3803,7 +3895,8 @@ fn launch_vs_finalize_serialization() {
             .get_build_by_slug("feat")
             .unwrap()
             .unwrap()
-            .worktree_path,
+            .worktree_path
+            .unwrap(),
     );
     let mut b = board(&root2);
     let build = b.get_build_by_slug("feat").unwrap().unwrap();
@@ -3950,7 +4043,13 @@ fn merge_approve_requeue_is_idempotent() {
     );
 
     // A new verified SHA re-arms.
-    let wt = PathBuf::from(&d.build_show(Some("feat")).unwrap().build.worktree_path);
+    let wt = PathBuf::from(
+        d.build_show(Some("feat"))
+            .unwrap()
+            .build
+            .worktree_path
+            .unwrap(),
+    );
     fs::write(wt.join("second.txt"), "second change\n").unwrap();
     run_git(&wt, &["add", "."]);
     run_git(&wt, &["commit", "-m", "second change"]);
@@ -4364,8 +4463,11 @@ fn merge_approve_pr_merge_timeout_says_may_have_landed_and_stays_recoverable() {
     assert_eq!(after.status, before.status);
     assert_eq!(after.stage, before.stage);
     assert!(journal_opt(&root, "feat").is_none());
-    assert!(Path::new(&after.worktree_path).exists());
-    run_git(&root, &["rev-parse", "--verify", &after.branch]);
+    assert!(Path::new(after.worktree_path.as_deref().unwrap()).exists());
+    run_git(
+        &root,
+        &["rev-parse", "--verify", after.branch.as_deref().unwrap()],
+    );
     let ticket_id = after.ticket_id.clone().unwrap();
     assert_ne!(b.get_ticket(&ticket_id).unwrap().unwrap().status, "done");
     assert!(b.get_active_lease("merge:main").unwrap().is_none());
@@ -4431,4 +4533,372 @@ fn merge_approve_pr_merge_succeeds_after_35s_under_default_bound() {
         "merged"
     );
     assert!(b.get_active_lease("merge:main").unwrap().is_none());
+}
+
+#[test]
+fn first_writer_update_migrates_and_checks_turn_and_build() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(root, "base_branch='main'\n[verify]\ncommands=['true']\n");
+    let path = board_db_path(root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(include_str!("fixtures/board_schema_pre_hooks.sql"))
+        .unwrap();
+    legacy
+        .execute_batch(
+            "INSERT INTO turn_runs(id,actor,build_id,runner,started_at)
+        VALUES('live','coder:seed','bld_seed','codex','a');
+        INSERT INTO specialist_jobs(id,build_id,role,prompt,write_access,status,created_at,turn_id)
+        VALUES('job','bld_seed','coder','link',1,'running','a','live');",
+        )
+        .unwrap();
+    drop(legacy);
+    let coder = svc(root, "coder:seed", Some("seed"));
+    let update = |slug| {
+        coder.build_update_detailed(
+            Some(slug),
+            None,
+            None,
+            None,
+            None,
+            Some(PrLinkArg::Set {
+                url: Some("https://github.com/o/r/pull/7".into()),
+                number: None,
+            }),
+        )
+    };
+    assert_eq!(update("seed").unwrap().pr_number, Some(7));
+    assert!(
+        update("another")
+            .unwrap_err()
+            .to_string()
+            .contains("own build")
+    );
+    let change = |turn: &str| {
+        ab_cmd(root)
+            .env("AB_ACTOR", "coder:seed")
+            .env("AB_BUILD", "seed")
+            .env("AB_TURN_ID", turn)
+            .args(["build", "update", "--pr", "https://github.com/o/r/pull/8"])
+            .output()
+            .unwrap()
+    };
+    let stale = change("stale");
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("own build"));
+    let valid = change("live");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+}
+
+#[test]
+fn finalize_ticket_refuses_rebound_tracker_or_superseded_attempt() {
+    use autobuild::finalize::{CliGate, FinalizeEnv, run_finalization};
+    for rebound in [true, false] {
+        let (_tmp, root, _) = external_ticket_build_after_commit();
+        insert_supervisor_lease(&root, "sup-A");
+        let mut b = board(&root);
+        let mut cfg = autobuild::config::Config::load(&root).unwrap();
+        let expected = if rebound {
+            cfg.tickets.namespace = Some("other".into());
+            "different or unresolved tracker"
+        } else {
+            assert_eq!(b.conn().execute("UPDATE channels SET build_id=NULL WHERE build_id=(SELECT id FROM builds WHERE slug='ext')",[]).unwrap(),1);
+            "superseded ticket attempt"
+        };
+        let state = root.join("tickets.json");
+        let before = fs::read(&state).unwrap();
+        let gate = CliGate;
+        let ctx = supervisor_ctx("sup-A", &gate, std::sync::Arc::new(|_| Ok(())));
+        run_finalization(
+            &mut b,
+            FinalizeEnv {
+                repo_root: &root,
+                config: &cfg,
+            },
+            "ext",
+            &ctx,
+        )
+        .unwrap();
+        let j = journal(&root, "ext");
+        assert_eq!(j.ticket_state, "pending");
+        assert!(
+            j.last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected),
+            "{:?}",
+            j.last_error
+        );
+        assert_eq!(before, fs::read(state).unwrap());
+    }
+}
+
+#[test]
+fn stopped_cleanup_listing_leaves_worktree_for_retry() -> anyhow::Result<()> {
+    use autobuild::board::finalize::FinalizeStep;
+    use autobuild::finalize::{
+        CliGate, FinalizeCtx, FinalizeEnv, FinalizePoint, RunStatus, run_finalization,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (_tmp, root) = repo_with_build("feat");
+    let d = svc(&root, "director", None);
+    commit_and_verify(&d, "feat");
+    merge_with_hooks(&root, "feat", Some(crash_at(FinalizePoint::AfterCommit))).unwrap_err();
+    let mut b = board(&root);
+    let wt = PathBuf::from(b.get_build_by_slug("feat")?.unwrap().worktree_path.unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut ctx = FinalizeCtx::cli(&CliGate);
+    ctx.stop = Some(stop.clone());
+    ctx.hooks = Some(Arc::new(move |point| {
+        if *point == FinalizePoint::BeforeDestructiveGit(FinalizeStep::Cleanup) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    let config = autobuild::config::Config::load(&root)?;
+    let out = run_finalization(
+        &mut b,
+        FinalizeEnv {
+            repo_root: &root,
+            config: &config,
+        },
+        "feat",
+        &ctx,
+    )?;
+    assert_eq!(out.status, RunStatus::Interrupted);
+    assert_eq!(journal(&root, "feat").cleanup_state, "pending");
+    assert!(wt.exists());
+    d.merge_complete("feat", true)?;
+    assert!(!wt.exists());
+    assert!(journal(&root, "feat").is_complete());
+    Ok(())
+}
+
+#[test]
+fn pending_change_blocks_writer_admission_launch_and_finalization() -> anyhow::Result<()> {
+    use autobuild::board::{finalize::FinalizeCommit, lifecycle::LaunchRefusal};
+    let (_tmp, root) = repo_with_build("feat");
+    let mut b = board(&root);
+    let id = b.get_build_by_slug("feat")?.unwrap().id;
+    // Simulate a stale queued launch racing a new reservation. Normal admission
+    // prevents this combination, but launch must independently refuse it.
+    let job = b.enqueue_specialist_job(&id, "coder", None, "work", true, false)?;
+    b.conn().execute("INSERT INTO change_intents(attempt,token,build_id,name,repository_id,branch,physical_path,request,phase)
+        VALUES('attempt','token',?,'extra','repo','branch','path','{}','reserved')",[&id])?;
+    assert_eq!(
+        launch_coder(&root, "feat", &job.id, "trn_pending"),
+        Err(LaunchRefusal::WriteLeaseBusy)
+    );
+    assert!(b.get_turn_run("trn_pending")?.is_none());
+    assert!(
+        b.enqueue_specialist_job(&id, "coder", None, "more", true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("pending worktree")
+    );
+    b.enqueue_specialist_job(&id, "tester", None, "inspect", false, false)?;
+    let commit = FinalizeCommit::local_merge(&id, "director", "sha");
+    assert!(
+        b.commit_build_finalization(None, &commit)
+            .unwrap_err()
+            .to_string()
+            .contains("pending worktree")
+    );
+    assert!(b.get_build_finalization(&id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn extending_automatic_build_preserves_ticket_and_sibling_across_forge_landings()
+-> anyhow::Result<()> {
+    use autobuild::{board::NewChange, context::CheckoutBinding};
+    for queued in [false, true] {
+        let (_tmp, root, state, trace, head) = forge_build_with_pr(if queued {
+            &["--merge-mode", "queued"]
+        } else {
+            &[]
+        });
+        let mut db = board(&root);
+        let b = db.get_build_by_slug("feat")?.unwrap();
+        let api = db.single_change(&b.id)?;
+        let sibling = root.join("web");
+        run_git(&root, &["worktree", "add", "-qb", "web", "web", "main"]);
+        let checkout = CheckoutBinding::new(&root)?;
+        db.add_change(
+            &b.id,
+            NewChange {
+                name: "web",
+                checkout: &checkout,
+                worktree_path: &sibling,
+                owns_worktree: false,
+                branch: "web",
+                target_branch: "main",
+                head_sha: None,
+                integration_change_id: None,
+            },
+        )?;
+        let user = svc(&root, "user", None);
+        assert!(user.merge_approve("feat", None, false).is_err());
+        let selected =
+            svc(&root, "user", None).select_landing(None, Some("feat"), Some(&api.name), None)?;
+        let result = selected.merge_approve("feat", None, false)?;
+        if queued {
+            assert_eq!(result.outcome, "queued");
+            assert!(user.build_complete("feat", "unresolved").is_err());
+            let mut data: Value = serde_json::from_str(&fs::read_to_string(&state)?)?;
+            data["prs"]["42"]["merged"] = json!(true);
+            data["prs"]["42"]["base_branch"] = json!("wrong");
+            fs::write(&state, data.to_string())?;
+            assert!(selected.merge_complete("feat", false).is_err());
+            assert_eq!(
+                db.get_change(&b.id, &api.name)?.unwrap().landing_state,
+                "queued"
+            );
+            data["prs"]["42"]["base_branch"] = json!("main");
+            fs::write(&state, data.to_string())?;
+            selected.merge_complete("feat", false)?;
+        }
+        assert_eq!(
+            selected.merge_approve("feat", None, false)?.outcome,
+            "already_merged"
+        );
+        let calls = traced_requests(&trace, "pr.merge");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["params"]["expected_base_branch"], "main");
+        assert_eq!(calls[0]["params"]["expected_head_branch"], api.branch);
+        assert_eq!(
+            db.get_change(&b.id, &api.name)?.unwrap().merge_approved_sha,
+            Some(head)
+        );
+        assert_eq!(
+            db.get_change(&b.id, "web")?.unwrap().landing_state,
+            "active"
+        );
+        assert!(Path::new(&api.worktree_path).exists() && sibling.exists());
+        let ticket = b.ticket_id.unwrap();
+        assert_ne!(db.get_ticket(&ticket)?.unwrap().status, "done");
+        assert!(db.get_active_lease(&format!("ticket:{ticket}"))?.is_some());
+        assert!(db.list_incomplete_finalizations(false)?.is_empty());
+        svc(&root, "user", None)
+            .select_landing(None, Some("feat"), Some("web"), None)?
+            .merge_complete("feat", true)?;
+        let result = user.build_complete("feat", "Joint acceptance")?;
+        assert_eq!(result.landed.len(), 2);
+        assert!(!result.effects_pending && sibling.exists());
+        assert!(!Path::new(&api.worktree_path).exists());
+        assert_eq!(db.get_ticket(&ticket)?.unwrap().status, "done");
+        selected.merge_complete("feat", false)?;
+        selected.merge_approve("feat", None, false)?;
+        assert_eq!(traced_requests(&trace, "pr.merge").len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_child_invalidates_only_its_bound_parent_change() -> anyhow::Result<()> {
+    use autobuild::{board::NewChange, context::CheckoutBinding};
+    let (_tmp, root) = parent_child_repo();
+    let mut db = board(&root);
+    let parent = db.get_build_by_slug("parent")?.unwrap();
+    let api = db.single_change(&parent.id)?;
+    let web = root.join(".autobuild/web");
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "integration-web",
+            ".autobuild/web",
+            "main",
+        ],
+    );
+    let checkout = CheckoutBinding::new(&root)?;
+    db.add_change(
+        &parent.id,
+        NewChange {
+            name: "web",
+            checkout: &checkout,
+            worktree_path: &web,
+            owns_worktree: false,
+            branch: "integration-web",
+            target_branch: "main",
+            head_sha: None,
+            integration_change_id: None,
+        },
+    )?;
+    let user = svc(&root, "user", None);
+    let verify = |name| user.verify_selected(Some("parent"), None, Some(name), None);
+    verify(&api.name)?;
+    let sibling = verify("web")?.receipt.id;
+    let select =
+        |name| svc(&root, "user", None).select_landing(None, Some("parent"), Some(name), None);
+    let err = select(&api.name)?
+        .merge_approve("parent", None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("active child"), "{err}");
+    let tic = user.ticket_create("Other consumer", "Body", "ready", Some("integration-web"))?;
+    user.build_start(&tic.id, Some("other"), Some("integration-web"))?;
+    let direct = user.ticket_create("Direct", "Body", "ready", Some("main"))?;
+    user.build_start(&direct.id, Some("direct"), Some("main"))?;
+    let err = select("web")?
+        .merge_approve("parent", None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("other") && !err.contains("direct") && !err.contains("child,"),
+        "{err}"
+    );
+    let before = wake_count(&root, "lead:parent");
+    let outcome = user.merge_approve("child", None, false)?;
+    assert!(outcome.parent_verify_invalidated);
+    assert_eq!(outcome.parent_build_slug.as_deref(), Some("parent"));
+    assert_eq!(
+        db.get_change(&parent.id, &api.name)?
+            .unwrap()
+            .verify_receipt_id,
+        None
+    );
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().verify_receipt_id,
+        Some(sibling)
+    );
+    user.merge_approve("child", None, false)?;
+    assert_eq!(wake_count(&root, "lead:parent"), before + 1);
+    verify(&api.name)?;
+    select(&api.name)?.merge_approve("parent", None, false)?;
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    Ok(())
+}
+
+#[test]
+fn approval_refuses_an_already_merged_different_or_unknown_head() {
+    let (_tmp, root, state, _, _) = forge_build_with_pr(&[]);
+    let mut data: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+    let d = svc(&root, "director", None);
+    for head in ["different", ""] {
+        data["prs"]["42"]["merged"] = json!(true);
+        data["prs"]["42"]["state"] = json!("merged");
+        data["prs"]["42"]["head_sha"] = json!(head);
+        data["prs"]["42"]["merge_commit_sha"] = json!("other-landing");
+        fs::write(&state, data.to_string()).unwrap();
+        let err = d
+            .merge_approve_with("feat", &approve_opts(None, false, false))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("approved head"), "{err:#}");
+        assert!(journal_opt(&root, "feat").is_none());
+    }
 }

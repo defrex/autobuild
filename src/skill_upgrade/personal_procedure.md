@@ -43,3 +43,7 @@ For each conflicted `ab-<role>/<file>`:
 
 - Never hand-edit or delete records under `.autobuild/skills-upgrade/`; they are the evidence `--check` validates your resolutions against.
 - Back up `.autobuild/autobuild.toml`, `.autobuild/local.toml`, `{{SKILLS_DIR}}` and `.autobuild/skills-upgrade/` before deleting `.autobuild/`: Git cannot restore them.
+
+## Optional checkout role conversion
+
+Only when requested, run `ab skills upgrade --migrate-roles --plan` separately. Check equivalence before dropping `--plan`. Apply in the ignored personal setup. Retry after interruption or restore with `ab skills upgrade --rollback-roles`. Restart after applying or restoring.

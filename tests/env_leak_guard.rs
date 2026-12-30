@@ -279,6 +279,18 @@ fn opt_in_scratch(live: &LiveFixture) -> (TempDir, Vec<(OsString, OsString)>) {
         vec!["init", "--shared"],
         vec!["msg", "post", "general", "hi"],
     ] {
+        if args[0] == "msg" {
+            // The explicit roster provisions its default instances on first sync.
+            let mut board =
+                autobuild::board::Board::open(&scratch_root.join(".autobuild/board.db")).unwrap();
+            board
+                .sync_instances(
+                    &autobuild::config::Config::load(&scratch_root).unwrap(),
+                    &scratch_root,
+                )
+                .unwrap();
+            support::managed_turn(&scratch_root, "planner", "x", "trn_x");
+        }
         let mut cmd = support::leaky_ab_command(&bin, &scratch_root, &env);
         cmd.args(&args);
         let context = format!("opt-in ab {}", args.join(" "));
@@ -487,6 +499,12 @@ fn legitimate_turn_cwds_write_to_live_board() {
     // Separate fixture and no unchanged-snapshot assertion: these writes are intentional.
     let live = LiveFixture::new();
     let env = support::turn_env(&live.root, FIXTURE_SLUG);
+    support::managed_turn(
+        &live.root,
+        "planner",
+        FIXTURE_SLUG,
+        &format!("trn_{FIXTURE_SLUG}"),
+    );
     let worktree_sub = live.worktree.join("nested/dir");
     fs::create_dir_all(&worktree_sub).unwrap();
     let links = TempDir::new().unwrap();

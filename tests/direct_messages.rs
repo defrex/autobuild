@@ -103,6 +103,10 @@ fn dm_open_is_user_only_and_accepts_only_dm_able_peers() {
     ] {
         let e = err_text(user.dm_open(peer));
         assert!(e.contains("cannot open a DM"), "{peer}: {e}");
+        assert!(
+            e.ends_with("valid peers: director, feedback, lead:live"),
+            "{e}"
+        );
     }
     assert!(board(&root).get_channel("dm-quiet").unwrap().is_none());
 }
@@ -630,4 +634,28 @@ fn an_interrupted_dm_turn_resumes_with_the_dm_delta_once() {
     assert!(!prompt.contains("first dm"), "already delivered:\n{prompt}");
     signal.trigger(CancelReason::Shutdown);
     handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn agent_history_keeps_default_routing_and_filters_private_channels() -> anyhow::Result<()> {
+    let (_repo, root) = setup("sh:cat >/dev/null", "");
+    let user = svc(&root, "user");
+    let mut b = user.open_board()?;
+    let named = b.create_reactive_instance("feedback", "audit", &root)?;
+    let default = user.dm_open("feedback")?;
+    let other = user.dm_open(&named)?;
+    assert_ne!(default.id, other.id);
+    user.msg_post(&default.id, "private text", None, &[])?;
+    let turn = b.start_turn_run(None, "feedback", None, "sh:true", None, None)?;
+    b.conn().execute(
+        "UPDATE wakes SET claimed_by_turn_id=? WHERE channel_id=?",
+        [&turn.id, &default.id],
+    )?;
+    let mut a = b.agents(true, Some("feedback"))?.pop().unwrap();
+    b.agent_history(&mut a, "user")?;
+    assert_eq!(a["recent_turns"][0]["channel"], default.id);
+    assert!(!a.to_string().contains("private text"));
+    b.agent_history(&mut a, &named)?;
+    assert!(a["recent_turns"][0]["channel"].is_null());
+    Ok(())
 }

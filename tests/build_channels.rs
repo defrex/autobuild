@@ -358,3 +358,51 @@ fn a_custom_channel_named_like_a_build_is_reported_by_sync_and_doctor() {
         "[channels.feedback] has the same name as build `feedback`'s channel"
     );
 }
+
+#[test]
+fn retry_reuses_history_and_pin_but_gets_a_new_lead() {
+    let (_tmp, root, svc) = repo("");
+    let t = svc.ticket_create("First", "spec", "ready", None).unwrap();
+    let first = svc.build_start(&t.id, None, None).unwrap();
+    svc.msg_post(&first.slug, "preserve me", None, &[]).unwrap();
+    board(&root)
+        .set_pinned_summary(&first.slug, "old pin")
+        .unwrap();
+    board(&root)
+        .conn()
+        .execute("DELETE FROM leases WHERE resource LIKE 'ticket:%'", [])
+        .unwrap();
+    assert!(svc.build_start(&t.id, None, None).is_err());
+    svc.build_abort(&first.slug, None).unwrap();
+    svc.ticket_update(&t.id, Some("New title"), None, None, None)
+        .unwrap();
+    let (ok, out, err) = ab(&root, &["build", "start", &t.id, "--json"]);
+    assert!(ok, "{err}");
+    let retry: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(retry["channel_id"], first.slug);
+    let second = board(&root)
+        .get_build_by_slug(retry["slug"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.slug, second.slug);
+    let b = board(&root);
+    assert_eq!(
+        b.build_channel(&first).unwrap(),
+        b.build_channel(&second).unwrap()
+    );
+    assert_eq!(
+        b.build_for_channel(&first.slug).unwrap().unwrap().id,
+        second.id
+    );
+    assert_eq!(
+        b.get_channel(&first.slug)
+            .unwrap()
+            .unwrap()
+            .pinned_summary
+            .as_deref(),
+        Some("old pin")
+    );
+    assert!(has_body(&svc, &second.slug, "preserve me"));
+    assert!(lead_wakes(&root, &first.slug).is_empty());
+    assert!(!lead_wakes(&root, &second.slug).is_empty());
+}

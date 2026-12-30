@@ -1,7 +1,6 @@
 //! `board_settings`: install-level key/value preferences (docs/design/board.md §2).
 //!
-//! The only key today is [`DISPLAY_TIMEZONE_KEY`]. A `detected` value is seeded on boot and never
-//! overwrites; a `set` value records the actor who chose it.
+//! The display timezone records its source. Board identity is bound during admission.
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -127,6 +126,42 @@ impl Board {
     }
 }
 
+pub(crate) fn read_identity(conn: &Connection) -> Result<Option<crate::context::Identity>> {
+    if !settings_table_exists(conn)? {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM board_settings WHERE key='board_identity'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+impl Board {
+    pub(crate) fn bind(
+        &mut self,
+        old: Option<&crate::context::Identity>,
+        next: &crate::context::Identity,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        anyhow::ensure!(
+            read_identity(&tx)?.as_ref() == old,
+            "Board identity changed during startup"
+        );
+        if old != Some(next) {
+            tx.execute(
+                "INSERT OR REPLACE INTO board_settings (key,value,source,updated_at)
+                 VALUES ('board_identity',?1,'detected',?2)",
+                params![serde_json::to_string(next)?, now_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono_tz::Tz;
@@ -138,6 +173,40 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
         (dir, board)
+    }
+
+    #[test]
+    fn bind_waits_for_writer_and_bound_open_waits_for_exclusive_lock() {
+        use std::{thread, time::Duration};
+        let tmp = TempDir::new().unwrap();
+        let mut id = crate::context::RuntimeContext::legacy(tmp.path())
+            .unwrap()
+            .identity;
+        id.id = uuid::Uuid::new_v4().to_string();
+        let mut board = Board::open_and_init(&id.db()).unwrap();
+        let writer = Connection::open(id.db()).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = |conn: Connection| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(75));
+                conn.execute_batch("COMMIT").unwrap();
+            })
+        };
+        let handle = release(writer);
+        board.bind(None, &id).unwrap();
+        handle.join().unwrap();
+        drop(board);
+
+        // Rollback journal mode lets an exclusive transaction block the
+        // very first schema read, before WAL configuration.
+        let writer = Connection::open(id.db()).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+        let handle = release(writer);
+        let bound = Board::open_bound(&id).unwrap();
+        handle.join().unwrap();
+        assert_eq!(read_identity(bound.conn()).unwrap(), Some(id));
     }
 
     #[test]
@@ -246,7 +315,10 @@ mod tests {
             added,
             vec![
                 ("index", "sqlite_autoindex_board_settings_1"),
-                ("table", "board_settings")
+                ("table", "board_settings"),
+                ("trigger", "guard_board_settings_DELETE"),
+                ("trigger", "guard_board_settings_INSERT"),
+                ("trigger", "guard_board_settings_UPDATE")
             ]
         );
         assert!(before.iter().all(|row| after.contains(row)));

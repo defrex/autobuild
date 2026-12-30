@@ -9,6 +9,7 @@
 //! Recovery = run the executor on every incomplete row (Supervisor startup, the finalizer
 //! thread, and any CLI or event retry).
 
+pub(crate) mod terminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +20,10 @@ use uuid::Uuid;
 
 use crate::board::finalize::{
     ApprovalContext, BuildFinalization, ClaimOutcome, CommitOutcome, FinalizeClaim, FinalizeCommit,
-    FinalizeSource, FinalizeStep, NOTICES_DEFERRED_POSTED, STEP_DONE, STEP_PENDING, ShaKind,
-    StepPost, StepTx, TicketFailure, TicketFailureOutcome, append_last_error_tx, cas_step_tx,
-    complete_if_settled_tx, get_finalization_tx, post_all_tx, record_cleanup_done_tx,
-    record_ticket_failure_tx, run_intake_step_tx,
+    FinalizeSource, FinalizeStep, NOTICES_DEFERRED_POSTED, STEP_DONE, STEP_NOT_APPLICABLE,
+    STEP_PENDING, ShaKind, StepPost, StepTx, TicketFailure, TicketFailureOutcome,
+    append_last_error_tx, cas_step_tx, complete_if_settled_tx, get_finalization_tx, post_all_tx,
+    record_cleanup_done_tx, record_ticket_failure_tx, run_intake_step_tx,
 };
 use crate::board::forge::Guarded;
 use crate::board::queries::channel_for_build_conn;
@@ -335,11 +336,11 @@ impl FinalizeShas {
     }
 
     /// An observed merged PR (`event.pr_merged` / `pr.get`): merge commit, else PR head, else
-    /// the build's last known head (A5).
+    /// unknown. Never infer authorization from a cached Build head.
     pub fn from_pr_fields(
         merge_commit_sha: Option<&str>,
         pr_head_sha: Option<&str>,
-        build_head: Option<&str>,
+        _build_head: Option<&str>,
     ) -> Self {
         let nonempty = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(sha) = nonempty(merge_commit_sha) {
@@ -357,17 +358,17 @@ impl FinalizeShas {
             };
         }
         Self {
-            merged_sha: nonempty(build_head),
+            merged_sha: None,
             sha_kind: ShaKind::BuildHeadFallback,
-            approved_sha: nonempty(build_head),
+            approved_sha: None,
         }
     }
 
-    pub fn from_pr(pr: &ab_forge_protocol::WirePullRequest, build_head: Option<&str>) -> Self {
+    pub fn from_pr(pr: &ab_forge_protocol::WirePullRequest, _build_head: Option<&str>) -> Self {
         Self::from_pr_fields(
             pr.merge_commit_sha.as_deref(),
             Some(pr.head_sha.as_str()),
-            build_head,
+            None,
         )
     }
 }
@@ -400,12 +401,34 @@ pub fn finalize_merged_build(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
+    finalize_change(
+        board,
+        env,
+        slug,
+        &board.single_change(&build.id)?,
+        req,
+        ctx,
+        None,
+    )
+}
+pub(crate) fn finalize_change(
+    board: &mut Board,
+    env: FinalizeEnv<'_>,
+    slug: &str,
+    change: &crate::board::Change,
+    req: &FinalizeRequest,
+    ctx: &FinalizeCtx<'_>,
+    target_lease: Option<crate::board::changes::LandingLease>,
+) -> Result<Guarded<FinalizeOutcome>> {
+    change.check_root(env.repo_root)?;
     fire(ctx.hooks.as_ref(), FinalizePoint::BeforeCommit)?;
-    let commit = finalize_commit_for(env, &build.id, req);
-    let outcome = match board.commit_build_finalization(ctx.guard(), &commit)? {
+    let commit = finalize_commit_for(env, &change.build_id, req);
+    let outcome = match board.commit_change(ctx.guard(), &commit, Some(change))? {
         Guarded::Fenced => return Ok(Guarded::Fenced),
         Guarded::Done(o) => o,
     };
+    // Remote refresh and parent sync acquire their own target lease.
+    drop(target_lease);
     finish_after_commit(board, env, slug, ctx, outcome)
 }
 
@@ -440,6 +463,11 @@ fn finish_after_commit(
     outcome: CommitOutcome,
 ) -> Result<Guarded<FinalizeOutcome>> {
     match outcome {
+        CommitOutcome::Committed { build, journal, .. } if journal.is_complete() => {
+            let mut out = base_outcome(build, Some(journal));
+            out.committed = true;
+            Ok(Guarded::Done(out))
+        }
         CommitOutcome::Committed { .. } => {
             fire(ctx.hooks.as_ref(), FinalizePoint::AfterCommit)?;
             let mut out = run_finalization(board, env, slug, ctx)?;
@@ -457,7 +485,10 @@ fn finish_after_commit(
     }
 }
 
-fn already_finalized_outcome(build: Build, journal: Option<BuildFinalization>) -> FinalizeOutcome {
+pub(crate) fn already_finalized_outcome(
+    build: Build,
+    journal: Option<BuildFinalization>,
+) -> FinalizeOutcome {
     let mut out = base_outcome(build, journal);
     out.already_finalized = true;
     out
@@ -479,7 +510,10 @@ fn base_outcome(build: Build, journal: Option<BuildFinalization>) -> FinalizeOut
         } else {
             RunStatus::Pending
         },
-        cleanup: journal.as_ref().map(cleanup_report_from_journal),
+        cleanup: journal
+            .as_ref()
+            .filter(|j| j.cleanup_state != STEP_NOT_APPLICABLE)
+            .map(cleanup_report_from_journal),
         ticket: journal.as_ref().map(|j| j.ticket_state.clone()),
         parent_build_slug: parent.as_ref().map(|p| p.slug.clone()),
         parent_verify_invalidated: parent.as_ref().is_some_and(|p| p.verify_invalidated),
@@ -548,6 +582,7 @@ pub fn run_finalization(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
+    board.single_change(&build.id)?.check_root(env.repo_root)?;
     let journal = board.get_build_finalization(&build.id)?;
     let Some(journal) = journal else {
         return Ok(already_finalized_outcome(build, None));
@@ -679,6 +714,7 @@ impl Run<'_, '_> {
 
     fn step_cleanup(&mut self) -> Result<StepResult> {
         let build_id = self.build.id.clone();
+        let change = self.board.single_change(&build_id)?;
         let gate = self
             .ctx
             .cleaner
@@ -686,6 +722,24 @@ impl Run<'_, '_> {
         if let Gate::Deferred { turns, reason } = gate {
             return self.defer_cleanup(&turns, reason);
         }
+        if !change.owns_worktree {
+            let r = self.guarded(|tx, now| {
+                record_cleanup_done_tx(tx, &build_id, "external")?;
+                complete_if_settled_tx(tx, &build_id, now)
+            })?;
+            return Ok(match r {
+                Ok(_) => StepResult::Advanced,
+                Err(s) => StepResult::Stop(s),
+            });
+        }
+        let Some(_lock) = terminal::cleanup_lock(
+            self.board,
+            &change,
+            Some((self.env.repo_root, &self.build.slug)),
+        )?
+        else {
+            return self.defer_cleanup(&[], "worktree writer lock held".into());
+        };
         fire(
             self.ctx.hooks.as_ref(),
             FinalizePoint::BeforeDestructiveGit(FinalizeStep::Cleanup),
@@ -703,19 +757,26 @@ impl Run<'_, '_> {
             let reason = deferred_reason(&open);
             return self.defer_cleanup(&open, reason);
         }
-        let wt = PathBuf::from(&self.build.worktree_path);
+        let wt = PathBuf::from(&change.worktree_path);
         let stop = self.ctx.stop.clone();
         let opts = git::BoundedGit::new(CLEANUP_GIT_TIMEOUT).with_stop(stop.as_deref());
         let mut errors = Vec::new();
         // Both operations are idempotent (missing targets are tolerated), so a stop leaves the
         // step pending and the next executor simply re-runs them.
         let repo_root = self.env.repo_root;
-        let branch = self.build.branch.clone();
+        let branch = change.branch.clone();
+        let check = terminal::check_removal(self.board, &change, repo_root, opts);
+        if self.ctx.stopped() || check.as_ref().is_err_and(git::is_git_stopped) {
+            return Ok(StepResult::Stop(RunStatus::Interrupted));
+        }
         let ops: [&dyn Fn() -> Result<()>; 2] = [
             &|| git::remove_worktree_bounded(repo_root, &wt, opts),
             &|| git::delete_branch_bounded(repo_root, &branch, opts),
         ];
-        for op in ops {
+        if let Err(err) = &check {
+            errors.push(format!("{err:#}, cleanup skipped"));
+        }
+        for op in ops.into_iter().filter(|_| check.is_ok()) {
             if self.ctx.stopped() {
                 return Ok(StepResult::Stop(RunStatus::Interrupted));
             }
@@ -748,7 +809,7 @@ impl Run<'_, '_> {
         let r = self.guarded(|tx, _| {
             tx.execute(
                 "UPDATE build_finalizations SET last_error = ?2
-                 WHERE build_id = ?1 AND last_error IS NOT ?2",
+                 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND last_error IS NOT ?2",
                 rusqlite::params![build_id, msg],
             )?;
             Ok(())
@@ -785,20 +846,30 @@ impl Run<'_, '_> {
             if self.ctx.stopped() {
                 return Ok(StepResult::Stop(RunStatus::Interrupted));
             }
-            let params = TicketUpdateParams {
-                id: tid.clone(),
-                status: Some("done".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            let stop = self.ctx.stop.clone();
-            let client =
-                TicketAdapterClient::for_config(self.env.repo_root, self.env.config).map(|c| {
-                    match stop {
+            let res = (|| -> Result<_> {
+                self.board.bind_tracker(&self.env.config.tickets, false)?;
+                let canonical = self.board.wire_id(&self.env.config.tickets, &tid)?;
+                let params = TicketUpdateParams {
+                    id: canonical.clone(),
+                    status: Some("done".to_string()),
+                    ..TicketUpdateParams::default()
+                };
+                let stop = self.ctx.stop.clone();
+                let client = TicketAdapterClient::for_config(self.env.repo_root, self.env.config)
+                    .map(|c| match stop {
                         Some(s) => c.with_stop(s),
                         None => c,
-                    }
-                });
-            let res = client.and_then(|c| c.update(&params));
+                    });
+                let client = client?;
+                let response = client.update_guarded(&params, || {
+                    self.board.check_current_attempt(&tid, &self.build.id)
+                })?;
+                anyhow::ensure!(
+                    response.value.ticket.id == canonical,
+                    "adapter returned another ticket"
+                );
+                Ok(response)
+            })();
             let build_id = self.build.id.clone();
             match res {
                 Ok(res) => {
@@ -844,7 +915,8 @@ impl Run<'_, '_> {
                     let sha = j.merged_sha.as_deref().map(short).unwrap_or("unknown");
                     let warning = format!(
                         "build `{}` merged into `{}` at `{sha}`, but transitioning external ticket `{tid}` to `done` failed: {err:#}",
-                        self.build.slug, self.build.target_branch
+                        self.build.slug,
+                        self.build.target_branch.as_deref().unwrap_or("—")
                     );
                     let error = format!("ticket: {err:#}");
                     let final_warning = format!("Warning: {warning}");
@@ -933,8 +1005,36 @@ impl Run<'_, '_> {
             .board
             .get_build_by_slug(&parent_id)?
             .with_context(|| format!("parent build not found: {parent_id}"))?;
+        let bound = crate::board::changes::by_id(
+            self.board.conn(),
+            j.parent_change_id
+                .as_deref()
+                .context("missing parent change")?,
+        )?;
+        anyhow::ensure!(bound.build_id == parent_id, "foreign parent");
+        let parent = bound.project(parent);
+        anyhow::ensure!(
+            Some(&bound.id) == j.parent_change_id.as_ref()
+                && bound.branch == j.target_branch
+                && Some(&bound.repository_id) == self.build.repository_id.as_ref(),
+            "parent change mismatch"
+        );
         let source = j.source_kind().unwrap_or(FinalizeSource::LocalMerge);
-        let plan = if source.is_remote() {
+        let mut fences = Vec::new();
+        if source.is_remote() && matches!(bound.landing_state.as_str(), "active" | "queued") {
+            let child = self.board.single_change(&build_id)?;
+            let holder = parent::parent_lease_holder(&self.claim.token);
+            let key = child.target_lease(self.board.conn())?;
+            let Some(lease) =
+                crate::board::changes::LandingLease::take(self.board, key, &holder, 300)?
+            else {
+                return Ok(StepResult::Pending);
+            };
+            fences.push(lease);
+        }
+        let plan = if source.is_remote()
+            && matches!(bound.landing_state.as_str(), "active" | "queued")
+        {
             match crate::finalize::parent::sync_parent(self, &parent, j)? {
                 parent::ParentSyncStep::Stop(s) => return Ok(StepResult::Stop(s)),
                 parent::ParentSyncStep::Retry { backoff_secs, note } => {
@@ -944,7 +1044,7 @@ impl Run<'_, '_> {
                         crate::board::finalize::schedule_retry_tx(tx, &build_id, &at)?;
                         tx.execute(
                             "UPDATE build_finalizations SET last_error = ?2
-                             WHERE build_id = ?1 AND last_error IS NOT ?2",
+                             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND last_error IS NOT ?2",
                             rusqlite::params![build_id, note],
                         )?;
                         Ok(())
@@ -1089,7 +1189,7 @@ impl Run<'_, '_> {
             if !cas_step_tx(tx, &build_id, FinalizeStep::Notices, &j.notices_state, next)? {
                 return Ok(false);
             }
-            post_all_tx(tx, &posts, now)?;
+            post_all_tx(tx, &build_id, &posts, now)?;
             complete_if_settled_tx(tx, &build_id, now)?;
             Ok(true)
         })?;
@@ -1156,24 +1256,25 @@ pub fn landing_sentence(build: &Build, j: &BuildFinalization) -> String {
         (ShaKind::LocalMergeCommit | ShaKind::ForgeMergeCommit, Some(sha)) => format!(
             "Merged `{}`{pr} into `{}` at `{}`.",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (ShaKind::PrHeadFallback | ShaKind::BuildHeadFallback, Some(sha)) => format!(
             "Merged `{}`{pr} into `{}`; landed (head `{}`; the forge did not report a merge commit, so a squash/rebase landing SHA may differ).",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (_, Some(sha)) => format!(
             "Marked `{}`{pr} merged into `{}` (head `{}`; `ab merge complete --force`).",
             build.slug,
-            build.target_branch,
+            build.target_branch.as_deref().unwrap_or("—"),
             short(sha)
         ),
         (_, None) => format!(
             "Marked `{}`{pr} merged into `{}` (landing SHA unknown; `ab merge complete --force`).",
-            build.slug, build.target_branch
+            build.slug,
+            build.target_branch.as_deref().unwrap_or("—")
         ),
     };
     if let Some(by) = &j.merged_by {
@@ -1197,13 +1298,14 @@ pub fn cleanup_line(
     repo_root: &Path,
     open_turns: &[TurnRun],
 ) -> String {
-    let path = rel_path(repo_root, &build.worktree_path);
+    let path = rel_path(repo_root, build.worktree_path.as_deref().unwrap_or("—"));
     match (j.cleanup_state.as_str(), j.cleanup_result.as_deref()) {
         (STEP_DONE, Some(r)) if r.starts_with("warn:") => format!(
             "worktree cleanup finished with warnings: {}; remove `{path}` / branch `{}` manually.",
             r.trim_start_matches("warn:").trim(),
-            build.branch
+            build.branch.as_deref().unwrap_or("—")
         ),
+        (STEP_DONE, Some("external")) => "external worktree and branch retained.".into(),
         (STEP_DONE, _) => "worktree and branch removed.".to_string(),
         _ => {
             let reason = if open_turns.is_empty() {
@@ -1292,6 +1394,8 @@ mod notice_tests {
             pr_number: None,
             merged_by: None,
             target_branch: "main".to_string(),
+            change_id: "test".into(),
+            parent_change_id: None,
             parent_build_id: None,
             created_at: "2026-12-23T00:00:00Z".to_string(),
             approval: ApprovalContext::default(),

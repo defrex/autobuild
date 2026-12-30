@@ -254,6 +254,23 @@ esac
 
     /// Nothing was dispatched: no supervisor lease, turns, builds or wakes.
     fn assert_nothing_dispatched(&self, context: &str) {
+        // Mechanical setup creates the database for doctor. Admission must
+        // wait until setup is complete, even when a handoff was requested.
+        assert_eq!(
+            self.board_count("SELECT COUNT(*) FROM board_settings WHERE key='board_identity'"),
+            0,
+            "{context}: premature Board identity"
+        );
+        for path in [
+            ".autobuild/artifacts/autobuild-supervisor.lock",
+            ".git/autobuild-owner.json",
+            ".git/autobuild-supervisor.lock",
+        ] {
+            assert!(
+                !self.root().join(path).exists(),
+                "{context}: premature {path}"
+            );
+        }
         assert_eq!(self.supervisor_leases(), 0, "{context}: supervisor lease");
         for table in ["turn_runs", "builds", "wakes", "specialist_jobs"] {
             assert_eq!(
@@ -421,6 +438,11 @@ fn first_up_prepares_runs_setup_and_starts() {
         .unwrap_or_else(|| panic!("{}", run.output));
     let tui = run.output.find(ALT_SCREEN).expect("TUI started");
     assert!(done < tui, "setup completes before the TUI starts");
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .contains("project-lead=Reactive")
+    );
     assert!(!env.marker().exists(), "marker cleared");
     assert!(!env.root().join("autobuild.toml").exists());
     assert!(!env.root().join(".agents").exists());
@@ -652,6 +674,7 @@ fn non_tty_fresh_rust_checkout_starts_when_already_healthy() {
     let (status, out, err) = Background::spawn(&env, &["up", "--no-ui"]).supervise_then_stop();
     assert!(status.success(), "{err}");
     assert!(out.contains("Autobuild doctor: healthy"), "{out}");
+    assert!(err.contains("project-lead=Reactive"), "{err}");
     assert!(
         err.contains("[ab up] setup complete; starting Autobuild."),
         "{err}"
@@ -848,14 +871,14 @@ fn first_run_then_external_worktree_work_and_verify() {
         CODER_SKILL,
         &format!("{coder}\nPERSONAL CODER CUSTOMIZATION\n"),
     );
-    let primary = env
-        .read(PRIMARY)
-        .replace("mode = \"reactive\"", "mode = \"interactive\"")
-        .replace(
-            "[roles.default]\nrunner = \"claude\"",
-            &format!("[roles.default]\nrunner = \"cmd:{}\"", script.display()),
-        );
-    env.write(PRIMARY, &primary);
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM instances WHERE id='director'"),
+        0
+    );
+    let mut primary = env.read(PRIMARY).parse::<toml::Table>().unwrap();
+    primary["roles"]["project-lead"]["mode"] = "interactive".into();
+    primary["roles"]["default"]["runner"] = format!("cmd:{}", script.display()).into();
+    env.write(PRIMARY, &toml::to_string(&primary).unwrap());
 
     // A build in an external worktree.
     let out = env.ab(&["--json", "ticket", "create", "Say hello"]);
@@ -924,6 +947,18 @@ fn first_run_then_external_worktree_work_and_verify() {
     assert!(!wt.join(PRIMARY).exists());
     assert!(!wt.join(".autobuild/skills").exists());
     assert!(!wt.join("autobuild.toml").exists());
+    let out = env.ab(&["merge", "approve", "work", "--local"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.read("hello.txt"), "hello\n");
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM builds WHERE status='merged'"),
+        1
+    );
+    assert_eq!(
+        env.board_count("SELECT count(*) FROM tickets WHERE status='done'"),
+        1
+    );
+    assert_eq!(env.git_status(), "");
 }
 
 #[cfg(feature = "desktop-launcher")]
@@ -935,7 +970,7 @@ fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
     let timeout = Duration::from_secs(30);
     let mut owner = env.spawn_pty(&["up", "--choose=."], &[("STUB_MODE", "complete")]);
     owner.wait_until("first-run setup and foreground supervisor", timeout, |c| {
-        c.output().contains("Builds") && env.supervisor_leases() == 1
+        c.output().contains("Agents") && env.supervisor_leases() == 1
     });
     assert!(!env.marker().exists());
     assert!(env.root().join(PRIMARY).is_file());
@@ -960,7 +995,7 @@ fn desktop_first_run_owns_the_supervisor_and_a_second_window_only_attaches() {
         c.output().contains("Open New")
     });
     second.send(b"\r");
-    second.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    second.wait_until("attached board", timeout, |c| c.output().contains("Agents"));
     second.send(b"q");
     let run = second.wait(timeout);
     assert_eq!(run.code, Some(0), "{}", run.output);
@@ -985,7 +1020,7 @@ fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
         env.supervisor_leases() == 1
     });
     let mut attached = env.spawn_pty(&["up", "--choose=."], &[]);
-    attached.wait_until("attached board", timeout, |c| c.output().contains("Builds"));
+    attached.wait_until("attached board", timeout, |c| c.output().contains("Agents"));
     attached.send(b"q");
     assert_eq!(attached.wait(timeout).code, Some(0));
     assert_eq!(env.supervisor_leases(), 1);
@@ -995,7 +1030,7 @@ fn desktop_attaches_to_a_headless_supervisor_and_forces_a_tui_when_starting() {
 
     let mut owner = env.spawn_pty(&["up", "--choose=."], &[]);
     owner.wait_until("new foreground supervisor", timeout, |c| {
-        c.output().contains("Builds") && env.supervisor_leases() == 1
+        c.output().contains("Agents") && env.supervisor_leases() == 1
     });
     owner.send(b"q");
     assert_eq!(owner.wait(timeout).code, Some(0));

@@ -256,6 +256,7 @@ fn reconcile(pr: &PullInfo, head_sha: &str, precheck: bool) -> Result<(), Outcom
     if w.merged {
         let mut res = PrMergeResult {
             status: PrMergeStatus::AlreadyMerged,
+            head_sha: Some(w.head_sha.clone()),
             merge_commit_sha: w.merge_commit_sha.clone(),
             message: None,
             diagnostics: Vec::new(),
@@ -296,10 +297,36 @@ fn reconcile(pr: &PullInfo, head_sha: &str, precheck: bool) -> Result<(), Outcom
     Ok(())
 }
 
+fn check_binding(pr: &PullInfo, p: &PrMergeParams, number: u64) -> Result<(), AdapterError> {
+    if p.expected_head_branch
+        .as_ref()
+        .is_some_and(|v| v != &pr.wire.head_branch)
+        || p.expected_base_branch
+            .as_ref()
+            .is_some_and(|v| v != &pr.wire.base_branch)
+        || p.pr_url.as_ref().is_some_and(|u| u != &pr.wire.url)
+        || pr.wire.number != number
+    {
+        return Err(AdapterError::invalid_input(
+            "PR identity or branch mismatch",
+        ));
+    }
+    Ok(())
+}
+
 /// Re-fetches after a failed mutation and reconciles (steps 1–3).
-fn refetch(ctx: &Ctx, repo: &Repo<'_>, number: u64, head_sha: &str) -> Result<PullInfo, Outcome> {
+fn refetch(
+    ctx: &Ctx,
+    repo: &Repo<'_>,
+    number: u64,
+    head_sha: &str,
+    p: &PrMergeParams,
+) -> Result<PullInfo, Outcome> {
     match get_pull(repo, number) {
-        Ok(Some(pr)) => reconcile(&pr, head_sha, false).map(|()| pr),
+        Ok(Some(pr)) => {
+            check_binding(&pr, p, number).map_err(Err)?;
+            reconcile(&pr, head_sha, false).map(|()| pr)
+        }
         Ok(None) => Err(Err(AdapterError::not_found(format!(
             "pull request #{number} not found in {}",
             repo.slug
@@ -349,6 +376,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
             )));
         }
     };
+    check_binding(&pr, &p, number)?;
     if let Err(outcome) = reconcile(&pr, &head_sha, true) {
         return outcome;
     }
@@ -374,6 +402,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
             }
             return Ok(PrMergeResult {
                 status: PrMergeStatus::Merged,
+                head_sha: Some(head_sha),
                 merge_commit_sha,
                 message: None,
                 diagnostics,
@@ -387,7 +416,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
         Err(e) => match e.status() {
             Some(code @ (405 | 409 | 422)) if !e.is_rate_limited() => {
                 let message = e.message().unwrap_or("merge refused").to_owned();
-                pr = match refetch(ctx, &repo, number, &head_sha) {
+                pr = match refetch(ctx, &repo, number, &head_sha, &p) {
                     Ok(pr) => pr,
                     Err(outcome) => return with_diagnostics(outcome, diagnostics),
                 };
@@ -425,6 +454,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
     match repo.client.graphql(AUTO_MERGE_MUTATION, variables) {
         Ok(_) => Ok(PrMergeResult {
             status: PrMergeStatus::Queued,
+            head_sha: Some(head_sha),
             merge_commit_sha: None,
             message: Some(format!(
                 "auto-merge enabled for PR #{number}; it lands when GitHub's requirements pass"
@@ -432,7 +462,7 @@ pub fn pr_merge(ctx: &Ctx, p: PrMergeParams) -> Outcome {
             diagnostics,
         }),
         Err(e @ GitHubApiError::GraphQl(_)) => {
-            if let Err(outcome) = refetch(ctx, &repo, number, &head_sha) {
+            if let Err(outcome) = refetch(ctx, &repo, number, &head_sha, &p) {
                 return with_diagnostics(outcome, diagnostics);
             }
             Err(AdapterError::not_mergeable(format!(

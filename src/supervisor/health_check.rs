@@ -108,8 +108,24 @@ pub fn build_health_check_snapshot(
     if FAIL_HEALTH_SNAPSHOT.with(|f| f.get()) {
         anyhow::bail!("injected health snapshot failure");
     }
-    let scope = TicketSourceScope::from_source(&config.tickets.source);
-    let non_terminal = board.list_builds(false)?;
+    let scope = TicketSourceScope::Tracker(config.tickets.source_id());
+    let owner = claimed
+        .first()
+        .filter(|w| !w.target.is_empty())
+        .map_or("director", |w| w.target.as_str());
+    let intake = config
+        .tickets
+        .project_lead
+        .as_deref()
+        .map_or(board.is_intake(owner)?, |lead| {
+            config.stored_role(lead) == owner
+        });
+    let may_restart = config.roster.is_none()
+        || board
+            .instance(owner)?
+            .is_some_and(|i| config.actor_has_capability(config.declared_role(&i), "restart"));
+    let mut non_terminal = board.list_builds(false)?;
+    non_terminal.retain(|b| b.project_lead_instance_id == owner);
     let mut builds = Vec::with_capacity(non_terminal.len());
     for b in &non_terminal {
         builds.push(BuildHealth {
@@ -124,13 +140,23 @@ pub fn build_health_check_snapshot(
     Ok(HealthCheckSnapshot {
         capacity_used: non_terminal.len(),
         capacity_total: config.runtime.max_concurrent_turns,
-        queue: board.list_promotable_ready_tickets(scope)?,
+        queue: if intake {
+            board.list_promotable_ready_tickets(scope)?
+        } else {
+            vec![]
+        },
         builds,
         only_trigger: claimed.iter().all(|w| w.reason == HEALTH_CHECK_REASON),
-        restart: RestartLine::from_board(board),
-        upgrades: crate::runner::format_mechanical_upgrades(
-            &board.list_open_mechanical_upgrade_prs()?,
-        ),
+        upgrades: if intake {
+            crate::runner::format_mechanical_upgrades(&board.list_open_mechanical_upgrade_prs()?)
+        } else {
+            Default::default()
+        },
+        restart: if may_restart {
+            RestartLine::from_board(board)
+        } else {
+            None
+        },
     })
 }
 

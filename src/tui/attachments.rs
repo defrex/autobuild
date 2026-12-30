@@ -239,11 +239,17 @@ fn read_capped<R: Read>(r: R, cap: usize) -> Result<Vec<u8>, LoadError> {
 /// Creates (if needed) and returns the canonical `.autobuild/artifacts/attachments` directory,
 /// checking containment of every level **before** creating anything inside it.
 pub fn prepare_attachments_dir(repo_root: &Path) -> Result<PathBuf> {
+    prepare_dir(repo_root, false)
+}
+fn prepare_dir(repo_root: &Path, profile: bool) -> Result<PathBuf> {
     let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo root")?;
     let mut cur = canon_repo.clone();
     let mut canon_artifacts: Option<PathBuf> = None;
     let mut rel = PathBuf::new();
-    for seg in [".autobuild", "artifacts", "attachments"] {
+    for seg in [".autobuild", "artifacts", "attachments"]
+        .into_iter()
+        .skip(usize::from(profile))
+    {
         rel.push(seg);
         let candidate = cur.join(seg);
         match fs::symlink_metadata(&candidate) {
@@ -324,10 +330,17 @@ pub fn persist_attachments(
     repo_root: &Path,
     pending: &[PendingAttachment],
 ) -> Result<(Vec<Attachment>, Vec<PathBuf>)> {
+    persist_in(repo_root, pending, false)
+}
+pub(super) fn persist_in(
+    repo_root: &Path,
+    pending: &[PendingAttachment],
+    profile: bool,
+) -> Result<(Vec<Attachment>, Vec<PathBuf>)> {
     if pending.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let dir = prepare_attachments_dir(repo_root)?;
+    let dir = prepare_dir(repo_root, profile)?;
     let mut atts = Vec::with_capacity(pending.len());
     let mut written: Vec<PathBuf> = Vec::with_capacity(pending.len());
     for p in pending {

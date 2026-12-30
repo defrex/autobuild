@@ -70,6 +70,15 @@ pub fn removed_1x_command_hint<S: AsRef<str>>(args: &[S]) -> Option<String> {
     about = "Autobuild 2.0 — agent-led software development over a durable local message board"
 )]
 pub struct Cli {
+    /// Select a personal Board. With doctor, preview the profile offline.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub profile: Option<PathBuf>,
+    /// Tracker binding for ticket commands and build start.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub source: Option<String>,
+    /// Select a checkout for status or named worktree operations.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub repo: Option<String>,
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
     pub json: bool,
@@ -108,6 +117,9 @@ pub enum Commands {
 
     /// Start the local reactive supervisor daemon (with foreground TUI by default)
     Up {
+        /// Take ownership from this stopped Board state directory (repeat per Board).
+        #[arg(long, value_name = "STATE_DIR")]
+        handoff_from: Vec<PathBuf>,
         #[cfg(feature = "desktop-launcher")]
         /// Desktop TUI: choose a folder, attach to its supervisor or start one
         #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FOLDER",
@@ -174,7 +186,10 @@ pub enum Commands {
     },
 
     /// Launch an interactive native CLI session in the Director role
-    Director,
+    Director {
+        #[arg(long)]
+        project_lead: Option<String>,
+    },
 
     /// Inspect configured custom roles
     Role {
@@ -202,6 +217,9 @@ pub enum Commands {
 
     /// Overview of active builds, running turns, pending wakes, and tickets
     Status {
+        /// Inspect one selected checkout.
+        #[arg(long)]
+        checkout: bool,
         /// Include merged and aborted builds
         #[arg(long)]
         all: bool,
@@ -226,7 +244,7 @@ pub enum Commands {
 
     /// Block until a wake or unread message arrives for an actor (or timeout expires)
     Wait {
-        /// Target actor to wait for (e.g. `director`); defaults to the caller's own identity
+        /// Target address from `ab agent list` (`project-lead` on fresh setups). Defaults to the caller
         /// (an external agent waits for its own mentions)
         #[arg(long = "for")]
         target: Option<String>,
@@ -252,6 +270,16 @@ pub enum Commands {
         cmd: TicketCmd,
     },
 
+    /// Manage named changes on a Build
+    Worktree {
+        #[command(subcommand)]
+        cmd: WorktreeCmd,
+    },
+    /// Inspect agent instances and their launch directories
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     /// Manage builds
     Build {
         #[command(subcommand)]
@@ -266,12 +294,23 @@ pub enum Commands {
 
     /// Show or update the Director Briefing (`#general` pinned summary)
     Briefing {
+        #[arg(long, global = true, default_value = "general")]
+        channel: String,
         #[command(subcommand)]
         cmd: BriefingCmd,
     },
 
     /// Queue a specialist agent inside the current build worktree
     Spawn {
+        /// Named change within this Build. Required for writers when several exist.
+        #[arg(long)]
+        change: Option<String>,
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        reply_to: Option<String>,
         /// Specialist role: planner, plan-reviewer, coder, code-reviewer, tester, reconciler
         role: String,
 
@@ -310,6 +349,8 @@ pub enum Commands {
         args: Vec<String>,
     },
 
+    /// Permanently retire a standalone assignment on a profile Board
+    Terminate { address: String },
     /// Schedule, list, or cancel self-wake timers
     Timer {
         #[command(subcommand)]
@@ -345,6 +386,9 @@ pub enum Commands {
 
     /// Run configured verification commands and record a commit-bound Verify Receipt
     Verify {
+        /// Named change (required for unassigned multi-change builds)
+        #[arg(long)]
+        change: Option<String>,
         /// Optional explicit build slug (defaults to AB_BUILD, then the build worktree containing the current directory)
         #[arg(long)]
         build: Option<String>,
@@ -412,6 +456,15 @@ pub enum SkillsCmd {
         /// writing anything. Exits 0 for every tier; non-zero only when the run is refused
         #[arg(long, conflicts_with_all = ["check", "ticket_body"])]
         plan: bool,
+        /// Convert legacy checkout roles separately from skill updates.
+        #[arg(long, conflicts_with_all=["check","ticket_body"])]
+        migrate_roles: bool,
+        /// Restore the private personal role migration backup.
+        #[arg(long, conflicts_with_all=["check","ticket_body","plan","migrate_roles"])]
+        rollback_roles: bool,
+        /// Preferred portable address for the existing Director.
+        #[arg(long, requires = "migrate_roles")]
+        project_lead: Option<String>,
     },
 
     /// Expose the non-role skills (`ab-guide`, `ab-tickets`) to outside coding agents: a
@@ -600,9 +653,28 @@ pub enum TicketCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AgentCmd {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        address: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum BuildCmd {
-    /// Start a build for a ticket (provisions Git worktree, branch, channel, and wakes Build Lead)
+    /// Start a build and wake its Lead. Checkouts create a Git branch and worktree unless --plan-first
     Start {
+        /// Start coordination without creating a branch or worktree (default on profiles)
+        #[arg(long)]
+        plan_first: bool,
+        /// Existing launch directory for this Build Lead
+        #[arg(long)]
+        lead_dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        project_lead: Option<String>,
         ticket_id: String,
         #[arg(long)]
         slug: Option<String>,
@@ -644,6 +716,8 @@ pub enum BuildCmd {
         /// Clear the linked pull request
         #[arg(long = "clear-pr")]
         clear_pr: bool,
+        #[arg(long)]
+        change: Option<String>,
     },
     /// Grant additional turns to a build (Director / User)
     Budget {
@@ -674,6 +748,12 @@ pub enum BuildCmd {
         /// Required: why you are sure the processes are gone (recorded and posted)
         #[arg(long, required = true)]
         reason: String,
+    },
+    /// Close a Build after joint acceptance of all delivered changes
+    Complete {
+        slug: String,
+        #[arg(long)]
+        summary: String,
     },
     /// Abort an active or blocked build and clean up its worktree, branch, and queued work (Director / User)
     Abort {
@@ -867,6 +947,8 @@ pub enum MergeCmd {
     /// Authorize and execute a local merge for a verified build (Director / User only)
     Approve {
         slug: String,
+        #[arg(long)]
+        change: Option<String>,
         /// Explicitly waive the clean passing Verify Receipt check with a logged reason
         #[arg(long)]
         waive_verify: Option<String>,
@@ -886,6 +968,8 @@ pub enum MergeCmd {
     /// Finalize a build whose PR already merged upstream (or resume an incomplete finalization)
     Complete {
         slug: String,
+        #[arg(long)]
+        change: Option<String>,
         /// Finalize without confirming the landing with the forge (landing SHA unknown)
         #[arg(long)]
         force: bool,
@@ -1023,6 +1107,7 @@ mod tests {
                 no_ui,
                 #[cfg(feature = "desktop-launcher")]
                 choose,
+                ..
             } => {
                 #[cfg(feature = "desktop-launcher")]
                 assert!(choose.is_none());
@@ -1302,7 +1387,7 @@ mod tests {
             .command
         {
             Commands::Merge {
-                cmd: MergeCmd::Complete { slug, force },
+                cmd: MergeCmd::Complete { slug, force, .. },
             } => {
                 assert_eq!(slug, "foo");
                 assert!(force);
@@ -1394,6 +1479,7 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Commands::Briefing {
+                    channel: _,
                     cmd: BriefingCmd::Show
                 }
             ));
@@ -1405,6 +1491,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd:
                     BriefingCmd::Set {
                         text,
@@ -1426,6 +1513,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { text, .. },
             } => assert_eq!(text.as_deref(), Some("- merged foo")),
             other => panic!("unexpected: {other:?}"),
@@ -1437,6 +1525,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd:
                     BriefingCmd::Set {
                         text,
@@ -1458,6 +1547,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { stdin, .. },
             } => assert!(stdin),
             other => panic!("unexpected: {other:?}"),
@@ -1468,6 +1558,7 @@ mod tests {
             .command
         {
             Commands::Briefing {
+                channel: _,
                 cmd: BriefingCmd::Set { clear, .. },
             } => assert!(clear),
             other => panic!("unexpected: {other:?}"),
@@ -1660,6 +1751,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1673,6 +1765,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(check && !ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1687,6 +1780,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && ticket_body && !plan),
             other => panic!("unexpected command: {other:?}"),
@@ -1704,6 +1798,7 @@ mod tests {
                         check,
                         ticket_body,
                         plan,
+                        ..
                     },
             } => assert!(!check && !ticket_body && plan),
             other => panic!("unexpected command: {other:?}"),
@@ -2147,13 +2242,16 @@ pub enum ChannelCommands {
 pub enum DmCommands {
     /// Open (creating if needed) the DM with a peer and print its channel id
     Open {
-        /// `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a
-        /// chat agent (`claude-1`). Reopens an archived Director, role or Lead chat
+        /// Active Project Lead (`project-lead` on fresh setups), reactive agent, Build Lead
+        /// or unarchived chat agent. Use the address from `ab agent list` and post to
+        /// the returned channel id
         peer: String,
     },
     /// Start a chat with a raw agent harness (`claude`, `codex`, `agy`) on its CLI's default
     /// model or `--model`, and print the new peer and channel id
     New {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
         /// The harness: `claude`, `codex` or `agy` (its CLI must be on PATH)
         runner: String,
         /// The model to pass to the harness (unvalidated; omit for the harness default)
@@ -2163,7 +2261,7 @@ pub enum DmCommands {
     /// Archive a chat: read-only and hidden, history kept, pending wakes dropped. A chat
     /// agent's archive is final; `ab dm open` reopens any other peer's chat
     Archive {
-        /// The chat peer (`director`, a role, `lead:<slug>` or a chat agent such as `claude-1`)
+        /// The peer address from `ab agent list` (e.g. `project-lead`)
         peer: String,
     },
     /// List DMs with their peer, active/read-only state and last message time
@@ -2193,4 +2291,50 @@ pub enum RoleCommands {
 pub enum ScheduleCommands {
     List,
     Run { name: String },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ChangeArgs {
+    pub name: String,
+    #[arg(long)]
+    pub build: Option<String>,
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCmd {
+    /// Inspect committed changes and unfinished creation attempts
+    List {
+        #[arg(long)]
+        build: Option<String>,
+    },
+    /// Prepare an owned linked worktree
+    Create {
+        #[command(flatten)]
+        args: ChangeArgs,
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Attach an existing linked worktree without modifying it
+    Register {
+        #[command(flatten)]
+        args: ChangeArgs,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        take_ownership: bool,
+    },
+    /// Release an abandoned reservation without touching Git resources
+    Dismiss {
+        name: String,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        build: Option<String>,
+    },
 }

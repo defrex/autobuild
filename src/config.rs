@@ -6,6 +6,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 pub mod layout;
+pub(crate) mod migration;
+pub mod profile;
+pub mod roster;
 
 pub use layout::{
     EITHER_PRIMARY_LABEL, Layout, LayoutKind, LayoutResolution, PERSONAL_CONFIG_LABEL,
@@ -29,6 +32,9 @@ pub const MAX_LEASE_TTL_SECONDS: i64 = 365 * 86_400; // 31_536_000
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip)]
+    pub roster: Option<roster::ResolvedRoster>,
+    pub intake_responder: Option<String>,
     pub base_branch: String,
     pub director: DirectorConfig,
     pub runtime: RuntimeConfig,
@@ -77,6 +83,8 @@ impl Default for Config {
             },
         );
         Self {
+            roster: None,
+            intake_responder: None,
             base_branch: "main".to_string(),
             director: DirectorConfig::default(),
             runtime: RuntimeConfig::default(),
@@ -406,6 +414,8 @@ pub const DEFAULT_GITHUB_SCOPE_LABEL: &str = "autobuild";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TicketsConfig {
+    pub namespace: Option<String>,
+    pub project_lead: Option<String>,
     pub source: String,
     pub command: Option<Vec<String>>,
     /// Optional label marking the subset of an external tracker managed by this install
@@ -434,6 +444,8 @@ pub struct TicketsConfig {
 impl Default for TicketsConfig {
     fn default() -> Self {
         Self {
+            namespace: None,
+            project_lead: None,
             source: "local".to_string(),
             command: None,
             scope_label: None,
@@ -542,6 +554,7 @@ fn removed_web_ui_key_notice_in(key: &str, file: &str) -> String {
 }
 
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "intake_responder",
     "base_branch",
     "director",
     "runtime",
@@ -582,6 +595,8 @@ const KNOWN_RUNTIME_KEYS: &[&str] = &[
 const KNOWN_UI_KEYS: &[&str] = &["tui"];
 const REMOVED_WEB_UI_KEYS: &[&str] = &["web", "host", "port"];
 const KNOWN_TICKETS_KEYS: &[&str] = &[
+    "namespace",
+    "project_lead",
     "source",
     "command",
     "scope_label",
@@ -711,6 +726,15 @@ fn messages(warnings: Vec<ConfigWarning>) -> Vec<String> {
 /// read as a `.autobuild/local.toml` layer: committed-only checks (such as `[tickets].scope_label` advisories) are skipped because those
 /// keys are hard errors there.
 fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning> {
+    layer_warnings(bytes, file, false)
+}
+
+fn versioned_primary(base: Option<&[u8]>) -> Option<toml::Table> {
+    let table = toml::from_str::<toml::Table>(std::str::from_utf8(base?).ok()?).ok()?;
+    (table.get("role_version")?.as_integer() == Some(1)).then_some(table)
+}
+
+fn layer_warnings(bytes: &[u8], file: &str, versioned_local: bool) -> Vec<ConfigWarning> {
     let local = file == LOCAL_CONFIG_LABEL;
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -725,6 +749,11 @@ fn structured_warnings_from_bytes(bytes: &[u8], file: &str) -> Vec<ConfigWarning
     let mut acc = WarningAcc::new(file);
 
     for (key, value) in sorted_table_entries(root) {
+        if (versioned_local || root.contains_key("role_version"))
+            && matches!(key, "role_version" | "roles" | "director_migration")
+        {
+            continue;
+        }
         if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
             let msg = match key {
                 "baseBranch" => {
@@ -1251,9 +1280,13 @@ pub fn config_diagnostics(src: &ConfigSources) -> Vec<ConfigDiagnostic> {
         let errors = legacy_1x_errors_from_bytes(bytes, file)
             .into_iter()
             .map(|w| (w, DiagnosticSeverity::Error));
-        let warnings = structured_warnings_from_bytes(bytes, file)
-            .into_iter()
-            .map(|w| (w, DiagnosticSeverity::Warn));
+        let warnings = layer_warnings(
+            bytes,
+            file,
+            file == LOCAL_CONFIG_LABEL && versioned_primary(src.base.as_deref()).is_some(),
+        )
+        .into_iter()
+        .map(|w| (w, DiagnosticSeverity::Warn));
         for (w, severity) in errors.chain(warnings) {
             if out.iter().any(|d| d.message == w.message) {
                 continue;
@@ -1280,7 +1313,11 @@ pub fn config_warnings_from_sources(src: &ConfigSources) -> Vec<String> {
         .map(|bytes| messages(structured_warnings_from_bytes(bytes, src.primary_label)))
         .unwrap_or_default();
     if let Some(local) = &src.local {
-        for warning in messages(structured_warnings_from_bytes(local, LOCAL_CONFIG_LABEL)) {
+        for warning in messages(layer_warnings(
+            local,
+            LOCAL_CONFIG_LABEL,
+            versioned_primary(src.base.as_deref()).is_some(),
+        )) {
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
@@ -1410,6 +1447,7 @@ macro_rules! key_rule {
 /// - If a release removes a `Local` key, reclassify it `Inert` (like `ui.web`) so existing local
 ///   files keep loading.
 const CONFIG_KEY_RULES: &[KeyRule] = &[
+    key_rule!(Committed, "intake_responder"),
     key_rule!(Committed, "base_branch"),
     key_rule!(Local, "director", "mode"),
     key_rule!(Local, "director", "runner"),
@@ -1435,6 +1473,8 @@ const CONFIG_KEY_RULES: &[KeyRule] = &[
     key_rule!(Inert, "ui", "host"),
     key_rule!(Inert, "ui", "port"),
     key_rule!(Committed, "tickets", "source"),
+    key_rule!(Committed, "tickets", "namespace"),
+    key_rule!(Committed, "tickets", "project_lead"),
     key_rule!(Committed, "tickets", "command"),
     key_rule!(Committed, "tickets", "scope_label"),
     key_rule!(Committed, "tickets", "create_labels"),
@@ -1821,10 +1861,20 @@ fn type_check_local_overlay(overlay: &toml::Table) -> Result<()> {
     )
 }
 
-/// Validates `.autobuild/local.toml` bytes on their own (parse, allowlist, types), independently
-/// of the primary, reporting every disallowed key at once. Primary-only keys are told to move to
-/// `primary_label`. Used by `ab doctor`.
-pub(crate) fn check_local_layer(bytes: &[u8], primary_label: &str) -> Result<()> {
+/// Validate the local layer for `ab doctor`. Versioned checkouts use the primary roster
+/// and its migration marker to determine which launch settings may be overridden.
+pub(crate) fn check_local_layer(
+    bytes: &[u8],
+    primary_label: &str,
+    base: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(primary) = versioned_primary(base) {
+        let mut layer = roster::parse(bytes, LOCAL_CONFIG_LABEL)?;
+        if let Some(marker) = migration::marker(&primary)? {
+            migration::overlay(&mut layer, &marker.project_lead, primary_label)?;
+        }
+        return roster::local_roles(layer, &primary, primary_label).map(drop);
+    }
     local_overlay(bytes, primary_label).map(drop)
 }
 
@@ -1838,6 +1888,9 @@ fn local_overlay(bytes: &[u8], primary_label: &str) -> Result<toml::Table> {
             toml_error_text(err)
         )
     })?;
+    if table.contains_key("director_migration") {
+        bail!("director_migration is primary only")
+    }
     let overlay = check_local_table(&table, CONFIG_KEY_RULES, primary_label)?;
     type_check_local_overlay(&overlay)?;
     Ok(overlay)
@@ -2036,7 +2089,181 @@ fn reject_unsupported_hook_keys(root: &toml::Table, file: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_role_name(name: &str, file: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 48
+        || !name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        || [
+            "user", "system", "external", "schedule", "all", "here", "channel",
+        ]
+        .contains(&name)
+        || crate::skills::NON_ROLE_SKILLS.contains(&name)
+        || is_reserved_chat_agent_name(name)
+    {
+        bail!("{file}: invalid or reserved role name {name}");
+    }
+    Ok(())
+}
+
+fn validate_role_limits(
+    max_turns: Option<u16>,
+    allow: Option<&[String]>,
+    file: &str,
+) -> Result<()> {
+    if max_turns.is_some_and(|n| n > 1000) {
+        bail!("{file}: max_turns_per_hour must be in 0..=1000");
+    }
+    for token in allow.into_iter().flatten() {
+        if ![
+            "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone", "*",
+        ]
+        .contains(&token.as_str())
+        {
+            bail!("{file}: unknown capability {token}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_director_options(director: &DirectorConfig, path: &str) -> Result<()> {
+    if director.fallback_after_seconds == 0
+        || director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
+    {
+        bail!("{path}.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}");
+    }
+    if director.fallback_cooldown_seconds == 0
+        || director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
+    {
+        bail!("{path}.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}");
+    }
+    if director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
+        bail!(
+            "{path}.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
+        );
+    }
+    if let Some(fb) = &director.fallback {
+        validate_runner_spec(&fb.runner)
+            .with_context(|| format!("{path}.fallback.runner is invalid"))?;
+    }
+    Ok(())
+}
+
+fn validate_routes(
+    schedules: &BTreeMap<String, ScheduleConfig>,
+    channels: &BTreeMap<String, ChannelConfig>,
+    file: &str,
+    validate_responder: impl Fn(&str, &ChannelConfig) -> Result<()>,
+) -> Result<()> {
+    if schedules.len() > 64 {
+        bail!("{file}: at most 64 schedules are allowed");
+    }
+    for (name, schedule) in schedules {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            bail!("{file}: invalid schedule name {name}");
+        }
+        if schedule.enabled
+            && (schedule.cron.is_none() || schedule.channel.is_none() || schedule.message.is_none())
+        {
+            bail!("{file}: schedules.{name} requires cron, channel and message");
+        }
+        if let Some(cron) = &schedule.cron {
+            crate::schedule::CronSchedule::parse(cron)
+                .map_err(|e| anyhow!("{file}: schedules.{name}.cron: {e}"))?;
+        }
+        if let Some(zone) = &schedule.timezone {
+            crate::timezone::parse_zone(zone)
+                .map_err(|e| anyhow!("{file}: schedules.{name}.timezone: {e}"))?;
+        }
+        if let Some(message) = &schedule.message
+            && message.trim().is_empty()
+        {
+            bail!("{file}: schedules.{name}.message must not be blank");
+        }
+        if let Some(channel) = &schedule.channel
+            && (channel.starts_with("build-")
+                || (!crate::board::REPO_CHANNELS.contains(&channel.as_str())
+                    && !channels.contains_key(channel)))
+        {
+            bail!("{file}: schedules.{name} has unknown target channel {channel}");
+        }
+    }
+    if channels.len() > 64 {
+        bail!("{file}: at most 64 channels are allowed");
+    }
+    for (name, channel) in channels {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
+            || name.starts_with("build-")
+            || name.starts_with("dm-")
+        {
+            bail!("{file}: invalid or reserved channel name `{name}`");
+        }
+        validate_responder(name, channel)?;
+    }
+    Ok(())
+}
+
 impl Config {
+    pub fn setup_runner(&self) -> Option<&str> {
+        let Some(roles) = &self.roster else {
+            return Some(&self.director.runner);
+        };
+        if let Some(name) = self
+            .intake_responder
+            .as_ref()
+            .or(self.tickets.project_lead.as_ref())
+        {
+            return roles.get(name).map(|r| r.launch.runner.as_str());
+        }
+        let mut leads = roles
+            .iter()
+            .filter(|(_, r)| r.project_lead.is_some() && r.has_bare_instance());
+        let (_, role) = leads.next()?;
+        leads
+            .next()
+            .is_none()
+            .then_some(role.launch.runner.as_str())
+    }
+
+    pub fn lead_modes(&self) -> String {
+        let Some(roles) = &self.roster else {
+            return format!(
+                "director_mode={:?}, health_check_interval_seconds={}",
+                self.director.mode, self.director.health_check_interval_seconds
+            );
+        };
+        let modes = roles
+            .iter()
+            .filter_map(|(name, r)| {
+                let lead = r.project_lead.as_ref()?;
+                Some(format!(
+                    "{name}={:?} (health_check_interval_seconds={})",
+                    lead.mode, lead.health_check_interval_seconds
+                ))
+            })
+            .collect::<Vec<_>>();
+        format!("project_leads=[{}]", modes.join(", "))
+    }
+
     /// Parses and validates one primary's bytes; validation errors name [`CONFIG_FILE`].
     #[cfg(test)]
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
@@ -2048,12 +2275,19 @@ impl Config {
     pub(crate) fn from_toml_bytes_as(bytes: &[u8], path: &Path, label: &str) -> Result<Self> {
         let raw = std::str::from_utf8(bytes)
             .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
+        let table = raw.parse::<toml::Table>().ok();
+        if table
+            .as_ref()
+            .is_some_and(|t| t.contains_key("role_version") || t.contains_key("director_migration"))
+        {
+            bail!("{label}: role_version requires the versioned configuration loader");
+        }
         let mut cfg: Self = match toml::from_str(raw) {
             Ok(cfg) => cfg,
             Err(err) => {
                 // 1.x had a scalar `forge = "github" | "local-git"`; 2.0's `[forge]` is a table, so
                 // serde's "invalid type" error would otherwise be opaque.
-                if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>()
+                if let Some(t) = &table
                     && let Some(toml::Value::String(v)) = t.get("forge")
                 {
                     bail!("{}: {}", path.display(), scalar_forge_hint(v));
@@ -2061,7 +2295,7 @@ impl Config {
                 return Err(err).with_context(|| format!("failed to parse {}", path.display()));
             }
         };
-        if let Ok(toml::Value::Table(t)) = raw.parse::<toml::Value>() {
+        if let Some(t) = table {
             reject_unsupported_hook_keys(&t, &path.display().to_string())?;
         }
         cfg.resolve_source_defaults();
@@ -2103,12 +2337,91 @@ impl Config {
     /// error the local layer introduces names `.autobuild/local.toml`.
     #[cfg(test)]
     pub(crate) fn from_sources(src: &ConfigSources) -> Result<Self> {
-        Self::from_sources_at(src, Path::new(CONFIG_FILE))
+        Self::legacy_sources(src, Path::new(CONFIG_FILE))
     }
 
     /// [`Config::from_sources`], naming primary read and parse errors by `base_path` and its
     /// validation errors by [`ConfigSources::primary_label`].
     pub(crate) fn from_sources_at(src: &ConfigSources, base_path: &Path) -> Result<Self> {
+        if src
+            .base
+            .as_deref()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<toml::Table>().ok())
+            .is_some_and(|t| t.contains_key("role_version") || t.contains_key("director_migration"))
+        {
+            let root = base_path
+                .ancestors()
+                .nth(src.primary_label.split('/').count())
+                .unwrap_or(Path::new("."));
+            // An inherited checkout root may be an alias of the main checkout.
+            // Keep role homes stable across such calls without following a role's
+            // own home symlink (its requested path is pinned independently).
+            let physical = root.canonicalize().ok();
+            let snapshot = roster::resolve_sources(src, physical.as_deref().unwrap_or(root))?;
+            let mut cfg = snapshot.policy;
+            cfg.roles.clear();
+            // Disabled responders remain addressable for recovery. The launch
+            // roster and capability checks only see enabled declarations.
+            if let Some(roles) = snapshot
+                .primary
+                .get("roles")
+                .and_then(toml::Value::as_table)
+            {
+                for (name, declaration) in roles {
+                    if declaration.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+                        && matches!(
+                            declaration.get("kind").and_then(toml::Value::as_str),
+                            Some("reactive" | "project-lead")
+                        )
+                    {
+                        cfg.roles.insert(
+                            name.clone(),
+                            RoleConfig {
+                                enabled: Some(false),
+                                kind: Some(RoleKind::Reactive),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            for (name, r) in snapshot.roster.iter() {
+                use roster::Kind::*;
+                cfg.roles.insert(
+                    name.into(),
+                    RoleConfig {
+                        kind: match r.kind {
+                            Reactive | ProjectLead => Some(RoleKind::Reactive),
+                            Specialist => Some(RoleKind::Specialist),
+                            BuildLead => None,
+                        },
+                        description: r.description.clone(),
+                        skill: r.skill.clone(),
+                        prompt: r.prompt.clone(),
+                        allow: Some(r.allow.clone()),
+                        write_access: Some(r.write_access),
+                        enabled: Some(true),
+                        max_turns_per_hour: r.max_turns_per_hour,
+                        runner: Some(r.launch.runner.clone()),
+                        model: r.launch.model.clone(),
+                        args: Some(r.launch.args.clone()),
+                    },
+                );
+            }
+            // Legacy display and timeout consumers still read this projection.
+            if let Some(n) = &snapshot.roster.migrated
+                && let Some(settings) = snapshot.roster.get(n).and_then(|r| r.project_lead.as_ref())
+            {
+                cfg.director = settings.clone();
+            }
+            cfg.roster = Some(snapshot.roster);
+            return Ok(cfg);
+        }
+        Self::legacy_sources(src, base_path)
+    }
+
+    fn legacy_sources(src: &ConfigSources, base_path: &Path) -> Result<Self> {
         // 1. The base is validated alone, so its errors are attributed to the primary.
         let (base_cfg, mut merged) = match &src.base {
             Some(bytes) => {
@@ -2218,116 +2531,43 @@ impl Config {
                 bail!("{file}: custom role fields are forbidden on built-in role {name}");
             }
             if let Some(kind) = role.kind {
-                if name.is_empty()
-                    || name.len() > 48
-                    || !name
-                        .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    || !name.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-                    })
-                    || [
-                        "user", "system", "external", "schedule", "all", "here", "channel",
-                    ]
-                    .contains(&name.as_str())
-                    || crate::skills::NON_ROLE_SKILLS.contains(&name.as_str())
-                    || is_reserved_chat_agent_name(name)
-                {
-                    bail!("{file}: invalid or reserved role name {name}");
-                }
+                validate_role_name(name, file)?;
                 if kind == RoleKind::Reactive && role.write_access.is_some()
                     || kind == RoleKind::Specialist && role.max_turns_per_hour.is_some()
                 {
                     bail!("{file}: invalid kind-specific fields for role {name}");
                 }
-                if role.max_turns_per_hour.is_some_and(|n| n > 1000) {
-                    bail!("{file}: max_turns_per_hour must be in 0..=1000");
-                }
-                for token in role.allow.iter().flatten() {
-                    if ![
-                        "briefing", "builds", "merge", "spawn", "runners", "restart", "timezone",
-                        "*",
-                    ]
-                    .contains(&token.as_str())
-                    {
-                        bail!("{file}: unknown capability {token}");
-                    }
-                }
+                validate_role_limits(role.max_turns_per_hour, role.allow.as_deref(), file)?;
                 if let Some(skill) = &role.skill {
                     crate::skills::validate_custom_skill(skill)?;
                 }
             }
         }
 
-        if self.schedules.len() > 64 {
-            bail!("{file}: at most 64 schedules are allowed");
-        }
-        for (name, schedule) in &self.schedules {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            {
-                bail!("{file}: invalid schedule name {name}");
-            }
-            if schedule.enabled
-                && (schedule.cron.is_none()
-                    || schedule.channel.is_none()
-                    || schedule.message.is_none())
-            {
-                bail!("{file}: schedules.{name} requires cron, channel and message");
-            }
-            if let Some(cron) = &schedule.cron {
-                crate::schedule::CronSchedule::parse(cron)?;
-            }
-            if let Some(zone) = &schedule.timezone {
-                crate::timezone::parse_zone(zone)?;
-            }
-            if let Some(message) = &schedule.message
-                && message.trim().is_empty()
-            {
-                bail!("{file}: schedules.{name}.message must not be blank");
-            }
-            if let Some(channel) = &schedule.channel
-                && (channel.starts_with("build-")
-                    || (!crate::board::REPO_CHANNELS.contains(&channel.as_str())
-                        && !self.channels.contains_key(channel)))
-            {
-                bail!("{file}: schedules.{name} has unknown target channel {channel}");
-            }
-        }
-        if self.channels.len() > 64 {
-            bail!("{file}: at most 64 channels are allowed");
-        }
-        for (name, channel) in &self.channels {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-                || ["general", "intake", "merges", "escalations"].contains(&name.as_str())
-                || name.starts_with("build-")
-                || name.starts_with("dm-")
-            {
-                bail!("{file}: invalid or reserved channel name `{name}`");
-            }
+        validate_routes(&self.schedules, &self.channels, file, |name, channel| {
             if channel.responder.as_deref().is_some_and(|r| {
                 r != "director"
                     && !self
-                        .custom_role(r)
+                        .custom_role(r.split(':').next().unwrap_or(r))
                         .is_some_and(|role| role.kind == Some(RoleKind::Reactive))
             }) {
                 bail!(
                     "{file}: channels.{name}.responder must name director or a configured reactive role"
                 );
             }
-        }
+            Ok(())
+        })?;
+        self.validate_policy(file)
+    }
+
+    pub(crate) fn validate_profile_tracker(&self) -> Result<()> {
+        // Profile composition validates routes against the resolved roster.
+        self.validate_policy("profile")?;
+        self.tickets.validate_identity(true)
+    }
+
+    fn validate_policy(&self, file: &str) -> Result<()> {
+        self.tickets.validate_identity(false)?;
         if self.base_branch.trim().is_empty() {
             bail!("{file}: base_branch must not be empty");
         }
@@ -2411,29 +2651,7 @@ impl Config {
             }
         }
         self.validate_linear_tickets(file)?;
-        if self.director.fallback_after_seconds == 0
-            || self.director.fallback_after_seconds > MAX_TURN_TIMEOUT_SECONDS
-        {
-            bail!(
-                "{file}: director.fallback_after_seconds must be in 1..={MAX_TURN_TIMEOUT_SECONDS}"
-            );
-        }
-        if self.director.fallback_cooldown_seconds == 0
-            || self.director.fallback_cooldown_seconds > MAX_LEASE_TTL_SECONDS as u64
-        {
-            bail!(
-                "{file}: director.fallback_cooldown_seconds must be in 1..={MAX_LEASE_TTL_SECONDS}"
-            );
-        }
-        if self.director.health_check_interval_seconds > MAX_LEASE_TTL_SECONDS as u64 {
-            bail!(
-                "{file}: director.health_check_interval_seconds must be in 0..={MAX_LEASE_TTL_SECONDS} (0 disables)"
-            );
-        }
-        if let Some(fb) = &self.director.fallback {
-            validate_runner_spec(&fb.runner)
-                .with_context(|| format!("{file}: director.fallback.runner is invalid"))?;
-        }
+        validate_director_options(&self.director, &format!("{file}: director"))?;
         if self.tickets.poll_interval_seconds < 5 {
             bail!(
                 "{file}: tickets.poll_interval_seconds must be >= 5 (got {})",
@@ -2548,6 +2766,9 @@ impl Config {
     }
 
     pub fn resolve_role(&self, role: &str) -> ResolvedRoleRunner {
+        if let Some(r) = self.roster.as_ref().and_then(|rs| rs.get(role)) {
+            return r.launch.clone();
+        }
         if role == "director" {
             return ResolvedRoleRunner {
                 runner: self.director.runner.clone(),
@@ -2596,7 +2817,12 @@ impl Config {
             .get(channel.trim().trim_start_matches('#'))
             .filter(|c| c.enabled)
             .and_then(|c| c.responder.as_deref())
-            .filter(|r| *r == "director" || self.custom_reactive(r).is_some())
+            .filter(|r| {
+                *r == "director"
+                    || self
+                        .custom_reactive(r.split(':').next().unwrap_or(r))
+                        .is_some()
+            })
     }
 
     pub fn enabled_reactive_names(&self) -> Vec<String> {
@@ -2633,6 +2859,15 @@ impl Config {
     }
 
     pub fn uses_claude_runner(&self) -> bool {
+        if let Some(rs) = &self.roster {
+            return rs.iter().any(|(_, r)| {
+                r.launch.runner == "claude"
+                    || r.project_lead
+                        .as_ref()
+                        .and_then(|d| d.fallback.as_ref())
+                        .is_some_and(|f| f.runner == "claude")
+            });
+        }
         self.roles.iter().any(|(name, r)| {
             r.kind.is_some()
                 && r.enabled.unwrap_or(true)
@@ -2667,6 +2902,14 @@ impl Config {
         base_branch: &str,
         verify_commands: &[&str],
     ) -> String {
+        let mut starter = roster::RosterDocument::generated("project-lead")
+            .expect("valid built-in roster")
+            .0;
+        starter.insert("base_branch".into(), base_branch.into());
+        let roster = toml::to_string(&starter).expect("serializable starter").replace(
+            "[roles.project-lead]\n",
+            "[roles.project-lead]\n# fallback_after_seconds = 600\n# fallback_cooldown_seconds = 1800\n# health_check_interval_seconds = 1800\n",
+        );
         let personal_note = match kind {
             LayoutKind::Personal => "# Personal setup: Git ignores this file; it is yours alone.\n",
             LayoutKind::Shared => "",
@@ -2686,23 +2929,15 @@ impl Config {
 {personal_note}# Tickets and the forge default to local (the `.autobuild` Board and local merges); add a
 # tickets or forge section only when you choose an integration.
 
-base_branch = "{base_branch}"
-
-[director]
-mode = "reactive" # "reactive" | "interactive"
-runner = "claude"
-# fallback_after_seconds = 600     # liveness deadline for reactive Director turns
-# fallback_cooldown_seconds = 1800 # auto-failover override TTL (from first fallback launch)
-# health_check_interval_seconds = 1800 # periodic Director health-check wake while builds are active or unblocked work is queued; 0 disables (ADR 016)
-
-# Optional deterministic Director fallback (ADR 009), ideally on a different provider:
-# [director.fallback]
+{roster}
+# Optional fallback for the Project Lead
+# [roles.project-lead.fallback]
 # runner = "codex"
 
 [runtime]
 max_concurrent_turns = 4   # IC (specialist) turns only; coordinators are uncapped (ADR 016)
 default_turns_budget = 75   # hard runaway backstop (ADR 013)
-review_turns_interval = 25  # soft @director review notice, no pause; 0 disables
+review_turns_interval = 25  # soft @project-lead review notice, no pause; 0 disables
 turn_timeout_seconds = 1800
 
 [ui]
@@ -2710,15 +2945,6 @@ tui = true
 
 [verify]
 {verify_block}
-
-[roles.default]
-runner = "claude"
-
-[roles.plan-reviewer]
-runner = "codex"
-
-[roles.code-reviewer]
-runner = "codex"
 "#
         )
     }
@@ -3043,12 +3269,21 @@ mod tests {
         assert!(config_warnings_from_bytes(raw).is_empty());
     }
 
+    fn load_starter(text: &str) -> Config {
+        let src = ConfigSources {
+            base: Some(text.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        assert!(config_warnings_from_sources(&src).is_empty());
+        Config::from_sources_at(&src, Path::new("./autobuild.toml")).unwrap()
+    }
+
     #[test]
     fn default_toml_template_sets_budget_and_review_interval() {
         let raw = Config::default_toml("main", &[]);
         assert!(raw.contains("default_turns_budget = 75"));
         assert!(raw.contains("review_turns_interval = 25"));
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let cfg = load_starter(&raw);
         assert_eq!(cfg.runtime.default_turns_budget, 75);
         assert_eq!(cfg.runtime.review_turns_interval, 25);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
@@ -3065,7 +3300,7 @@ mod tests {
                 .lines()
                 .any(|l| l == LINE)
         );
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let cfg = load_starter(&raw);
         assert_eq!(cfg.runtime.max_concurrent_turns, 4);
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
     }
@@ -3139,8 +3374,7 @@ mod tests {
 
         // default_toml includes a TUI-only [ui] section and parses cleanly.
         let default_raw = Config::default_toml("main-v2", &["cargo test"]);
-        let parsed_default =
-            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
+        let parsed_default = load_starter(&default_raw);
         assert_eq!(parsed_default.ui, UiConfig::default());
         assert!(config_warnings_from_bytes(default_raw.as_bytes()).is_empty());
         let ui_section: &str = default_raw
@@ -3223,9 +3457,19 @@ mod tests {
         // default_toml emits mode = "reactive" and parses to Reactive.
         let default_raw = Config::default_toml("main-v2", &["cargo test"]);
         assert!(default_raw.contains("mode = \"reactive\""));
-        let parsed_default =
-            Config::from_toml_bytes(default_raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-        assert_eq!(parsed_default.director.mode, DirectorMode::Reactive);
+        let parsed_default = load_starter(&default_raw);
+        assert_eq!(
+            parsed_default
+                .roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .mode,
+            DirectorMode::Reactive
+        );
 
         // Explicit interactive override still parses cleanly.
         let interactive_raw = b"base_branch = \"main\"\n[director]\nmode = \"interactive\"\n";
@@ -3257,6 +3501,8 @@ mod tests {
         state_labels.insert("icebox".to_string(), "autobuild:icebox".to_string());
         state_labels.insert("ready".to_string(), "autobuild:ready".to_string());
         let full = Config {
+            roster: None,
+            intake_responder: None,
             base_branch: "main-v2".to_string(),
             director: DirectorConfig {
                 mode: DirectorMode::Reactive,
@@ -3268,6 +3514,8 @@ mod tests {
             runtime: RuntimeConfig::default(),
             ui: UiConfig::default(),
             tickets: TicketsConfig {
+                namespace: None,
+                project_lead: None,
                 source: "github".to_string(),
                 command: Some(vec!["ab-tickets-github".to_string()]),
                 scope_label: Some("ab-managed".to_string()),
@@ -3474,10 +3722,10 @@ runner = "claude"
         ] {
             let err = local_err(Some(""), local);
             assert!(err.contains(want), "{local}: {err}");
-            check_local_layer(local.as_bytes(), CONFIG_FILE)
+            check_local_layer(local.as_bytes(), CONFIG_FILE, None)
                 .expect_err("local layer alone is rejected too");
         }
-        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n", CONFIG_FILE).unwrap();
+        check_local_layer(b"[runtime]\nmax_concurrent_turns = 2\n", CONFIG_FILE, None).unwrap();
     }
 
     #[test]
@@ -4477,9 +4725,41 @@ health_check_interval_seconds = 60
     #[test]
     fn default_toml_parses_cleanly_with_commented_fallback_example() {
         let raw = Config::default_toml("main", &["cargo test"]);
-        let cfg = Config::from_toml_bytes(raw.as_bytes(), Path::new("autobuild.toml")).unwrap();
-        assert!(cfg.director.fallback.is_none());
+        let cfg = load_starter(&raw);
+        assert!(
+            cfg.roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .fallback
+                .is_none()
+        );
         assert!(config_warnings_from_bytes(raw.as_bytes()).is_empty());
+        let enabled = load_starter(
+            &raw.replace(
+                "# [roles.project-lead.fallback]",
+                "[roles.project-lead.fallback]",
+            )
+            .replace("# runner =", "runner ="),
+        );
+        assert_eq!(
+            enabled
+                .roster
+                .unwrap()
+                .get("project-lead")
+                .unwrap()
+                .project_lead
+                .as_ref()
+                .unwrap()
+                .fallback
+                .as_ref()
+                .unwrap()
+                .runner,
+            "codex"
+        );
     }
 
     fn parse_cfg(raw: &str) -> Result<Config> {
@@ -4504,7 +4784,7 @@ health_check_interval_seconds = 60
         assert!(!personal.contains("[forge]") && !personal.contains("[tickets]"));
         assert!(personal.contains("Personal setup: Git ignores this file"));
         assert!(!Config::default_toml("main", &[]).contains("Personal setup"));
-        let cfg = parse_cfg(&personal).unwrap();
+        let cfg = load_starter(&personal);
         assert_eq!(cfg.forge, ForgeConfig::default());
         assert!(config_warnings_from_bytes(personal.as_bytes()).is_empty());
     }
@@ -4667,6 +4947,8 @@ health_check_interval_seconds = 60
     /// non-empty, and the value set is valid.
     fn exhaustive_config() -> Config {
         Config {
+            roster: None,
+            intake_responder: Some("director".into()),
             base_branch: "trunk".to_string(),
             director: DirectorConfig {
                 mode: DirectorMode::Interactive,
@@ -4694,6 +4976,8 @@ health_check_interval_seconds = 60
             },
             ui: UiConfig { tui: false },
             tickets: TicketsConfig {
+                namespace: Some("demo".into()),
+                project_lead: Some("director".into()),
                 source: "github".to_string(),
                 command: Some(vec!["tickets-adapter".to_string()]),
                 scope_label: Some("autobuild".to_string()),

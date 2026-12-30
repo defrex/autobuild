@@ -427,6 +427,8 @@ pub enum AppAction {
 
 #[derive(Debug, Clone)]
 pub struct App {
+    pub inspection: super::inspect::Rows,
+    pub(super) overlay: Option<super::inspect::Overlay>,
     pub builds: Vec<Build>,
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     pub queued_build_ids: HashSet<String>,
@@ -435,10 +437,12 @@ pub struct App {
     /// Non-build channels with a pending non-Lead wake (`QUEUED`).
     pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
+    ticket_aliases: std::collections::BTreeMap<String, Option<String>>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
 
     // `#general` freshness for its Pinned header
+    pub intake: Option<crate::tui::data::ReplyResponder>,
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
@@ -577,6 +581,8 @@ pub struct App {
     /// The open `New chat` DM picker (ADR 025, interface.md §2).
     pub dm_picker: Option<super::dm::DmPicker>,
     /// Enabled reactive custom roles `(name, description)` the user can DM.
+    pub project_leads: Vec<crate::service::ProjectLeadStatus>,
+    pub explicit_roster: bool,
     pub dm_reactive_roles: Vec<(String, String)>,
     /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
     pub dm_harnesses: Vec<super::data::DmHarness>,
@@ -605,14 +611,18 @@ pub fn colorterm_supports_truecolor(colorterm: Option<&str>) -> bool {
 impl App {
     pub fn new(fixture_label: Option<String>) -> Self {
         Self {
+            inspection: Default::default(),
+            overlay: None,
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
             channel_turns: BTreeMap::new(),
             queued_channels: BTreeSet::new(),
             tickets: Vec::new(),
+            ticket_aliases: Default::default(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
+            intake: Some(crate::tui::data::ReplyResponder::legacy()),
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
@@ -693,6 +703,8 @@ impl App {
             restart_click_holder: None,
             restart_foreground: false,
             dm_picker: None,
+            project_leads: Vec::new(),
+            explicit_roster: false,
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),
@@ -716,7 +728,7 @@ impl App {
         if self.test_modal_open {
             return true;
         }
-        self.dm_picker.is_some()
+        self.dm_picker.is_some() || self.overlay.is_some()
     }
 
     /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
@@ -749,14 +761,17 @@ impl App {
     }
 
     pub fn apply_snapshot(&mut self, snap: TuiDataSnapshot) {
+        self.refresh_inspection(snap.inspection);
         self.builds = snap.builds;
         self.build_turn_runs = snap.build_turn_runs;
         self.queued_build_ids = snap.queued_build_ids;
         self.channel_turns = snap.channel_turns;
         self.queued_channels = snap.queued_channels;
         self.tickets = snap.tickets;
+        self.ticket_aliases = snap.ticket_links;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
+        self.intake = snap.intake;
         self.director_last_seen_at = snap.director_last_seen_at;
         self.runner_overrides = snap.runner_overrides;
         self.build_runner_overrides = snap.build_runner_overrides;
@@ -772,6 +787,8 @@ impl App {
         self.loaded_channel_receipt = snap.loaded_channel_receipt;
         self.loaded_channel_reply_state = snap.loaded_channel_reply_state;
         self.channel_config = snap.channel_config;
+        self.project_leads = snap.project_leads;
+        self.explicit_roster = snap.explicit_roster;
         self.dm_reactive_roles = snap.dm_reactive_roles;
         self.dm_harnesses = snap.dm_harnesses;
         self.chat_agents = snap.chat_agents;
@@ -876,7 +893,7 @@ impl App {
     }
 
     /// The Channels-selected channel id, or `None` when an agent turn is selected.
-    fn selected_channel_id(&self) -> Option<&str> {
+    pub(super) fn selected_channel_id(&self) -> Option<&str> {
         match &self.selected_feed {
             FeedLoadTarget::Channel(cid) => Some(cid.as_str()),
             FeedLoadTarget::Agent(_) => None,
@@ -1125,7 +1142,11 @@ impl App {
     /// non-aborted child build).
     pub fn is_integration_branch(&self, build: &Build) -> bool {
         self.builds.iter().any(|other| {
-            other.id != build.id && other.target_branch == build.branch && other.status != "aborted"
+            build.branch.is_some()
+                && other.repository_id == build.repository_id
+                && other.id != build.id
+                && other.target_branch == build.branch
+                && other.status != "aborted"
         })
     }
 
@@ -1134,32 +1155,31 @@ impl App {
     pub fn visible_build_rows(&self) -> Vec<BuildTreeRow<'_>> {
         let visible = self.visible_builds();
         let visible_ids: HashSet<&str> = visible.iter().map(|b| b.id.as_str()).collect();
-        let branch_to_visible_parent: HashMap<&str, &str> = visible
-            .iter()
-            .map(|b| (b.branch.as_str(), b.id.as_str()))
-            .collect();
-
         let mut all_children_by_branch: HashMap<&str, Vec<&Build>> = HashMap::new();
-        for b in &self.builds {
-            all_children_by_branch
-                .entry(b.target_branch.as_str())
-                .or_default()
-                .push(b);
-        }
-
         let mut visible_children: HashMap<&str, Vec<&Build>> = HashMap::new();
-        let mut roots: Vec<&Build> = Vec::new();
-        for b in &visible {
-            if let Some(&parent_id) = branch_to_visible_parent.get(b.target_branch.as_str())
-                && parent_id != b.id
+        let mut roots = Vec::new();
+        for b in &self.builds {
+            let mut parents = visible.iter().filter(|p| {
+                p.id != b.id
+                    && p.repository_id == b.repository_id
+                    && p.branch.is_some()
+                    && p.branch == b.target_branch
+            });
+            if let Some(parent) = parents.next()
+                && parents.next().is_none()
             {
-                visible_children.entry(parent_id).or_default().push(b);
-            } else {
+                all_children_by_branch
+                    .entry(&parent.id)
+                    .or_default()
+                    .push(b);
+                if visible_ids.contains(b.id.as_str()) {
+                    visible_children.entry(&parent.id).or_default().push(b);
+                }
+            } else if visible_ids.contains(b.id.as_str()) {
                 roots.push(b);
             }
         }
-
-        roots.sort_by_key(|b| !all_children_by_branch.contains_key(b.branch.as_str()));
+        roots.sort_by_key(|b| !all_children_by_branch.contains_key(b.id.as_str()));
 
         let mut rows = Vec::with_capacity(visible.len());
         let mut visited: HashSet<&str> = HashSet::new();
@@ -1180,7 +1200,7 @@ impl App {
                 return;
             }
             let all_kids = all_children_by_branch
-                .get(node.branch.as_str())
+                .get(node.id.as_str())
                 .map(|v| {
                     v.iter()
                         .copied()
@@ -1611,12 +1631,22 @@ impl App {
     /// pane focused, pinning it when it is not in the sidebar. An unknown id leaves the
     /// screen unchanged with a warning notice.
     pub(crate) fn open_ticket_link(&mut self, raw: &str) -> AppAction {
-        let canonical = self
-            .tickets
-            .iter()
-            .find(|t| t.id == raw)
-            .or_else(|| self.tickets.iter().find(|t| t.id.eq_ignore_ascii_case(raw)))
-            .map(|t| t.id.clone());
+        let canonical = match self.ticket_aliases.get(raw) {
+            Some(None) => {
+                self.set_notice(
+                    format!("Ambiguous ticket {raw}, use a qualified link"),
+                    true,
+                );
+                return AppAction::None;
+            }
+            Some(Some(id)) => Some(id.clone()),
+            None => self
+                .tickets
+                .iter()
+                .find(|t| t.id == raw)
+                .or_else(|| self.tickets.iter().find(|t| t.id.eq_ignore_ascii_case(raw)))
+                .map(|t| t.id.clone()),
+        };
         let Some(canonical) = canonical else {
             self.set_notice(format!("Ticket {raw} not found"), true);
             return AppAction::None;
@@ -1785,6 +1815,9 @@ impl App {
         // The DM picker takes every other key while open (so `u` types into `To: @…`).
         if self.dm_picker.is_some() {
             return self.handle_dm_picker_key(key);
+        }
+        if let Some(action) = self.inspect_key(key) {
+            return action;
         }
         if let Some(action) = self.update_hotkey(key) {
             return action;
@@ -2490,6 +2523,9 @@ impl App {
 
     /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
+        if self.overlay.is_some() {
+            return AppAction::None;
+        }
         let pos = Position::new(mouse.column, mouse.row);
 
         // The Update modal swallows every mouse event it does not handle.
@@ -3828,19 +3864,23 @@ mod tests {
     #[test]
     fn visible_build_rows_excludes_aborted_children_from_total_children() {
         let make_build = |id: &str, slug: &str, target: &str, branch: &str, status: &str| Build {
+            repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
+            project_lead_instance_id: "director".into(),
             id: id.to_string(),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: target.to_string(),
-            branch: branch.to_string(),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some(target.to_string()),
+            branch: Some(branch.to_string()),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: "coding".to_string(),
             summary: String::new(),
             head_sha: None,
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".to_string(),
+            verify_status: Some("none".to_string()),
             blocked_reason: None,
             turns_used: 0,
             turns_budget: 25,
@@ -3871,19 +3911,23 @@ mod tests {
 
     fn make_test_build(slug: &str, status: &str) -> Build {
         Build {
+            repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
+            project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: "main-v2".to_string(),
-            branch: format!("ab/{slug}"),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some("main-v2".to_string()),
+            branch: Some(format!("ab/{slug}")),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: "coding".to_string(),
             summary: String::new(),
             head_sha: None,
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".to_string(),
+            verify_status: Some("none".to_string()),
             blocked_reason: None,
             turns_used: 0,
             turns_budget: 25,
@@ -3923,17 +3967,22 @@ mod tests {
 
     fn make_test_snapshot(builds: Vec<Build>, channels: Vec<TuiChannelSummary>) -> TuiDataSnapshot {
         TuiDataSnapshot {
+            inspection: Default::default(),
             builds,
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
             channel_turns: BTreeMap::new(),
             queued_channels: Default::default(),
             tickets: Vec::new(),
+            ticket_links: Default::default(),
             channels,
             active_turn_runs: Vec::new(),
+            project_leads: Vec::new(),
+            explicit_roster: false,
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),
+            intake: Some(crate::tui::data::ReplyResponder::legacy()),
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
@@ -4765,6 +4814,8 @@ mod tests {
         app.loaded_channel_reply_state = ChannelReplyState::Replying;
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: crate::board::VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_alpha".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -4825,6 +4876,8 @@ mod tests {
     fn test_receipt() -> LoadedVerifyReceipt {
         LoadedVerifyReceipt {
             receipt: crate::board::VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_a".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -5373,6 +5426,17 @@ mod tests {
         assert_eq!(app.selected_ticket_id.as_deref(), Some("T-42"));
     }
 
+    #[test]
+    fn qualified_link_wins_over_an_ambiguous_short_id() {
+        let mut app = ticket_app();
+        app.ticket_aliases.insert("25".into(), None);
+        app.ticket_aliases
+            .insert("ab1.61.3235".into(), Some("T-2".into()));
+        app.open_ticket_link("25");
+        assert!(!app.tickets_open);
+        app.open_ticket_link("ab1.61.3235");
+        assert_eq!(app.selected_ticket_id.as_deref(), Some("T-2"));
+    }
     #[test]
     fn missing_ticket_link_warns_and_keeps_the_screen() {
         let mut app = ticket_app();

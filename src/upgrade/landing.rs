@@ -549,11 +549,16 @@ impl Landing<'_> {
         Ok(Outcome::EscalateTier2)
     }
     fn complete(&mut self, p: &mut Pr, changed: bool) -> Result<Outcome> {
-        let n = Notice::Quiet(format!(
-            "Merged {}{}",
-            label(p),
-            if changed { " at a different head" } else { "" }
-        ));
+        if changed {
+            // Record an observed external landing without authorizing sync or restart.
+            let notice = Notice::Quiet(format!(
+                "Merged {} externally at a different head or destination. Check the landing manually.",
+                label(p)
+            ));
+            self.advance(p, "merged", Some(notice))?;
+            return Ok(Outcome::ManualRequired);
+        }
+        let n = Notice::Quiet(format!("Merged {}", label(p)));
         if p.pm.is_some() {
             p.sync_status = Some("pending".into())
         }
@@ -617,7 +622,12 @@ impl Landing<'_> {
             "tracked PR identity mismatch"
         );
         if pr.merged || pr.state == PrState::Merged {
-            self.complete(p, pr.head_sha != p.head_sha)?;
+            self.complete(
+                p,
+                pr.head_sha != p.head_sha
+                    || pr.head_branch != p.branch
+                    || pr.base_branch != p.target_branch,
+            )?;
             return Ok(());
         }
         let status = got
@@ -681,7 +691,10 @@ impl Landing<'_> {
         {
             return Ok(());
         }
-        let result = client.pr_merge(&PrMergeParams {
+        let result = client.merge_checked(&PrMergeParams {
+            expected_head_branch: Some(p.branch.clone()),
+            expected_base_branch: Some(p.target_branch.clone()),
+            pr_url: p.pr_url.clone(),
             pr_number: p.pr_number,
             head_sha: p.head_sha.clone(),
             auto_merge: Some(auto),

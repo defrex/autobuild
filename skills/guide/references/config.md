@@ -2,14 +2,20 @@
 
 # `autobuild.toml` Reference
 
+## Checkout role migration
+
+Only checkout primaries can pair `role_version = 1` with `director_migration = { version = 1, project_lead = "project-lead" }`. This Project Lead keeps the separate Director launch and skips shared runner defaults. Keep private overrides in local `[director]`, including fallback. If the old primary omitted the entire roles map, the marker also carries `implicit_reviewers = true` so a local roles table still replaces the implicit Codex reviewer defaults. Local `[roles.director]` launch fields remain ignored even when the preferred name is `director`. Move other keys out of that table. Never combine local `[director]` and a renamed launch override. Local role structure blocks conversion.
+
 The primary config lives at `autobuild.toml` (shared: repository policy, commit it) or `.autobuild/autobuild.toml` (personal: ignored, yours alone), never both; the schema is the same.
 Both present is an error: Autobuild never merges them, so move the unwanted one aside.
 `ab init` writes a starter file when no primary exists: `.autobuild/autobuild.toml` by default, `autobuild.toml` with `ab init --shared` or in a checkout that already vendors `.agents/skills`.
-Every key is optional and has a default.
+Fresh files declare eight roles. Keep the declarations you need. Each named role requires a kind and omission removes it from the roster.
+
+A channel responder may name an existing qualified reactive instance such as `ops:west`. A bare role routes to its default. All instances of a reactive role share its runner configuration and `max_turns_per_hour`. Use `ab role resume ops` to reset that shared breaker.
 In the primary, an unknown key is a warning, never an error, and many 1.x keys get a targeted migration hint.
 `ab up` reloads the primary and `.autobuild/local.toml` while running; a few settings (such as adapters) apply on the next start.
 
-Every example below is a valid 2.0 file on its own.
+The standard TOML examples are standalone 2.0 files. An explicit roster replaces the implicit roles in that checkout.
 
 ## Top Level
 
@@ -18,6 +24,8 @@ base_branch = "main" # the branch builds target by default
 ```
 
 ## `[director]`
+
+This table is for unversioned checkouts. In a generated primary edit `[roles.project-lead]` and `[roles.project-lead.fallback]` instead. See [Explicit roster](#explicit-roster).
 
 ```toml
 [director]
@@ -179,7 +187,7 @@ args = ["--example-flag"]
 ```
 
 - A role falls back to `[roles.default]` field by field.
-- The Director's runner comes from `[director]`, not from `[roles.default]`.
+- In unversioned checkouts the Director uses `[director]`. Fresh Project Leads inherit launch fields from `[roles.default]`.
 
 ## `[hooks.<name>]`
 
@@ -210,7 +218,7 @@ enabled = true
 | Event | Fires when |
 |---|---|
 | `message.general`, `message.intake`, `message.merges`, `message.escalations` | A message is posted in that channel. |
-| `message.build` | A message is posted in a build's channel (`#<slug>`, or `#build-<slug>` for older builds; `build` and `ticket` are set). |
+| `message.build` | A message is posted in the recorded ticket channel (`build` and `ticket` are set). |
 | `message.other` | A message is posted in any other channel. |
 | `briefing.needs_input` | The Briefing is set and a line starts with `NEEDS YOUR INPUT` or `NEEDS INPUT` (case-insensitive). |
 | `briefing.updated` | The Briefing is set to anything else. |
@@ -523,3 +531,51 @@ first valid instant once; autumn folds fire at the earlier instant once.
 without posting; `"each"` replays the newest 100 occurrences chronologically and
 escalates the exact earlier count dropped. Posts use author `schedule:<name>` and
 wake responders and mentions with reason `schedule`.
+
+## Explicit roster
+
+New personal and shared primaries start with `role_version = 1`. They declare a reactive `project-lead` with the Director skill, an assignment-only Build Lead and six assignment-only specialists. Both reviewers run Codex. Only coder and reconciler have write access. No schedules or hooks start by default. For an existing primary use the [migration recipe](cookbook.md#migrate-an-existing-director). Set `intake_responder` there to a bare reactive role or Project Lead. The default exists only with one bare Project Lead. See [Assign Project Leads](cookbook.md#assign-project-leads).
+
+This subset gives `shop-lead` the Director skill and the checkout as its home. It inherits the runner and clears the default arguments. The Build Lead inherits the arguments and has no bare instance. Omitted specialists stay absent.
+
+```toml-roster
+role_version = 1
+
+[roles.default]
+runner = "codex"
+args = ["--verbose"]
+home = "."
+
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["briefing", "builds", "merge", "spawn", "runners", "timezone"]
+args = []
+
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+allow = ["spawn"]
+assignment_only = true
+instantiable = true
+```
+
+Runner, model, arguments and home inherit independently. A skill grants no permissions. Roles default to singletons. Keep role definitions in the primary and reserve local role overrides for runner, model, arguments and Project Lead mode, fallback and timers.
+
+## Machine-local profiles
+
+Use `profile_version = 1`, `state_dir` and optional `[checkouts]`, `[inline]` and `[imports.<id>]`. Paths start beside the profile. Inline and standalone team files require `role_version = 1`. Standalone files resolve homes and skills beside themselves. Each import selects one team `file` or existing `checkout`. Map original names to local names in `repos`, `trackers`, `roles`, `channels`, `schedules` and `hooks`. Include dependencies explicitly. Checkout repo and tracker keys are both `default`. Keep that repo on its own checkout.
+
+Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional `tracker`. Trackers use the tickets schema. Inline enabled entries participate automatically. Inspect `origins` in [the profile recipe](cookbook.md#preview-shop-and-private-docs-together) for primary, default, local or runtime provenance. Existing primary and local files stay in place.
+
+## Activating a profile
+
+Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected reactive agents, chats, timers, channels and hooks participate. Set `project_lead` on a tracker to route ready notices. Use a stable `namespace` for command trackers, Linear workspaces and GitHub without an explicit repo. The supervisor watches tickets and repository forges. Project Lead dispatch and schedules remain unavailable. Set a default role's `home` relative to its source. Set `assignment_only = true` to omit the default and `instantiable = true` to permit creation. A managed creator also needs `allow = ["spawn"]`. Restore a missing or replaced directory at its original path to release the hold.
+
+The optional top-level `[runtime]` table accepts `max_concurrent_turns` (positive, default 4) and `turn_timeout_seconds` (1–2592000, default 1800). These limits reload for future launches. The concurrency limit counts standalone helpers including follow-ups. Defaults and chats have independent admission. See [plain folders](cookbook.md#delegate-work-in-plain-folders).
+
+## Landing named changes
+
+Check the selected checkout’s forge provider and merge_policy for each named change. Under human policy, request a human merge and wait for confirmation. The assigned Project Lead can record a confirmed landing with `ab merge complete <slug> --change <name>`.
+
+In [Shared Shop](cookbook.md#shared-shop) the team owns repository names, setup and verify commands, tracker routing, role kinds, homes and grants. The profile owns machine paths, Board state, runtime limits and import maps. A role's `allow` grants operations such as `builds` or `merge` independently of its skill. Keep review criteria, escalation judgment and joint acceptance instructions in the skill or prompt. A relative skill path such as `instructions/coder.md` starts at the team file's directory. Setup and verification run in the selected worktree. Runner-native files such as AGENTS.md are discovered from the launch directory. A prompt may mention only roles selected from its own source. Use live messages for cross-team delegation.

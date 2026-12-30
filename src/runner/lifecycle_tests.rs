@@ -306,13 +306,13 @@ fn resume_env_is_set_on_resume_and_removed_on_fresh_turns() {
     fresh
         .env("AB_RESUME_SESSION_ID", "stale")
         .env("AB_RESUME_FROM_TURN_ID", "stale");
-    apply_turn_env_for(&mut fresh, &req, &LaunchMode::fresh());
+    apply_turn_env_for(&mut fresh, &req, &LaunchMode::fresh()).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = fresh.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_RESUME_SESSION_ID")), Some(&None));
     assert_eq!(envs.get(OsStr::new("AB_RESUME_FROM_TURN_ID")), Some(&None));
 
     let mut resumed = Command::new("true");
-    apply_turn_env_for(&mut resumed, &req, &resume("sess-42"));
+    apply_turn_env_for(&mut resumed, &req, &resume("sess-42")).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = resumed.get_envs().collect();
     assert_eq!(
         envs.get(OsStr::new("AB_RESUME_SESSION_ID")),
@@ -324,7 +324,7 @@ fn resume_env_is_set_on_resume_and_removed_on_fresh_turns() {
     );
 
     let mut director = Command::new("true");
-    apply_interactive_director_env(&mut director, tmp.path());
+    apply_interactive_director_env(&mut director, tmp.path(), tmp.path()).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_RESUME_SESSION_ID")), Some(&None));
 
@@ -352,7 +352,7 @@ fn custom_runner_env_sets_model_and_runner_and_clears_elsewhere() {
         let mut cmd = Command::new("true");
         cmd.env("AB_MODEL", "stale-model")
             .env("AB_RUNNER", "stale-runner");
-        apply_turn_env_for(&mut cmd, &req, &LaunchMode::fresh());
+        apply_turn_env_for(&mut cmd, &req, &LaunchMode::fresh()).unwrap();
         cmd.get_envs()
             .map(|(k, v)| {
                 (
@@ -382,7 +382,7 @@ fn custom_runner_env_sets_model_and_runner_and_clears_elsewhere() {
 
     let mut director = Command::new("true");
     director.env("AB_MODEL", "stale").env("AB_RUNNER", "stale");
-    apply_interactive_director_env(&mut director, tmp.path());
+    apply_interactive_director_env(&mut director, tmp.path(), tmp.path()).unwrap();
     let envs: BTreeMap<&OsStr, Option<&OsStr>> = director.get_envs().collect();
     assert_eq!(envs.get(OsStr::new("AB_MODEL")), Some(&None));
     assert_eq!(envs.get(OsStr::new("AB_RUNNER")), Some(&None));
@@ -868,4 +868,45 @@ fn escaped_descendant_only_detaches_readers_and_footer_stays_last() {
     let text = transcript(tmp.path(), &out);
     let footer = parse_authoritative_footer(&text).unwrap();
     assert!(text.ends_with(&footer.render()), "{text}");
+}
+
+#[test]
+fn managed_board_binding_replaces_inherited_launch_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut ctx = crate::context::RuntimeContext::legacy(&root).unwrap();
+    let _admission = ctx.admit(&[]).unwrap();
+    let req = request(&root, "trn_board", "sh:true", 5);
+    for interactive in [false, true] {
+        let mut command = Command::new("true");
+        command
+            .env("AB_PROFILE", "stale")
+            .env("AB_RESTART_RECORD", "stale");
+        if interactive {
+            apply_interactive_director_env(&mut command, &root, &root).unwrap();
+        } else {
+            apply_turn_env_for(&mut command, &req, &LaunchMode::fresh()).unwrap();
+        }
+        let vars: BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            vars[OsStr::new("AB_BOARD_ID")],
+            Some(OsStr::new(&ctx.identity.id))
+        );
+        assert_eq!(
+            vars[OsStr::new("AB_BOARD_STATE")],
+            Some(ctx.identity.state.as_os_str())
+        );
+        assert_eq!(vars[OsStr::new("AB_HOME")], Some(root.as_os_str()));
+        assert_eq!(vars[OsStr::new("AB_REPO")], Some(OsStr::new("default")));
+        assert_eq!(vars[OsStr::new("AB_PROFILE")], None);
+        assert_eq!(vars[OsStr::new("AB_RESTART_RECORD")], None);
+    }
 }

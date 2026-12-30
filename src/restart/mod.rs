@@ -32,6 +32,7 @@ pub const LAUNCH_ENV_VARS: &[&str] = &[
     ENV_NPM_WRAPPER_ANCHOR,
     ENV_NPM_WRAPPER_PKG,
     ENV_RESTART_COUNT,
+    RECORD,
 ];
 
 /// The npm resolver, run as `node -e <src> <anchor> <pkg>`. It resolves the wrapper package fresh
@@ -55,6 +56,7 @@ pub struct NpmLaunch {
 /// Everything a restart needs, captured before any upgrade can replace the binary.
 #[derive(Debug, Clone)]
 pub struct LaunchContext {
+    binding: Option<RestartBinding>,
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
     /// `argv[0]` resolved lexically (never `/proc/self/exe`).
@@ -67,7 +69,41 @@ pub struct LaunchContext {
     pub started: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RestartBinding {
+    identity: crate::context::Identity,
+    primary: Option<PathBuf>,
+}
+impl RestartBinding {
+    pub(crate) fn check(&self, identity: &crate::context::Identity) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            *self == Self::capture(identity)? && !identity.id.is_empty(),
+            "Board identity or bindings changed during restart"
+        );
+        Ok(())
+    }
+
+    fn capture(identity: &crate::context::Identity) -> anyhow::Result<Self> {
+        let primary = identity
+            .legacy
+            .as_ref()
+            .map(|root| {
+                crate::config::resolve_layout(root)
+                    .layout()
+                    .map(|l| l.primary_path())
+            })
+            .transpose()?;
+        Ok(Self {
+            identity: identity.clone(),
+            primary,
+        })
+    }
+}
 impl LaunchContext {
+    pub fn bind(&mut self, identity: &crate::context::Identity) -> anyhow::Result<()> {
+        self.binding = Some(RestartBinding::capture(identity)?);
+        Ok(())
+    }
     /// Captures this process's launch (call first thing in `ab up`).
     pub fn capture() -> Self {
         let argv: Vec<OsString> = std::env::args_os().collect();
@@ -98,6 +134,7 @@ impl LaunchContext {
             _ => None,
         };
         Self {
+            binding: None,
             npm_wrapper: non_empty(ENV_NPM_WRAPPER).is_some_and(|v| v == "1"),
             restart_count: non_empty(ENV_RESTART_COUNT)
                 .and_then(|v| v.to_str().and_then(|s| s.parse().ok()))
@@ -241,6 +278,20 @@ pub fn restart_process(ctx: &LaunchContext) -> ! {
             std::process::exit(1);
         }
         RestartPlan::ExitForWrapper => {
+            if let Some(path) = std::env::var_os(RECORD) {
+                if let Err(e) = write_record(ctx, Path::new(&path)) {
+                    eprintln!("restart record failed: {e:#}");
+                    std::process::exit(1)
+                }
+            } else if ctx
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.identity.profile.is_some())
+                || restart_args(&ctx.argv) != ctx.argv
+            {
+                eprintln!("restart requires a newer npm wrapper");
+                std::process::exit(1);
+            }
             eprintln!("[ab up] restarting through the npm wrapper");
             std::process::exit(AB_EXIT_RESTART);
         }
@@ -252,11 +303,27 @@ pub fn restart_process(ctx: &LaunchContext) -> ! {
             if let Some(a0) = ctx.argv.first() {
                 cmd.arg0(a0);
             }
+            let dir = tempfile::Builder::new()
+                .prefix("ab-restart-")
+                .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .tempdir()
+                .unwrap_or_else(|e| {
+                    eprintln!("restart directory failed: {e}");
+                    std::process::exit(1)
+                });
+            let path = dir.path().join("record");
+            if let Err(e) = write_record(ctx, &path) {
+                drop(dir);
+                eprintln!("restart record failed: {e:#}");
+                std::process::exit(1)
+            }
             let err = cmd
-                .args(ctx.argv.iter().skip(1))
+                .env(RECORD, path)
+                .args(restart_args(&ctx.argv[1..]))
                 .current_dir(&ctx.cwd)
                 .env(ENV_RESTART_COUNT, count.to_string())
                 .exec();
+            drop(dir);
             eprintln!(
                 "[ab up] restart failed: could not exec {}: {err}; run `ab up` again",
                 exe.display()
@@ -272,6 +339,119 @@ pub fn restart_process(ctx: &LaunchContext) -> ! {
             std::process::exit(1);
         }
     }
+}
+
+const RECORD: &str = "AB_RESTART_RECORD";
+fn restart_args(args: &[OsString]) -> Vec<OsString> {
+    let mut iter = args.iter();
+    let mut result = vec![];
+    while let Some(arg) = iter.next() {
+        if arg == "--handoff-from" {
+            iter.next();
+            continue;
+        }
+        if !arg.as_encoded_bytes().starts_with(b"--handoff-from=") {
+            result.push(arg.clone())
+        }
+    }
+    result
+}
+
+fn private_record(path: &Path) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let dir = path.parent().context("missing restart directory")?;
+    ensure!(
+        path.is_absolute()
+            && path.file_name().is_some_and(|n| n == "record")
+            && dir
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("ab-restart-"))
+            && dir.symlink_metadata()?.is_dir(),
+        "invalid restart record location"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        ensure!(
+            meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
+            "restart directory must be private"
+        );
+        if path.try_exists()? {
+            let file = path.symlink_metadata()?;
+            ensure!(
+                file.is_file()
+                    && file.mode() & 0o077 == 0
+                    && file.uid() == meta.uid()
+                    && file.nlink() == 1,
+                "unsafe restart record"
+            );
+        }
+    }
+    Ok(())
+}
+pub fn validate_record(
+    ctx: &mut crate::context::RuntimeContext,
+    grant: bool,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let identity = &ctx.identity;
+    let count = std::env::var_os(ENV_RESTART_COUNT)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string_lossy().parse::<u32>())
+        .transpose()
+        .context("invalid AB_RESTART_COUNT")?
+        .unwrap_or_default();
+    let path = std::env::var_os(RECORD).map(PathBuf::from);
+    let present = match &path {
+        Some(p) => p.try_exists()? || p.is_symlink(),
+        None => false,
+    };
+    ensure!(
+        !grant || (!present && count == 0),
+        "cannot replay --handoff-from during restart"
+    );
+    if !present {
+        ensure!(
+            count == 0 || (identity.profile.is_none() && path.is_none()),
+            "missing required restart record"
+        );
+        return Ok(());
+    }
+    let path = path.unwrap();
+    ensure!(
+        path.is_absolute() && path.symlink_metadata()?.is_file() && count > 0,
+        "unexpected restart record"
+    );
+    private_record(&path)?;
+    let bytes = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    if std::env::var_os(ENV_NPM_WRAPPER).is_none()
+        && let Some(dir) = path.parent()
+        && dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("ab-restart-"))
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
+    let expected: RestartBinding = serde_json::from_slice(&bytes)?;
+    expected.check(identity)?;
+    ctx.restart_binding = Some(expected);
+    Ok(())
+}
+fn write_record(ctx: &LaunchContext, path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    private_record(path)?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing restart directory")?)?;
+    serde_json::to_writer(
+        &mut tmp,
+        ctx.binding.as_ref().context("missing launch identity")?,
+    )?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

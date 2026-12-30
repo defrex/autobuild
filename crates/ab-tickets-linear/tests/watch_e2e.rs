@@ -182,7 +182,7 @@ impl E {
 
     fn commit_and_verify(&self, slug: &str) {
         let detail = self.svc.build_show(Some(slug)).unwrap();
-        let wt = PathBuf::from(&detail.build.worktree_path);
+        let wt = PathBuf::from(detail.build.worktree_path.as_deref().unwrap());
         fs::write(wt.join(format!("{slug}.txt")), "change\n").unwrap();
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-m", "implement"]);
@@ -342,8 +342,8 @@ fn e2e_watch_intake_lifecycle_and_rate_limits() {
     let seen = e.polls().len();
     {
         let mut m = e.mock();
-        m.force_rate_limit("AbIssueDelta", now_ms() + 1_000);
-        m.force_rate_limit("AbIssueList", now_ms() + 1_000);
+        m.force_live_rate_limit("AbIssueDelta", Duration::from_secs(1));
+        m.force_live_rate_limit("AbIssueList", Duration::from_secs(1));
     }
     assert!(wait_until_ok(BOUND, || e
         .polls()

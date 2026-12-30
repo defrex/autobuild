@@ -119,16 +119,7 @@ fn build_history_is_snapshotted_at_event_time() {
         )
         .unwrap();
     // 3. A combined stage + status update.
-    board
-        .update_build_fields(
-            "snap",
-            Some("merged"),
-            Some("done"),
-            Some("Landed"),
-            Some(None),
-            None,
-        )
-        .unwrap();
+    board.conn().execute("UPDATE builds SET status='merged',stage='done',summary='Landed',blocked_reason=NULL,updated_at=? WHERE slug='snap'",[crate::board::now_rfc3339()]).unwrap();
     // 4. Later mutations of every referent.
     board
         .conn()
@@ -171,8 +162,9 @@ fn build_history_is_snapshotted_at_event_time() {
     let build_ref = json!({
         "id": build.id, "slug": "snap", "ticket_id": ticket.id,
         "branch": "ab/snap", "target_branch": "main",
+        "completion_mode":"automatic","change_count":1,
     });
-    let ticket_ref = json!({ "id": ticket.id, "title": "Original title" });
+    let ticket_ref = json!({ "id": ticket.id, "title": "Original title","canonical_id":ticket.id,"source_id":"local:board" });
     for (_, p) in &rows {
         assert_eq!(p["build"], build_ref);
         assert_eq!(
@@ -353,7 +345,10 @@ fn orphaned_builds_are_journaled_with_the_health_wake_only() {
     assert_eq!(rows[0].build_id.as_deref(), Some(orphan.id.as_str()));
     let p = &rows[0].payload;
     assert_eq!(p["build"]["slug"], "orph");
-    assert_eq!(p["ticket"], json!({"id": ticket.id, "title": "Orphan"}));
+    assert_eq!(
+        p["ticket"],
+        json!({"id": ticket.id, "title": "Orphan","source_id":"local:board","canonical_id":ticket.id})
+    );
     assert_eq!(p["status"], "active");
     assert_eq!(p["stage"], "init");
     assert_eq!(p["last_post_author"], "lead:orph");
@@ -410,15 +405,35 @@ fn fixture_db(dir: &Path, sql: &str) -> std::path::PathBuf {
 fn table_rows(conn: &Connection, table: &str) -> Vec<String> {
     // `channels` gains the nullable `peer` (ADR 025) and `archived_at` (ADR 027) columns in
     // migration; compare the columns the fixture had (callers assert both are NULL separately).
-    let cols = if table == "channels" {
+    let table = if table == "builds"
+        && Board::table_columns(conn, "changes")
+            .unwrap()
+            .contains("id")
+    {
+        "build_compat"
+    } else {
+        table
+    };
+    let cols = if table == "build_compat" {
+        "id,slug,ticket_id,target_branch,branch,worktree_path,status,stage,summary,head_sha,verify_receipt_id,verify_sha,verify_status,blocked_reason,turns_used,turns_budget,merge_approved_by,merge_approved_sha,merge_approved_at,created_at,updated_at,pr_url,pr_number,pr_state,pr_head_sha,merge_approval_json"
+    } else if table == "channels" {
         "id, kind, build_id, pinned_summary, created_at"
     } else {
         "*"
     };
+    let order = if table == "build_compat" {
+        "id"
+    } else {
+        "rowid"
+    };
     let mut stmt = conn
-        .prepare(&format!("SELECT {cols} FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT {cols} FROM {table} ORDER BY {order}"))
         .unwrap();
-    let n = stmt.column_count();
+    let n = stmt
+        .column_names()
+        .iter()
+        .take_while(|n| !matches!(**n, "lead_instance_id" | "author_instance_id" | "source_id"))
+        .count();
     stmt.query_map([], |r| {
         let mut cols = Vec::new();
         for i in 0..n {
@@ -444,7 +459,9 @@ fn migrates_a_real_pre_hooks_board() {
             .collect()
     };
     let mut board = Board::open(&path).unwrap();
-    board.migrate().unwrap();
+    board
+        .migrate_as(false, &[crate::board::changes::fixture()])
+        .unwrap();
     assert_event_log_objects(board.conn());
     assert!(Board::schema_is_current(board.conn()).unwrap());
     let after: Vec<Vec<String>> = ["tickets", "builds", "channels", "messages"]
@@ -452,6 +469,14 @@ fn migrates_a_real_pre_hooks_board() {
         .map(|t| table_rows(board.conn(), t))
         .collect();
     assert_eq!(before, after, "existing data is untouched");
+    assert!(
+        !board
+            .conn()
+            .prepare("SELECT 1 FROM tickets WHERE canonical_id IS NOT id")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
     let with_peer: i64 = board
         .conn()
         .query_row(
@@ -488,7 +513,9 @@ fn tickets_rebuild_runs_with_event_triggers_present() {
         assert!(Board::tickets_needs_migration(&conn).unwrap());
     }
     let mut board = Board::open(&path).unwrap();
-    board.migrate().unwrap();
+    board
+        .migrate_as(false, &[crate::board::changes::fixture()])
+        .unwrap();
     assert!(!Board::tickets_needs_migration(board.conn()).unwrap());
     assert_event_log_objects(board.conn());
     let ddl: String = board
@@ -522,9 +549,15 @@ fn tickets_rebuild_runs_with_event_triggers_present() {
 fn prior_binary_writes_fire_the_triggers() {
     let dir = TempDir::new().unwrap();
     let path = fixture_db(dir.path(), PRE_HOOKS_FIXTURE);
-    Board::open_and_init(&path).unwrap();
+    Board::open_with_checkouts(&path, false, &[crate::board::changes::fixture()]).unwrap();
     // A connection that never migrates runs an older binary's statements.
-    let raw = Connection::open(&path).unwrap();
+    let old = Connection::open(&path).unwrap();
+    assert!(
+        old.execute("UPDATE builds SET status='aborted'", [])
+            .is_err()
+    );
+    let writer = Board::open(&path).unwrap();
+    let raw = writer.conn();
     raw.execute(
         "INSERT INTO messages (channel_id, author, body, created_at) VALUES ('escalations', 'system', 'old', 'x')",
         [],

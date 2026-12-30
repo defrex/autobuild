@@ -25,7 +25,7 @@ pub const NON_TERMINAL_BUILD_WHERE: &str = "status NOT IN ('merged', 'aborted')"
 /// and without a non-terminal build. Shared by the health-check trigger and the prompt queue so
 /// the two cannot drift. No label, assignee or ticket-lease gate (ADR 016 §2).
 pub const PROMOTABLE_READY_TICKET_WHERE: &str = "t.status = 'ready'
-    AND t.blockers_resolved = 1
+    AND t.blockers_resolved = 1 AND t.source_id IS NOT NULL AND (coalesce(:tracker,tracker_scope()) IS NULL OR coalesce(:tracker,tracker_scope())=t.source_id)
     AND ((:local_source = 1 AND t.source = 'local') OR (:local_source = 0 AND t.source <> 'local'))
     AND NOT EXISTS (
         SELECT 1 FROM builds b
@@ -34,8 +34,9 @@ pub const PROMOTABLE_READY_TICKET_WHERE: &str = "t.status = 'ready'
 
 /// Which ticket rows are in scope, from `[tickets].source`: `local` tickets for the built-in
 /// local tracker, otherwise only mirrored (non-`local`) rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketSourceScope {
+    Tracker(crate::tickets::identity::SourceId),
     Local,
     External,
 }
@@ -49,10 +50,17 @@ impl TicketSourceScope {
         }
     }
 
-    fn local_flag(self) -> i64 {
+    fn source_id(&self) -> Option<&str> {
+        match self {
+            Self::Tracker(source) => Some(&source.0),
+            _ => None,
+        }
+    }
+    fn local_flag(&self) -> i64 {
         match self {
             Self::Local => 1,
             Self::External => 0,
+            Self::Tracker(id) => i64::from(id.0.starts_with("local:")),
         }
     }
 }
@@ -121,6 +129,7 @@ fn latest_instant_tx(
     table: &str,
     column: &str,
     filter: &str,
+    owner: &str,
 ) -> Result<Option<DateTime<Utc>>> {
     let sql = format!(
         "SELECT {column} FROM {table}
@@ -131,7 +140,7 @@ fn latest_instant_tx(
                 ) - (1.0 / 86400.0))"
     );
     let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map([owner], |r| r.get::<_, String>(0))?;
     let label = format!("{table}.{column}");
     let mut latest: Option<DateTime<Utc>> = None;
     for raw in rows {
@@ -158,6 +167,16 @@ impl Board {
         interval_secs: u64,
         scope: TicketSourceScope,
     ) -> Result<Option<Wake>> {
+        self.enqueue_owner_health(now, interval_secs, scope, "director", true)
+    }
+    pub fn enqueue_owner_health(
+        &mut self,
+        now: DateTime<Utc>,
+        interval_secs: u64,
+        scope: TicketSourceScope,
+        owner: &str,
+        intake: bool,
+    ) -> Result<Option<Wake>> {
         if interval_secs == 0 {
             return Ok(None);
         }
@@ -168,12 +187,12 @@ impl Board {
 
         let tx = self.write_tx()?;
         let work_sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM builds WHERE {NON_TERMINAL_BUILD_WHERE})
-                 OR EXISTS (SELECT 1 FROM tickets t WHERE {PROMOTABLE_READY_TICKET_WHERE})"
+            "SELECT EXISTS (SELECT 1 FROM builds WHERE ({NON_TERMINAL_BUILD_WHERE}) AND project_lead_instance_id=:owner)
+                 OR EXISTS (SELECT 1 FROM tickets t WHERE :intake AND {PROMOTABLE_READY_TICKET_WHERE})"
         );
         let work: bool = tx.query_row(
             &work_sql,
-            named_params! { ":local_source": scope.local_flag() },
+            named_params! { ":tracker":scope.source_id(),":local_source": scope.local_flag(),":owner":owner,":intake":intake },
             |r| r.get(0),
         )?;
         if !work {
@@ -183,22 +202,24 @@ impl Board {
         let busy: bool = tx.query_row(
             "SELECT EXISTS (
                     SELECT 1 FROM wakes
-                    WHERE target = 'director' AND status IN ('pending', 'running'))
+                    WHERE target_instance_id = ?1 AND status IN ('pending', 'running'))
                  OR EXISTS (
-                    SELECT 1 FROM turn_runs WHERE actor = 'director' AND ended_at IS NULL)",
-            [],
+                    SELECT 1 FROM turn_runs WHERE instance_id = ?1 AND ended_at IS NULL)",
+            [owner],
             |r| r.get(0),
         )?;
         if busy {
             return Ok(None);
         }
 
-        let last_launch = latest_instant_tx(&tx, "turn_runs", "started_at", "actor = 'director'")?;
+        let last_launch =
+            latest_instant_tx(&tx, "turn_runs", "started_at", "instance_id = ?1", owner)?;
         let last_hc = latest_instant_tx(
             &tx,
             "wakes",
             "created_at",
-            "target = 'director' AND reason = 'health_check'",
+            "target_instance_id = ?1 AND reason = 'health_check'",
+            owner,
         )?;
         let anchor = match (last_launch, last_hc) {
             (Some(a), Some(b)) => a.max(b),
@@ -223,8 +244,8 @@ impl Board {
 
         tx.execute(
             "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-             VALUES ('director', ?1, NULL, NULL, 'pending', ?2)",
-            params![HEALTH_CHECK_REASON, now.to_rfc3339()],
+             VALUES (?3, ?1, NULL, NULL, 'pending', ?2)",
+            params![HEALTH_CHECK_REASON, now.to_rfc3339(), owner],
         )?;
         let id = tx.last_insert_rowid();
         let wake = tx.query_row(
@@ -232,7 +253,7 @@ impl Board {
             params![id],
             row_to_wake,
         )?;
-        Self::record_orphaned_build_events_tx(&tx)?;
+        Self::record_orphaned_build_events_tx(&tx, owner)?;
         tx.commit()?;
         Ok(Some(wake))
     }
@@ -242,7 +263,7 @@ impl Board {
         let sql = format!("SELECT t.* FROM tickets t WHERE {PROMOTABLE_READY_TICKET_WHERE}");
         let mut stmt = self.conn().prepare(&sql)?;
         let rows = stmt.query_map(
-            named_params! { ":local_source": scope.local_flag() },
+            named_params! { ":tracker":scope.source_id(),":local_source": scope.local_flag() },
             row_to_ticket,
         )?;
         let mut out = Vec::new();
@@ -260,12 +281,12 @@ impl Board {
 
     /// One `build_orphaned` journal row per non-terminal build the shared signal rules call
     /// orphaned, inside the health-check enqueue transaction (command hooks).
-    fn record_orphaned_build_events_tx(tx: &Transaction<'_>) -> Result<()> {
+    fn record_orphaned_build_events_tx(tx: &Transaction<'_>, owner: &str) -> Result<()> {
         let builds = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT * FROM builds WHERE {NON_TERMINAL_BUILD_WHERE} ORDER BY slug"
+                "SELECT * FROM build_compat WHERE ({NON_TERMINAL_BUILD_WHERE}) AND project_lead_instance_id=? ORDER BY slug"
             ))?;
-            stmt.query_map([], row_to_build)?
+            stmt.query_map([owner], row_to_build)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for b in &builds {
@@ -275,14 +296,7 @@ impl Board {
             }
             let ticket = match &b.ticket_id {
                 Some(id) => {
-                    let title: Option<String> = tx
-                        .query_row(
-                            "SELECT title FROM tickets WHERE id = ?1",
-                            params![id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    serde_json::json!({ "id": id, "title": title })
+                    tx.query_row("SELECT title,source_id,canonical_id FROM tickets WHERE id=?",[id],|r|Ok(serde_json::json!({"id":id,"title":r.get::<_,String>(0)?,"source_id":r.get::<_,Option<String>>(1)?,"canonical_id":r.get::<_,String>(2)?})))?
                 }
                 None => serde_json::Value::Null,
             };
@@ -319,7 +333,11 @@ pub(crate) fn build_health_signals_conn(
     conn: &Connection,
     build: &Build,
 ) -> Result<BuildHealthSignals> {
-    let lead = format!("lead:{}", build.slug);
+    let lead: String = conn.query_row(
+        "SELECT lead_instance_id FROM builds WHERE id=?",
+        [&build.id],
+        |r| r.get(0),
+    )?;
     let channel = channel_for_build_conn(conn, &build.id)?;
     let last_post = match channel.as_deref() {
         Some(channel) => conn
@@ -342,12 +360,12 @@ pub(crate) fn build_health_signals_conn(
             &[&build.id],
         )?,
         pending_wake: exists(
-            "SELECT 1 FROM wakes WHERE target = ?1 AND status IN ('pending', 'running')",
+            "SELECT 1 FROM wakes WHERE target_instance_id = ?1 AND status IN ('pending', 'running')",
             &[&lead],
         )?,
         armed_timer: exists(
             "SELECT 1 FROM timers
-                 WHERE status = 'pending' AND (target = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
+                 WHERE status = 'pending' AND (target_instance_id = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
             &[&lead, &channel],
         )?,
         queued_job: exists(

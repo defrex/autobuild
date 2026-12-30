@@ -109,10 +109,20 @@ function main() {
 
   const anchor = installAnchor([process.argv[1], __filename]);
   const args = process.argv.slice(2);
+  const fs = require("fs");
+  const dir = fs.mkdtempSync(path.join(require("os").tmpdir(), "ab-restart-"));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  process.once("exit", cleanup);
+  const restartArgs = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--handoff-from") i++;
+    else if (!args[i].startsWith("--handoff-from=")) restartArgs.push(args[i]);
+  }
 
   const spawnChild = (bin, restarts) => {
     const env = {
       ...process.env,
+      AB_RESTART_RECORD: path.join(dir, "record"),
       AB_NPM_WRAPPER: "1",
       AB_NPM_WRAPPER_NODE: process.execPath,
       AB_NPM_WRAPPER_ANCHOR: anchor,
@@ -124,8 +134,8 @@ function main() {
       delete env.AB_RESTART_COUNT;
     }
     const startedAt = Date.now();
-    const child = spawn(bin, args, { stdio: "inherit", env });
-
+    // A fast child can announce readiness before spawn returns. Register first
+    // so signals queue until Node resumes the event loop with child assigned.
     const signalHandlers = new Map();
     for (const signal of FORWARDED_SIGNALS) {
       const handler = () => {
@@ -138,6 +148,8 @@ function main() {
       signalHandlers.set(signal, handler);
       process.on(signal, handler);
     }
+
+    const child = spawn(bin, restarts ? restartArgs : args, { stdio: "inherit", env });
 
     const cleanupSignalHandlers = () => {
       for (const [signal, handler] of signalHandlers.entries()) {
@@ -157,6 +169,7 @@ function main() {
     child.on("exit", (code, signal) => {
       cleanupSignalHandlers();
       if (signal) {
+        cleanup();
         try {
           process.kill(process.pid, signal);
         } catch (_) {

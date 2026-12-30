@@ -1,11 +1,22 @@
 pub mod actor;
+pub mod assignments;
 pub mod briefing;
+pub mod changes;
 pub mod chat_agents;
+pub mod coordination;
+pub mod specialists;
+
+use crate::context::CheckoutBinding;
+pub use changes::{BuildCoordination, Change, NewChange, require_single_change_tx};
+pub(crate) mod director_migration;
+pub use director_migration::load as load_active_config;
+pub(crate) mod evidence;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
 pub mod health;
 pub mod hooks;
+pub mod instances;
 pub mod lifecycle;
 pub mod mechanical_upgrade;
 pub mod overrides;
@@ -14,6 +25,8 @@ pub mod restart;
 pub mod role_circuit_breakers;
 pub mod schedules;
 pub mod settings;
+pub(crate) mod terminal;
+pub(crate) use settings::read_identity;
 pub mod skill_upgrade;
 
 use std::collections::HashSet;
@@ -242,6 +255,9 @@ const SPECIALIST_JOBS_TABLE_COLUMNS_SQL: &str = "    id TEXT PRIMARY KEY,
     resume_of_job_id TEXT REFERENCES specialist_jobs(id),
     assignment_updated INTEGER NOT NULL DEFAULT 0,
     spawn_override TEXT,
+    instance_id TEXT REFERENCES instances(id),
+    change_id TEXT REFERENCES changes(id),
+    launch_home TEXT,
     CHECK ((retry_mode IS NULL) IS (retry_of_job_id IS NULL)),
     CHECK (CASE WHEN retry_mode IS 'resume'
                 THEN retry_of_job_id IS NOT NULL
@@ -271,6 +287,9 @@ const SPECIALIST_JOBS_COLUMNS: &[(&str, &str)] = &[
     ("resume_of_job_id", "NULL"),
     ("assignment_updated", "0"),
     ("spawn_override", "NULL"),
+    ("instance_id", "NULL"),
+    ("change_id", "NULL"),
+    ("launch_home", "NULL"),
 ];
 
 /// Nullable additive `specialist_jobs` columns, added with `ALTER TABLE ... ADD COLUMN` after the
@@ -319,10 +338,6 @@ const POST_MIGRATION_INDEXES: &[(&str, &str)] = &[
     (
         "idx_turn_runs_open",
         "CREATE INDEX IF NOT EXISTS idx_turn_runs_open ON turn_runs(ended_at) WHERE ended_at IS NULL",
-    ),
-    (
-        "idx_forge_events_seen_build",
-        "CREATE INDEX IF NOT EXISTS idx_forge_events_seen_build ON forge_events_seen(build_id)",
     ),
     (
         "idx_channels_build",
@@ -514,7 +529,28 @@ impl Board {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open board db at {}", db_path.display()))?;
+        Self::configure_connection(db_path, conn, opts, None)
+    }
+
+    /// A live Board must already exist and match the selected setup before
+    /// changing journal mode, migrating or seeding any channel.
+    pub(crate) fn open_bound(identity: &crate::context::Identity) -> Result<Self> {
+        let db = identity.db();
+        let conn = Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Self::configure_connection(&db, conn, &OpenOptions::default(), Some(identity))
+    }
+
+    fn configure_connection(
+        db_path: &Path,
+        conn: Connection,
+        opts: &OpenOptions<'_>,
+        identity: Option<&crate::context::Identity>,
+    ) -> Result<Self> {
         opts.observe(OpenStep::Opened);
+        instances::register(&conn)?;
         if opts.no_checkpoint_on_close {
             // Set before anything can fail, so dropping the connection on a failed
             // initialization never runs a checkpoint either.
@@ -525,6 +561,12 @@ impl Board {
             BusyPolicy::Handler(f) => conn.busy_handler(Some(f))?,
         }
         opts.observe(OpenStep::BusyPolicyInstalled);
+        if let Some(identity) = identity {
+            anyhow::ensure!(
+                read_identity(&conn)?.as_ref() == Some(identity),
+                "Board identity changed at open"
+            );
+        }
         opts.observe(OpenStep::Pragma("journal_mode"));
         enable_wal_with_retry(&conn, &opts.wal_retry)?;
         opts.observe(OpenStep::Pragma("foreign_keys"));
@@ -538,8 +580,38 @@ impl Board {
     }
 
     pub fn open_and_init(db_path: &Path) -> Result<Self> {
+        Self::open_and_init_with_roster(db_path, false)
+    }
+
+    pub fn open_and_init_with_roster(db_path: &Path, explicit: bool) -> Result<Self> {
+        Self::open_with_checkouts(db_path, explicit, &[])
+    }
+
+    pub(crate) fn init_profile(db_path: &Path, bindings: &[CheckoutBinding]) -> Result<Self> {
         let mut board = Self::open(db_path)?;
-        board.migrate()?;
+        board.migrate_context(false, bindings, true)?;
+        board.seed_default_channels()?;
+        Ok(board)
+    }
+    pub(crate) fn open_for_root(db_path: &Path, explicit: bool, root: &Path) -> Result<Self> {
+        let mut board = Self::open(db_path)?;
+        // Do not spawn Git on every tick of an already upgraded Board.
+        let bindings = if Self::table_columns(&board.conn, "builds")?.contains("worktree_path") {
+            CheckoutBinding::new(root).ok()
+        } else {
+            None
+        };
+        board.migrate_as(explicit, bindings.as_slice())?;
+        board.seed_default_channels()?;
+        Ok(board)
+    }
+    pub fn open_with_checkouts(
+        db_path: &Path,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+    ) -> Result<Self> {
+        let mut board = Self::open(db_path)?;
+        board.migrate_as(explicit, bindings)?;
         board.seed_default_channels()?;
         Ok(board)
     }
@@ -559,22 +631,71 @@ impl Board {
     }
 
     pub fn migrate(&mut self) -> Result<()> {
+        self.migrate_as(false, &[])
+    }
+    pub(crate) fn migrate_as(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+    ) -> Result<()> {
+        self.migrate_context(explicit, bindings, false)
+    }
+    pub(crate) fn migrate_context(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+        profile: bool,
+    ) -> Result<()> {
         if Self::schema_is_current(&self.conn)? {
             return Ok(());
         }
         // `PRAGMA foreign_keys` is a no-op inside an active transaction, so toggle it outside
         // `BEGIN IMMEDIATE` and unconditionally restore `ON` before returning.
         self.conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let res = self.migrate_inner();
+        let res = self.migrate_inner(explicit, bindings, profile);
         let fk_res = self.conn.pragma_update(None, "foreign_keys", "ON");
         res?;
         fk_res?;
         Ok(())
     }
 
-    fn migrate_inner(&mut self) -> Result<()> {
+    fn migrate_inner(
+        &mut self,
+        explicit: bool,
+        bindings: &[CheckoutBinding],
+        profile: bool,
+    ) -> Result<()> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if Self::schema_is_current(&tx)? {
+            return Ok(());
+        }
+        let fresh = Self::table_columns(&tx, "builds")?.is_empty();
+        let unsigned = Self::table_columns(&tx, "evidence")?.is_empty();
+        anyhow::ensure!(!unsigned || !tx.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%ab_change_writer_v6%'")?.exists([])?, "missing evidence schema");
+        let converted = Self::table_columns(&tx, "instances")?.contains("id");
+        let cols = Self::table_columns(&tx, "builds")?;
+        let missing_owner = !cols.contains("project_lead_instance_id");
+        let legacy = cols.contains("worktree_path");
+        let changed = !Self::table_columns(&tx, "changes")?.is_empty();
+        anyhow::ensure!(
+            if fresh { !changed } else { legacy != changed },
+            "mixed Board schema"
+        );
+        instances::check_owner(&tx)?;
+        if legacy {
+            for table in [
+                "verify_receipts",
+                "build_finalizations",
+                "forge_events_seen",
+            ] {
+                anyhow::ensure!(
+                    !Self::table_columns(&tx, table)?.contains("change_id"),
+                    "mixed Board schema"
+                );
+            }
+        }
+        changes::drop_legacy_triggers(&tx)?;
         // Event triggers reference `builds`, `tickets` and `channels`: drop them first and
         // recreate them last, so every rebuild below runs with no trigger referencing the rebuilt
         // table. One immediate transaction, so no other connection's write lands in between.
@@ -659,9 +780,13 @@ impl Board {
             tx.execute(&format!("ALTER TABLE channels ADD COLUMN {col} {decl}"), [])
                 .with_context(|| format!("failed to add column `{col}` to channels"))?;
         }
-        for (col, decl) in Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)? {
-            tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
-                .with_context(|| format!("failed to add column `{col}` to builds"))?;
+        if legacy {
+            for (col, decl) in
+                Self::missing_additive_columns(&tx, "builds", BUILD_ADDITIVE_COLUMNS)?
+            {
+                tx.execute(&format!("ALTER TABLE builds ADD COLUMN {col} {decl}"), [])
+                    .with_context(|| format!("failed to add column `{col}` to builds"))?;
+            }
         }
         for (col, decl) in Self::missing_additive_columns(&tx, "wakes", WAKE_ADDITIVE_COLUMNS)? {
             tx.execute(&format!("ALTER TABLE wakes ADD COLUMN {col} {decl}"), [])
@@ -679,12 +804,57 @@ impl Board {
             )
             .with_context(|| format!("failed to add column `{col}` to specialist_jobs"))?;
         }
+        if legacy {
+            changes::convert(&tx, bindings)?;
+        } else {
+            tx.execute_batch(include_str!("changes.sql"))?;
+        }
+        changes::backfill_origins(&tx)?;
         for (name, sql) in POST_MIGRATION_INDEXES {
             tx.execute(sql, [])
                 .with_context(|| format!("failed to create index `{name}`"))?;
         }
+        if !Self::table_columns(&tx, "tickets")?.contains("source_id") {
+            tx.execute_batch(
+                "ALTER TABLE tickets ADD COLUMN source_id TEXT;
+ ALTER TABLE tickets ADD COLUMN canonical_id TEXT;
+ UPDATE tickets SET canonical_id=id,source_id=CASE WHEN source='local' THEN 'local:board' END;",
+            )?;
+        }
+        if !Self::table_columns(&tx, "builds")?.contains("completion_mode") {
+            tx.execute_batch("ALTER TABLE builds ADD COLUMN completion_mode TEXT NOT NULL DEFAULT 'automatic' CHECK(completion_mode IN ('automatic','explicit'));
+                UPDATE builds SET completion_mode='explicit' WHERE (SELECT count(*) FROM changes WHERE build_id=builds.id)!=1;")?;
+        }
+        tx.execute_batch(include_str!("coordination.sql"))?;
+        let inconsistent = tx
+            .prepare(
+                "SELECT 1 FROM channels c LEFT JOIN build_channels bc
+ ON bc.build_id=c.build_id AND bc.channel_id=c.id
+ WHERE c.kind='build' AND bc.build_id IS NULL
+ UNION ALL SELECT 1 FROM build_channels bc JOIN channels c ON c.id=bc.channel_id
+ JOIN builds b ON b.id=bc.build_id JOIN builds current ON current.id=c.build_id
+ WHERE c.kind!='build' OR b.ticket_id IS NOT current.ticket_id
+ UNION ALL SELECT 1 FROM ticket_channels tc JOIN channels c ON c.id=tc.channel_id
+ JOIN builds b ON b.id=c.build_id WHERE tc.ticket_id IS NOT b.ticket_id",
+            )?
+            .exists([])?;
+        anyhow::ensure!(!inconsistent, "inconsistent build channel");
         // Last: the event journal (tables, index, triggers).
+        instances::migrate(
+            &tx,
+            !profile && !converted && (!fresh || !explicit),
+            missing_owner,
+            profile,
+        )?;
         hooks::create_event_log_tx(&tx)?;
+        if unsigned {
+            evidence::initialize(&tx)?;
+        }
+        instances::guards(&tx)?;
+        anyhow::ensure!(
+            Self::schema_is_current(&tx)?,
+            "incomplete or mixed Board schema"
+        );
         tx.commit()?;
         Ok(())
     }
@@ -913,6 +1083,41 @@ impl Board {
     }
 
     fn schema_is_current(conn: &Connection) -> Result<bool> {
+        let coordination = "SELECT count(*) FROM sqlite_schema WHERE name IN (
+ 'ticket_identity','active_ticket_claim','ticket_identity_fixed',
+ 'guard_ticket_channels_INSERT','guard_build_channels_INSERT') HAVING count(*)=5";
+        let tickets = Self::table_columns(conn, "tickets")?;
+        if !tickets.contains("source_id")
+            || !tickets.contains("canonical_id")
+            || !conn.prepare(coordination)?.exists([])?
+            || !Self::table_columns(conn, "ticket_channels")?.contains("ticket_id")
+            || !Self::table_columns(conn, "build_channels")?.contains("channel_id")
+        {
+            return Ok(false);
+        }
+        let ownership_triggers = "
+            SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
+                name IN ('owner_insert','owner_update','bind_reconcile_turn')
+                OR (name IN ('guard_builds_INSERT','specialist_migration_fence') AND sql LIKE '%ab_change_writer_v6%')
+            ) HAVING count(*)=5";
+        if !instances::schema_current(conn)?
+            || !Self::table_columns(conn, "specialist_jobs")?.contains("change_id")
+            || !Self::table_columns(conn, "wakes")?.contains("specialist_job_id")
+            || !conn
+                .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','wake_specialist') HAVING count(*)=4")?
+                .exists([])?
+            || !Self::table_columns(conn, "build_terminals")?.contains("completed_at")
+            || !Self::table_columns(conn, "terminal_cleanup")?.contains("result")
+            || !Self::table_columns(conn, "change_pins")?.contains("pin")
+            || !Self::table_columns(conn, "evidence")?.contains("tag")
+            || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
+            || !Self::table_columns(conn, "messages")?.contains("destination_instance_id")
+            || !Self::table_columns(conn, "board_routing")?.contains("explicit")
+            || !Self::table_columns(conn, "actor_cursors")?.contains("actor_instance_id")
+            || !conn.prepare(ownership_triggers)?.exists([])?
+        {
+            return Ok(false);
+        }
         let breaker_cols = Self::table_columns(conn, "role_circuit_breakers")?;
         if [
             "role",
@@ -985,7 +1190,7 @@ impl Board {
         if !Self::missing_additive_columns(conn, "wakes", WAKE_ADDITIVE_COLUMNS)?.is_empty() {
             return Ok(false);
         }
-        if !Self::missing_additive_columns(conn, "builds", BUILD_ADDITIVE_COLUMNS)?.is_empty() {
+        if !changes::current(conn)? {
             return Ok(false);
         }
         if !Self::missing_additive_columns(
@@ -1050,6 +1255,13 @@ impl Board {
     }
 
     pub fn seed_default_channels(&mut self) -> Result<()> {
+        if self.conn.query_row(
+            "SELECT NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT id FROM channels)",
+            [serde_json::to_string(REPO_CHANNELS)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         for &ch in REPO_CHANNELS {
@@ -1249,6 +1461,9 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostOptions<'a> {
+    pub build_id: Option<&'a str>,
+    pub recipient: Option<&'a str>,
+    pub author_turn: Option<&'a str>,
     pub custom_responder: Option<&'a str>,
     pub enabled_custom_reactive_roles: &'a [String],
     /// Suppress enqueuing any wake targeting `lead:<slug>` for this message.
@@ -1274,8 +1489,11 @@ impl Attachment {
     /// file; an unresolvable or escaping reference is shown raw as `image:<ref> (unresolved)`.
     /// Other kinds render as `<kind>:<reference>`.
     pub fn prompt_label(&self, repo_root: &Path) -> String {
+        self.label_in_state(&crate::config::state_dir(repo_root))
+    }
+    pub fn label_in_state(&self, state: &Path) -> String {
         if self.kind == "image" {
-            match resolve_artifact_ref(repo_root, &self.reference) {
+            match resolve_state_artifact(state, &self.reference) {
                 Ok(p) => format!("image: {}", p.display()),
                 Err(_) => format!("image:{} (unresolved)", self.reference),
             }
@@ -1298,6 +1516,14 @@ pub fn format_attachments_inline(attachments: &[Attachment], repo_root: &Path) -
 /// canonical `artifacts` dir must sit inside the canonical repo, and the existing canonical
 /// target must sit inside canonical `artifacts`.
 pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
+    let state = crate::config::state_dir(repo_root).canonicalize()?;
+    anyhow::ensure!(
+        state.starts_with(repo_root.canonicalize()?),
+        ".autobuild escapes repository root"
+    );
+    resolve_state_artifact(&state, rel)
+}
+pub(crate) fn resolve_state_artifact(repo_root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
         bail!("artifact reference must be a safe relative path");
     }
@@ -1309,7 +1535,7 @@ pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
         bail!("artifact reference contains forbidden components");
     }
     let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo root")?;
-    let canon_artifacts = fs::canonicalize(canon_repo.join(".autobuild").join("artifacts"))
+    let canon_artifacts = fs::canonicalize(canon_repo.join("artifacts"))
         .context("failed to resolve .autobuild/artifacts")?;
     if !canon_artifacts.starts_with(&canon_repo) {
         bail!(".autobuild/artifacts escapes repository root");
@@ -1324,6 +1550,8 @@ pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(skip)]
+    pub author_instance_id: Option<String>,
     pub id: i64,
     pub channel_id: String,
     pub thread_id: Option<i64>,
@@ -1332,6 +1560,13 @@ pub struct Message {
     pub mentions: Vec<String>,
     pub attachments: Vec<Attachment>,
     pub created_at: String,
+}
+
+impl Message {
+    /// Compare with a resolved identity while keeping the original display label.
+    pub fn authored_by(&self, identity: &str) -> bool {
+        self.author_instance_id.as_deref().unwrap_or(&self.author) == identity
+    }
 }
 
 fn default_ticket_priority() -> String {
@@ -1449,19 +1684,26 @@ pub enum MirroredRemoveOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Build {
+    #[serde(default)]
+    pub completion_mode: String,
+    #[serde(default)]
+    pub change_count: i64,
+    #[serde(skip)]
+    pub repository_id: Option<String>,
+    pub project_lead_instance_id: String,
     pub id: String,
     pub slug: String,
     pub ticket_id: Option<String>,
-    pub target_branch: String,
-    pub branch: String,
-    pub worktree_path: String,
+    pub target_branch: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
     pub status: String,
     pub stage: String,
     pub summary: String,
     pub head_sha: Option<String>,
     pub verify_receipt_id: Option<String>,
     pub verify_sha: Option<String>,
-    pub verify_status: String,
+    pub verify_status: Option<String>,
     pub blocked_reason: Option<String>,
     pub turns_used: i64,
     pub turns_budget: i64,
@@ -1485,6 +1727,16 @@ pub struct Build {
 }
 
 impl Build {
+    /// A nonempty summary when there is no implicit Git target.
+    pub fn coordination_summary(&self) -> Option<String> {
+        if self.change_count == 1 || self.branch.is_some() {
+            return None;
+        }
+        Some(match self.change_count {
+            0 => "Planning only · no changes or verification".into(),
+            n => format!("{n} changes · select a change for Git or verification"),
+        })
+    }
     /// True when a PR is linked (`pr_url` or `pr_number`).
     pub fn has_pr(&self) -> bool {
         self.pr_url.is_some() || self.pr_number.is_some()
@@ -1524,6 +1776,8 @@ impl Build {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbortBuildStats {
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub build: Build,
     pub cancelled_jobs: usize,
     pub cancelled_wakes: usize,
@@ -1559,6 +1813,10 @@ pub struct CommandResultRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReceipt {
+    #[serde(default)]
+    pub change_id: String,
+    #[serde(default)]
+    pub repository_id: String,
     pub id: String,
     pub build_id: String,
     pub commit_sha: String,
@@ -1580,6 +1838,8 @@ pub struct Lease {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Wake {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_job_id: Option<String>,
     pub id: i64,
     pub target: String,
     pub reason: String,
@@ -1652,7 +1912,10 @@ pub fn format_timer_list_line(entry: &TimerEntry) -> String {
         collapse_whitespace(&t.note)
     );
     if entry.kind == TimerKind::FallbackHold {
-        line.push_str("  [fallback-hold cooldown — lift with `ab runner clear director`]");
+        line.push_str(&format!(
+            "  [fallback-hold cooldown — lift with `ab runner clear {}`]",
+            t.target
+        ));
     }
     line
 }
@@ -1672,6 +1935,10 @@ pub fn timer_kind(timer: &Timer, hold_timer_id: Option<&str>) -> TimerKind {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecialistJob {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub change_id: Option<String>,
     pub id: String,
     pub build_id: String,
     pub role: String,
@@ -1941,6 +2208,8 @@ pub(crate) fn rename_build_channel_to_legacy(conn: &Connection, build_id: &str) 
     let result = (|| -> Result<()> {
         for sql in [
             "UPDATE channels SET id = ?2 WHERE id = ?1",
+            "UPDATE build_channels SET channel_id=?2 WHERE channel_id=?1",
+            "UPDATE ticket_channels SET channel_id=?2 WHERE channel_id=?1",
             "UPDATE messages SET channel_id = ?2 WHERE channel_id = ?1",
             "UPDATE wakes SET channel_id = ?2 WHERE channel_id = ?1",
             "UPDATE timers SET channel_id = ?2 WHERE channel_id = ?1",

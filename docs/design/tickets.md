@@ -1,10 +1,22 @@
 # Design: Ticket Primitives, Stdio Adapter Protocol, GitHub Issues & Linear Adapters
 
-Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
+Product: [ADR 031](../decisions/031-multiple-directories.md) defines the coordination model. Ticket identity includes the source. Each terminal update applies to the recorded attempt on that source.
 
 ## Source-qualified coordination
 
-Bind the adapter and its tracker namespace to a stable source identity. Qualify claims, ticket links, event cursors, caches and terminal writes by that identity plus canonical ticket ID. Two checkouts reading the same tracker must agree on the claim. Distinct trackers can both have ticket 25. Keep short IDs in unambiguous contexts and require a source when ambiguous. Route intake through the configured Project Lead. Preserve adapter-local IDs on the wire.
+Ticket commands accept the `ticket_ref` from JSON output for the ticket, parent and blocker. Decode each operand once against the selected source. Reject cross-source relationships before calling the adapter.
+
+### Build completion and abort
+
+Only the terminal decision updates the qualified ticket and releases its Build-held lease. Success marks the local projection done and records newly unblocked local tickets for intake. Abort resets only an in-progress projection to ready and suppresses immediate reannouncement. Preserve the upstream timestamp until a fresh projection arrives. Ticketless attempts skip these steps.
+
+Resolve the recorded source and verify the current attempt before writing the adapter-local ID. Publish a fresh response and acknowledge its step in one fenced transaction. Retry done with bounded backoff and report abort reset failures as warnings. A crash after remote acceptance but before local acknowledgement can repeat the remote write. Committed Board effects run once.
+
+Bind the adapter and its tracker namespace to a stable source identity. Qualify claims, ticket links, event cursors, caches and terminal writes by that identity plus canonical ticket ID. Two checkouts reading the same tracker must agree on the claim. Distinct trackers can both have ticket 25. Keep short IDs in unambiguous contexts and require a source when ambiguous. Route profile intake to the selected Project Lead inbox. The user starts the Build. In a checkout a separate intake responder may triage without inheriting the owner’s authority. Preserve adapter-local IDs on the wire.
+
+Use the adapter kind and stable tracker namespace as the source ID. Local storage defaults to `local:board`. GitHub uses the lowercase `github.com/owner/repo` for a configured repo or recognized checkout origin. For Linear set `namespace` to the workspace identity. Autobuild adds the team key. Profiles require a namespace for command adapters and trackers with no configured identity. A single checkout without that information uses a legacy identity per adapter. Set a namespace before switching upstreams. Old external history binds once when opened with matching checkout configuration.
+
+Use `--source <binding>` on ticket commands. An unqualified ID across sources requires a successful read of every distinct tracker and exactly one match. For lists, imports, creation and other operations without an ID, choose a tracker when more than one exists. Profile JSON includes `source_id` and single-ticket results include `ticket_ref`. The Markdown destination `ticket:ab1.<source-hex>.<id-hex>` encodes each UTF-8 component separately. Keep adapter IDs opaque on protocol v1. Neither `namespace` nor `project_lead` is an adapter option. See the [two-tracker example](../../skills/guide/references/cookbook.md#select-one-of-two-trackers).
 
 A node groups subtickets. Parentage alone never creates a branch or selects a target. Each ticket has one channel, including when its work spans repos. Keep blockers, readiness and parent validation independent of Git. The single-repo skill can still select a parent integration branch. Only terminal Build handling updates the overall ticket. Intermediate PRs must not auto-close it.
 

@@ -3187,3 +3187,74 @@ fn plan_json_shape() {
     assert_eq!(v["files"][0]["customization_only"], true);
     assert!(v["files"][0].get("kind").is_none());
 }
+
+#[test]
+fn multi_directory_policy_merges_in_both_layouts_and_keeps_conflict_evidence() {
+    let fx = Pfx::new();
+    let dist = SkillDistribution::embedded();
+    let cases = [
+        ("ab-director", "SKILL.md", "The tracker selects"),
+        ("ab-lead", "SKILL.md", "Before requesting ordered approvals"),
+        ("ab-tickets", "SKILL.md", "Describe one outcome"),
+        ("ab-guide", "SKILL.md", "- Share portable roles"),
+        ("ab-guide", "references/cookbook.md", "## Shared Shop"),
+        (
+            "ab-guide",
+            "references/system.md",
+            "In a [private multi-team Board]",
+        ),
+    ];
+    for tree in [fx.shared(), fx.personal()] {
+        crate::skills::install_skills(&tree, &dist, false).unwrap();
+        let live = tree.live_dir();
+        let pristine = fx.root().join(tree.pristine_rel());
+        for (skill, file, marker) in cases {
+            let rel = Path::new(skill).join(file);
+            let incoming = std::str::from_utf8(dist.file(skill, file).unwrap()).unwrap();
+            let line = incoming.lines().find(|l| l.starts_with(marker)).unwrap();
+            let old = incoming.replace(line, "Previous instructions");
+            fs::write(pristine.join(&rel), &old).unwrap();
+            let edited = match file {
+                "SKILL.md" => format!("{old}\nLocal acceptance policy\n"),
+                "references/cookbook.md" => {
+                    old.replace("# Cookbook:", "# Local acceptance policy:")
+                }
+                _ => old.replace("Previous instructions", "Local acceptance policy"),
+            };
+            fs::write(live.join(&rel), edited).unwrap();
+        }
+        let before = snapshot_dir(&live, "");
+        plan(&tree, &dist, fx.root()).unwrap();
+        assert_eq!(before, snapshot_dir(&live, ""));
+        let report = fx.up(&tree, &dist);
+        for (skill, path, _) in cases {
+            let rel = Path::new(skill).join(path);
+            assert!(
+                fs::read_to_string(live.join(&rel))
+                    .unwrap()
+                    .contains("Local acceptance policy")
+            );
+            if path == "references/system.md" {
+                assert_eq!(outcome_of(&report, skill, path), Outcome::Conflicted);
+                assert!(
+                    fs::read_to_string(pristine.join(&rel))
+                        .unwrap()
+                        .contains("Previous instructions")
+                );
+            } else {
+                assert_eq!(outcome_of(&report, skill, path), Outcome::Merged);
+                assert_eq!(
+                    fs::read(pristine.join(&rel)).unwrap(),
+                    dist.file(skill, path).unwrap()
+                );
+            }
+        }
+        let merged = snapshot_dir(&live, "");
+        let repeat = fx.up(&tree, &dist);
+        assert_eq!(
+            file(&repeat, "ab-guide", "references/system.md").evidence,
+            Some(EvidenceStatus::Carried)
+        );
+        assert_eq!(merged, snapshot_dir(&live, ""));
+    }
+}

@@ -111,7 +111,16 @@ impl App {
     /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
     /// role, or the Lead of a build that is not `merged`/`aborted`.
     fn peer_is_dm_able(&self, peer: &str) -> bool {
-        if peer == "director"
+        if let Some(a) = self.inspection.agents.iter().find(|a| a["address"] == peer) {
+            return a["lifecycle"] == "active"
+                && a["state"] != "terminating"
+                && a["state"] != "terminated"
+                && matches!(
+                    a["kind"].as_str(),
+                    Some("director" | "lead" | "reactive" | "chat")
+                );
+        }
+        if (!self.explicit_roster && peer == "director")
             || self.dm_reactive_roles.iter().any(|(n, _)| n == peer)
             || self.chat_agents.contains_key(peer)
         {
@@ -159,7 +168,10 @@ impl App {
     /// Everyone the user can DM: the Director, enabled reactive roles, then the Lead of every
     /// active build.
     pub fn dm_candidates(&self) -> Vec<DmCandidate> {
-        let running = |p: &str| self.active_turn_runs.iter().any(|t| t.actor == p);
+        let running = |p: &str| {
+            let id = self.inspection.peer_id(p);
+            self.active_turn_runs.iter().any(|t| t.actor == id)
+        };
         let existing = |p: &str| {
             self.channels
                 .iter()
@@ -176,11 +188,23 @@ impl App {
                 harness: None,
             });
         };
-        push(
-            "director".into(),
-            DmGroup::Repo,
-            "Repository-wide Director".into(),
-        );
+        if !self.explicit_roster {
+            push(
+                "director".into(),
+                DmGroup::Repo,
+                "Repository-wide Director".into(),
+            );
+        }
+        for lead in &self.project_leads {
+            if !self
+                .dm_reactive_roles
+                .iter()
+                .any(|(n, _)| n == &lead.address)
+                && self.peer_is_dm_able(&lead.address)
+            {
+                push(lead.address.clone(), DmGroup::Repo, lead.home.clone());
+            }
+        }
         for (name, desc) in &self.dm_reactive_roles {
             push(name.clone(), DmGroup::Repo, desc.clone());
         }
@@ -195,7 +219,14 @@ impl App {
                 .and_then(|tid| self.tickets.iter().find(|t| &t.id == tid))
                 .map(|t| t.title.clone())
                 .unwrap_or_else(|| b.stage.clone());
-            push(format!("lead:{}", b.slug), DmGroup::Lead, title);
+            let peer = self
+                .inspection
+                .build(&b.id)
+                .and_then(|v| v["lead_address"].as_str())
+                .map_or_else(|| format!("lead:{}", b.slug), str::to_owned);
+            if self.peer_is_dm_able(&peer) {
+                push(peer, DmGroup::Lead, title);
+            }
         }
         // `NEW AGENT` harness rows sit between repo agents and build leads (ADR 027 §5).
         let at = out

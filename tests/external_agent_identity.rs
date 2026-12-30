@@ -34,6 +34,9 @@ impl Repo {
             .status()
             .unwrap();
         assert!(st.success());
+        // These tests exercise legacy Director addressing and actor permissions.
+        std::fs::create_dir(root.join(".autobuild")).unwrap();
+        std::fs::write(root.join(".autobuild/autobuild.toml"), "[director]").unwrap();
         let repo = Self { _dir: dir, root };
         let out = repo.ab(&[], &["init"]);
         assert!(out.status.success(), "init: {}", stderr(&out));
@@ -177,6 +180,7 @@ fn reserved_or_invalid_as_values_and_turn_spoofing_are_refused() {
     assert!(repo.author_of("general", "turn-as").is_none());
 
     // A managed turn posts as its AB_ACTOR even with a harness variable present.
+    support::managed_turn(&repo.root, "coder", "demo", "trn_x");
     let out = post(
         &repo,
         &[

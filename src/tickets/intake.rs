@@ -74,15 +74,23 @@ pub fn is_ticket_ready_eligible(
 /// that would break that Markdown, in which case it stays plain text.
 pub fn format_intake_ready_body(ticket: &Ticket) -> String {
     let safe_title = markdown_inline_code(&ticket.title);
-    let id = if is_ticket_link_safe_id(&ticket.id) {
-        format!("[{0}](ticket:{0})", ticket.id)
-    } else {
-        ticket.id.clone()
-    };
+    let label = super::identity::TicketKey::parse(&ticket.id)
+        .ok()
+        .flatten()
+        .map(|key| key.1);
+    let id = ticket_link(label.as_deref().unwrap_or(&ticket.id), &ticket.id);
     format!(
         "Ticket {id} is ready: {safe_title} (target: `{}`)",
         ticket.target_branch
     )
+}
+
+pub(crate) fn ticket_link(label: &str, id: &str) -> String {
+    if is_ticket_link_safe_id(label) && is_ticket_link_safe_id(id) {
+        format!("[{label}](ticket:{id})")
+    } else {
+        label.to_owned()
+    }
 }
 
 /// True when `id` can be written verbatim as both the label and destination of a

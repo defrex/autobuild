@@ -3224,7 +3224,7 @@ fn custom_admission_survives_config_flips_and_interruption() {
                 let ctx = autobuild::supervisor::reconcile::resume_context_for(
                     &sup.config,
                     &sup.config.resolve_role("audit"),
-                    std::path::Path::new(&b.worktree_path),
+                    std::path::Path::new(b.worktree_path.as_deref().unwrap()),
                 );
                 repair
                     .repair_job_for_ended_turn(&job.id, Some(ctx), None)
@@ -3311,6 +3311,8 @@ fn custom_writer_pr_boundary_and_spawn_override() {
         let t = user.ticket_create(slug, "Spec", "ready", None).unwrap();
         user.build_start(&t.id, Some(slug), None).unwrap();
     }
+    let mut board = user.open_board().unwrap();
+    let writer = support::running_writer(&mut board, "own", "audit");
     let audit = support::service_for_repo(root.clone(), "audit:own".into(), None).unwrap();
     audit
         .build_update_detailed(
@@ -3350,10 +3352,15 @@ fn custom_writer_pr_boundary_and_spawn_override() {
             .is_err()
     );
     assert!(audit.runner_list(None).is_err());
+    board
+        .finish_specialist_job(&writer, true, Some(0), None, None)
+        .unwrap();
     let job = audit
         .spawn_specialist_opts(
             "audit",
             &SpawnOptions {
+                dir: None,
+                change: None,
                 prompt: Some("inspect"),
                 thread_id: None,
                 build: Some("own"),

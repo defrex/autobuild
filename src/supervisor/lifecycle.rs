@@ -145,10 +145,11 @@ impl ShutdownSignal {
 
 // --- Worker registry ---------------------------------------------------------------------------
 
-/// Which concurrency class a worker turn belongs to (ADR 016 §1): only specialist turns count
+/// Which concurrency class a worker turn belongs to (ADR 016 §1): specialist and standalone assignment turns count
 /// against `runtime.max_concurrent_turns`; coordinator (Lead / Director) turns are uncapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerKind {
+    Assignment,
     Specialist,
     Coordinator,
 }
@@ -233,14 +234,14 @@ impl WorkerRegistry {
         self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Registered specialist workers only: the set capped by `max_concurrent_turns`.
+    /// Registered specialist and assignment workers: the set capped by `max_concurrent_turns`.
     pub fn specialist_count(&self) -> usize {
         self.inner
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|(_, kind)| *kind == WorkerKind::Specialist)
+            .filter(|(_, kind)| matches!(kind, WorkerKind::Specialist | WorkerKind::Assignment))
             .count()
     }
 
@@ -577,7 +578,7 @@ pub fn supervisor_lease_live_with(
 
 /// A supervisor owns the lease. Desktop launches may attach instead of failing.
 #[derive(Debug)]
-pub struct SupervisorBusy(String);
+pub struct SupervisorBusy(pub(crate) String);
 
 impl fmt::Display for SupervisorBusy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

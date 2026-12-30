@@ -216,6 +216,8 @@ pub enum CancelReason {
     /// The build was merged; the finalizer's cleanup gate cancels its turns
     /// (`interrupted: build-merged`).
     BuildFinalized,
+    BuildAborted,
+    Terminated,
     /// The user archived the chat agent's DM (`interrupted: chat-archived`, ADR 027 §4).
     ChatArchived,
 }
@@ -306,6 +308,9 @@ pub type SessionSinkHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Per-turn launch mode, cancellation handle and supervisor hooks.
 #[derive(Clone, Default)]
 pub struct TurnControl {
+    pub child: Option<crate::context::Child>,
+    pub assignment: Option<String>,
+    pub pinned_db: Option<PathBuf>,
     pub mode: LaunchMode,
     pub cancel: TurnCancel,
     pub on_spawn: Option<OnSpawnHook>,
@@ -474,13 +479,29 @@ fn build_transcript_header(req: &TurnRequest, mode: &LaunchMode) -> String {
 
 #[cfg(test)]
 fn apply_turn_env(cmd: &mut Command, req: &TurnRequest) {
-    apply_turn_env_for(cmd, req, &LaunchMode::fresh());
+    apply_turn_env_for(cmd, req, &LaunchMode::fresh()).unwrap();
 }
 
-fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
+#[cfg(test)]
+fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) -> Result<()> {
+    apply_env(cmd, req, mode, None)
+}
+fn apply_env(
+    cmd: &mut Command,
+    req: &TurnRequest,
+    mode: &LaunchMode,
+    child: Option<&crate::context::Child>,
+) -> Result<()> {
+    if let Some(c) = child {
+        c.apply(cmd);
+    } else {
+        crate::context::legacy_child(cmd, &req.repo_root, &req.workdir)?;
+    }
+    cmd.env_remove("AB_INTERACTIVE_TOKEN")
+        .env_remove("AB_ASSIGNMENT")
+        .env_remove("AB_ASSIGNMENT_ID");
     cmd.env("AB_ACTOR", &req.actor)
         .env("AB_ROLE", &req.role)
-        .env("AB_REPO_ROOT", &req.repo_root)
         .env("AB_TURN_ID", &req.turn_id)
         .env("PATH", prepend_self_to_path());
     // `ab up` launch details (npm wrapper, restart count) are never a turn's business.
@@ -527,12 +548,18 @@ fn apply_turn_env_for(cmd: &mut Command, req: &TurnRequest, mode: &LaunchMode) {
     } else {
         cmd.env_remove("AB_RUNNER").env_remove("AB_MODEL");
     }
+    Ok(())
 }
 
-fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
+pub(crate) fn interactive_holder(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path, home: &Path) -> Result<()> {
+    crate::context::legacy_child(cmd, repo_root, home)?;
     cmd.env("AB_ACTOR", "director")
         .env("AB_ROLE", "director")
-        .env("AB_REPO_ROOT", repo_root)
         .env("PATH", prepend_self_to_path())
         .env_remove("AB_BUILD")
         .env_remove("AB_BUILD_BRANCH")
@@ -545,6 +572,7 @@ fn apply_interactive_director_env(cmd: &mut Command, repo_root: &Path) {
     for var in crate::restart::LAUNCH_ENV_VARS {
         cmd.env_remove(var);
     }
+    Ok(())
 }
 
 /// Runs a single non-interactive agent turn using the configured local CLI adapter.
@@ -570,16 +598,23 @@ pub fn run_headless_turn_with(req: &TurnRequest, ctl: &TurnControl) -> Result<Tu
                 req.timeout_seconds
             )
         })?;
-    let mut cmd = prepare_headless_command_for(req, &ctl.mode)?;
+    let artifacts = ctl.child.as_ref().map_or_else(
+        || artifacts_dir(&req.repo_root),
+        |c| c.state.join("artifacts"),
+    );
+    let mut cmd = prepare_headless_command_for(req, &ctl.mode, &artifacts)?;
 
     cmd.current_dir(&req.workdir)
         .stdin(headless_stdin(&req.runner.runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_turn_env_for(&mut cmd, req, &ctl.mode);
+    apply_env(&mut cmd, req, &ctl.mode, ctl.child.as_ref())?;
+    if let Some(id) = &ctl.assignment {
+        cmd.env("AB_ASSIGNMENT", id).env("AB_ASSIGNMENT_ID", id);
+    }
 
     let rel_log = turn_transcript_rel_path(&req.turn_id);
-    let full_log = artifacts_dir(&req.repo_root).join(&rel_log);
+    let full_log = artifacts.join(&rel_log);
     if let Some(parent) = full_log.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -816,6 +851,32 @@ fn run_turn_process<W: Write + Send + 'static>(
     };
 
     proc_group::configure_group(&mut cmd, true);
+    if let Some(db) = &ctl.pinned_db {
+        let db = crate::board::open_read_only(db)?;
+        crate::board::assignments::check_build_turn(
+            &db,
+            &req.actor,
+            &req.role,
+            &req.turn_id,
+            &req.workdir,
+            req.build_slug.as_deref(),
+            crate::board::specialists::Phase::Launch,
+        )
+        .context(HomeUnavailable)?;
+        if let Some(job) =
+            crate::board::instances::running_job(&db, &req.actor, Some(&req.turn_id))?
+        {
+            let change: Option<String> = db.query_row(
+                "SELECT change_id FROM specialist_jobs WHERE turn_id=?",
+                [&req.turn_id],
+                |r| r.get(0),
+            )?;
+            cmd.env("AB_INSTANCE_ID", job.instance);
+            if let Some(id) = change {
+                cmd.env("AB_CHANGE_ID", id);
+            }
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => GroupChild::new(c),
         Err(spawn_err) => {
@@ -1240,7 +1301,9 @@ fn run_turn_process<W: Write + Send + 'static>(
         Some(CancelReason::LeaseLost) => (false, Some("lease-lost"), None),
         Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
         Some(CancelReason::Liveness) => (true, None, Some("liveness")),
+        Some(CancelReason::BuildAborted) => (false, Some("build-aborted"), None),
         Some(CancelReason::BuildFinalized) => (false, Some("build-merged"), None),
+        Some(CancelReason::Terminated) => (false, Some("terminated"), None),
         Some(CancelReason::ChatArchived) => (false, Some("chat-archived"), None),
     };
     let exit_code = if timed_out {
@@ -1310,22 +1373,18 @@ fn headless_stdin(adapter: &str) -> Stdio {
     }
 }
 
+#[cfg(test)]
 fn turn_prompt_path(repo_root: &Path, turn_id: &str) -> PathBuf {
     artifacts_dir(repo_root)
         .join("prompts")
         .join(format!("{turn_id}.md"))
 }
 
-fn prepare_agy_prompt_arg(
-    repo_root: &Path,
-    turn_id: &str,
-    prompt: &str,
-    max_inline_bytes: usize,
-) -> Result<String> {
+fn agy_prompt(prompt_path: PathBuf, prompt: &str, max_inline_bytes: usize) -> Result<String> {
     if prompt.len() <= max_inline_bytes {
         return Ok(prompt.to_string());
     }
-    let prompt_path = turn_prompt_path(repo_root, turn_id);
+
     let abs_path = std::path::absolute(&prompt_path).with_context(|| {
         format!(
             "failed to resolve absolute prompt file path {}",
@@ -1350,14 +1409,19 @@ fn prepare_agy_prompt_arg(
 
 #[cfg(test)]
 fn prepare_headless_command(req: &TurnRequest) -> Result<Command> {
-    prepare_headless_command_for(req, &LaunchMode::fresh())
+    prepare_headless_command_for(req, &LaunchMode::fresh(), &artifacts_dir(&req.repo_root))
 }
 
-fn prepare_headless_command_for(req: &TurnRequest, mode: &LaunchMode) -> Result<Command> {
+fn prepare_headless_command_for(
+    req: &TurnRequest,
+    mode: &LaunchMode,
+    artifacts: &Path,
+) -> Result<Command> {
     if req.runner.runner == "agy" {
-        let effective_prompt = prepare_agy_prompt_arg(
-            &req.repo_root,
-            &req.turn_id,
+        let effective_prompt = agy_prompt(
+            artifacts
+                .join("prompts")
+                .join(format!("{}.md", req.turn_id)),
             &req.prompt,
             AGY_PROMPT_INLINE_MAX_BYTES,
         )?;
@@ -1587,12 +1651,50 @@ pub fn launch_interactive_director_with(
     board: &mut Board,
     hooks: &mut InteractiveLaunchHooks<'_>,
 ) -> Result<i32> {
+    launch_project_lead(layout, config, board, None, hooks)
+}
+
+pub fn launch_project_lead(
+    layout: &Layout,
+    config: &Config,
+    board: &mut Board,
+    selected: Option<&str>,
+    hooks: &mut InteractiveLaunchHooks<'_>,
+) -> Result<i32> {
     let repo_root = layout.repo_root();
-    let config_runner = config.resolve_role("director");
-    let skill = skills::load_skill(layout, "director")?;
+    let choices = board.project_leads()?;
+    let instance = selected
+        .or_else(|| {
+            if choices.len() == 1 {
+                Some(choices[0].as_str())
+            } else {
+                None
+            }
+        })
+        .map(|n| board.instance(n))
+        .transpose()?
+        .flatten()
+        .filter(|i| choices.contains(&i.address))
+        .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
+    let name = instance.id.as_str();
+    let declared = config.declared_role(&instance);
+    let config_runner = config.resolve_role(declared);
+    let skill = if config.roster.is_some() {
+        skills::load_custom_skill(
+            layout,
+            declared,
+            config
+                .roles
+                .get(declared)
+                .context("missing Project Lead declaration")?,
+        )?
+    } else {
+        skills::load_skill(layout, "director")?
+    };
     let setup_section = format_setup_section(layout);
-    let builds = board.list_builds(false)?;
-    let pending_wakes = board.list_pending_wakes(Some("director"))?;
+    let mut builds = board.list_builds(false)?;
+    builds.retain(|b| b.project_lead_instance_id == name);
+    let pending_wakes = board.list_pending_wakes(Some(name))?;
 
     let mut summary_lines = Vec::new();
     for b in &builds {
@@ -1613,18 +1715,32 @@ pub fn launch_interactive_director_with(
         .unwrap_or_else(|_| crate::timezone::DisplayTimezone::unset());
     let tz_bullet = format_display_timezone_bullet(&display_tz, chrono::Utc::now());
     let initial_prompt = format!(
-        "{skill}\n\n---\n\n{setup_section}\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for director: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
+        "{skill}\n\n---\n\n{setup_section}\n\n## Live Session Context\n- Repository: `{}`\n- Base branch: `{}`\n{tz_bullet}\n- Active builds:\n{builds_block}\n- Pending wakes for {name}: {}{forge_section}\n\nGreet the user concisely, summarize any pending `#merges` or `#escalations` (check `ab inbox`), and ask what they want to direct next.",
         repo_root.display(),
         config.base_branch,
         pending_wakes.len()
     );
 
-    let _ = board.acquire_lease("director:interactive", "user-session", 86400);
+    let key = format!("{name}:interactive");
+    let token = uuid::Uuid::new_v4().to_string();
+    let holder = interactive_holder(&token);
+    anyhow::ensure!(
+        board.acquire_lease(&key, &holder, 90)?,
+        "Project Lead {name} is busy or held"
+    );
 
     let launch = |eff: &EffectiveRunner| -> Result<SpawnedChild> {
         let mut cmd = interactive_director_command(&eff.runner, &initial_prompt)?;
-        cmd.current_dir(repo_root);
-        apply_interactive_director_env(&mut cmd, repo_root);
+        let home = if instance.home.is_empty() {
+            repo_root
+        } else {
+            Path::new(&instance.home)
+        };
+        cmd.current_dir(home);
+        apply_interactive_director_env(&mut cmd, repo_root, home)?;
+        cmd.env("AB_ACTOR", &instance.id)
+            .env("AB_ROLE", &instance.role)
+            .env("AB_INTERACTIVE_TOKEN", &token);
         if let Some(path) = &hooks.path_override {
             cmd.env("PATH", path);
         }
@@ -1643,27 +1759,40 @@ pub fn launch_interactive_director_with(
     // Both error paths below have already rolled back the activation and killed/reaped any
     // spawned child by the time the helper returns; only then is the lease released.
     let captured = if hooks.fail_commit {
-        board.capture_interactive_director_launch_with_commit(&config_runner, launch, |tx| {
+        board.capture_project_launch(name, &config_runner, launch, |tx| {
             drop(tx);
             bail!("injected commit fault")
         })
     } else {
-        board.capture_interactive_director_launch_with(&config_runner, launch)
+        board.capture_project_launch(name, &config_runner, launch, |tx| Ok(tx.commit()?))
     };
     let guard = match captured {
         Ok((_effective, _activated, guard)) => guard,
         Err(err) => {
-            let _ = board.release_lease("director:interactive", Some("user-session"));
+            let _ = board.release_lease(&key, Some(&holder));
             return Err(err.context("failed to launch interactive director"));
         }
     };
 
-    let status = guard
-        .disarm()
-        .wait()
-        .context("failed to wait for interactive director");
-    let _ = board.release_lease("director:interactive", Some("user-session"));
-    Ok(status?.code().unwrap_or(0))
+    let status = (|| -> Result<i32> {
+        let mut guard = guard;
+        let mut renewed = std::time::Instant::now();
+        loop {
+            if let Some(status) = guard.0.as_mut().unwrap().try_wait()? {
+                guard.disarm().wait()?;
+                return Ok(status.code().unwrap_or(0));
+            }
+            if renewed.elapsed().as_secs() >= 20 {
+                let now = chrono::Utc::now();
+                let changed=board.conn().execute("UPDATE leases SET expires_at=? WHERE resource=? AND holder=? AND expires_at>? AND EXISTS(SELECT 1 FROM instances WHERE id=? AND lifecycle='active')",rusqlite::params![(now+chrono::Duration::seconds(90)).to_rfc3339(),key,holder,now.to_rfc3339(),name])?;
+                anyhow::ensure!(changed == 1, "lost interactive lease");
+                renewed = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })();
+    board.release_lease(&key, Some(&holder))?;
+    status
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -2033,8 +2162,95 @@ pub fn compose_lead_prompt_with(
     forge: Option<&crate::forge::PromptForgeContext>,
     pending_timers: &[Timer],
 ) -> Result<String> {
-    let skill = skills::load_skill(layout, "lead")?;
-    let setup_section = format_setup_section(layout);
+    compose_assigned_lead_prompt(
+        LeadSource::Checkout(layout),
+        build,
+        channel_id,
+        pinned_summary,
+        unread_messages,
+        cross_channel_messages,
+        jobs,
+        forge,
+        pending_timers,
+        None,
+    )
+}
+pub(crate) fn evidence_prompt(board: &Board, build: &Build) -> String {
+    match board.build_evidence(build) {
+        Ok(rows) if rows.is_empty() => String::new(),
+        Ok(rows) => format!(
+            "## Verification by change\n{}",
+            rows.iter()
+                .map(|v| format!("- {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        Err(_) => "Verification evidence unavailable".into(),
+    }
+}
+fn change_prompt(build: &Build, specialist: bool) -> String {
+    let mut text = format!("- Completion: {}", build.completion_mode);
+    if let Some(summary) = build.coordination_summary() {
+        text.push_str(&format!("\n- {summary}"));
+        return text;
+    }
+    text.push_str(&format!(
+        "\n- Target branch: `{}` | Build branch: `{}`\n- Worktree: `{}`",
+        build.target_branch.as_deref().unwrap_or("—"),
+        build.branch.as_deref().unwrap_or("—"),
+        build.worktree_path.as_deref().unwrap_or("—")
+    ));
+    let status = build.verify_status.as_deref().unwrap_or("—");
+    let receipt = build.verify_receipt_id.as_deref().unwrap_or("none");
+    if specialist {
+        text.push_str(&format!(
+            "\n- Verify status: `{status}` (receipt: `{receipt}`)"
+        ));
+    } else {
+        text.push_str(&format!(
+            "\n- HEAD: `{}` | Verify: `{status}` (sha: `{}`, receipt: `{receipt}`)",
+            build.head_sha.as_deref().unwrap_or("unknown"),
+            build.verify_sha.as_deref().unwrap_or("none")
+        ));
+    }
+    text
+}
+
+pub(crate) enum LeadSource<'a> {
+    Checkout(&'a Layout),
+    Profile(&'a crate::config::profile::ResolvedProfile),
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_assigned_lead_prompt(
+    source: LeadSource<'_>,
+    build: &Build,
+    channel_id: &str,
+    pinned_summary: Option<&str>,
+    unread_messages: &[Message],
+    cross_channel_messages: &[Message],
+    jobs: &[SpecialistJob],
+    forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
+    role: Option<&crate::config::RoleConfig>,
+) -> Result<String> {
+    let (skill, setup_section, actions) = match source {
+        LeadSource::Profile(p) => (
+            skills::profile_skill(p, "lead")?,
+            format!("Board state: {}", p.state_dir.display()),
+            "Coordinate in the ticket channel with `ab msg read` and `ab msg post`.",
+        ),
+        LeadSource::Checkout(layout) => {
+            let skill = match role {
+                Some(r) => skills::load_custom_skill(layout, "lead", r)?,
+                None => skills::load_skill(layout, "lead")?,
+            };
+            (
+                skill,
+                format_setup_section(layout),
+                "Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly.",
+            )
+        }
+    };
     let forge_section = forge
         .map(|f| f.render_build_section(build))
         .unwrap_or_default();
@@ -2063,8 +2279,12 @@ pub fn compose_lead_prompt_with(
                     .map(|m| format!(" {m}"))
                     .unwrap_or_default();
                 format!(
-                    "- {} role=`{}` status=`{status}` exit={:?}{lineage}",
-                    j.id, j.role, j.exit_code
+                    "- {} role=`{}` status=`{status}` exit={:?}{lineage} instance={} change={}",
+                    j.id,
+                    j.role,
+                    j.exit_code,
+                    j.instance_id,
+                    j.change_id.as_deref().unwrap_or("none")
                 )
             })
             .collect::<Vec<_>>()
@@ -2111,11 +2331,10 @@ pub fn compose_lead_prompt_with(
 - Build slug: `{slug}` (id: `{id}`)
 - Ticket: `{ticket}`
 - Channel: `#{ch}`
-- Target branch: `{target}` | Build branch: `{branch}`
-- Worktree: `{worktree}`
+- Project Lead: `{project_lead}`
+{changes}
 - Status: `{status}` | Stage: `{stage}`
 - Summary: {summary}
-- HEAD: `{head}` | Verify: `{vstatus}` (sha: `{vsha}`, receipt: `{vrec}`)
 - Turns used: {used}/{budget}
 
 {forge_section}## Pinned Rolling Summary
@@ -2129,21 +2348,16 @@ pub fn compose_lead_prompt_with(
 
 ---
 
-Take the appropriate next action(s) using `ab` CLI commands (`ab build update`, `ab spawn`, `ab msg post`, `ab msg pin-summary`, `ab timer set`, `ab timer cancel`), then exit cleanly. {TICKET_LINK_REMINDER}
+{actions} {TICKET_LINK_REMINDER}
 "#,
+        project_lead = build.project_lead_instance_id,
         slug = build.slug,
         id = build.id,
         ticket = build.ticket_id.as_deref().unwrap_or("none"),
-        target = build.target_branch,
-        branch = build.branch,
-        worktree = build.worktree_path,
+        changes = change_prompt(build, false),
         status = build.status,
         stage = build.stage,
         summary = build.summary,
-        head = build.head_sha.as_deref().unwrap_or("unknown"),
-        vstatus = build.verify_status,
-        vsha = build.verify_sha.as_deref().unwrap_or("none"),
-        vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
         used = build.turns_used,
         budget = build.turns_budget,
     ))
@@ -2178,7 +2392,33 @@ pub fn compose_specialist_prompt_config(
     recent_messages: &[Message],
     config: &crate::config::Config,
 ) -> Result<String> {
-    let skill = if skills::is_valid_specialist(&job.role) {
+    let instructions = specialist_instructions(LeadSource::Checkout(layout), job, config)?;
+    Ok(specialist_prompt(
+        &instructions,
+        build,
+        channel_id,
+        job,
+        pinned_summary,
+        recent_messages,
+    ))
+}
+
+pub(crate) fn specialist_instructions(
+    source: LeadSource<'_>,
+    job: &SpecialistJob,
+    config: &crate::config::Config,
+) -> Result<String> {
+    let layout = match source {
+        LeadSource::Profile(p) => {
+            return Ok(format!(
+                "{}\n\n---\n\nBoard state: {}",
+                skills::profile_skill(p, &job.role)?,
+                p.state_dir.display()
+            ));
+        }
+        LeadSource::Checkout(layout) => layout,
+    };
+    let skill = if config.roster.is_none() && skills::is_valid_specialist(&job.role) {
         skills::load_skill(layout, &job.role)?
     } else {
         let role = config
@@ -2186,7 +2426,19 @@ pub fn compose_specialist_prompt_config(
             .with_context(|| format!("custom specialist {} removed or disabled", job.role))?;
         skills::load_custom_skill(layout, &job.role, role)?
     };
-    let setup_section = format_setup_section(layout);
+    Ok(format!(
+        "{skill}\n\n---\n\n{}",
+        format_setup_section(layout)
+    ))
+}
+pub(crate) fn specialist_prompt(
+    instructions: &str,
+    build: &Build,
+    channel_id: &str,
+    job: &SpecialistJob,
+    pinned_summary: Option<&str>,
+    recent_messages: &[Message],
+) -> String {
     let ch = channel_id;
     let thread_hint = job
         .thread_id
@@ -2213,19 +2465,14 @@ pub fn compose_specialist_prompt_config(
         )
     };
 
-    Ok(format!(
-        r#"{skill}
-
----
-
-{setup_section}
+    format!(
+        r#"{instructions}
 
 ## Build Context
 - Build slug: `{slug}`
 - Channel: `#{ch}` (post your report with `ab msg post {ch}{thread_hint} "..."`)
-- Target branch: `{target}` | Build branch: `{branch}`
-- Worktree: `{worktree}`
-- Verify status: `{vstatus}` (receipt: `{vrec}`)
+- Project Lead: `{project_lead}`
+{changes}
 
 ## Pinned Summary
 {pinned}
@@ -2236,15 +2483,12 @@ pub fn compose_specialist_prompt_config(
 ## Your Assignment (from Build Lead)
 {assignment}
 "#,
+        project_lead = build.project_lead_instance_id,
         slug = build.slug,
-        target = build.target_branch,
-        branch = build.branch,
-        worktree = build.worktree_path,
-        vstatus = build.verify_status,
-        vrec = build.verify_receipt_id.as_deref().unwrap_or("none"),
+        changes = change_prompt(build, true),
         pinned = pinned_summary.unwrap_or("(none)"),
         assignment = job.prompt,
-    ))
+    )
 }
 
 const EMPTY_BRIEFING_PLACEHOLDER: &str = "(empty — leave empty during normal build progress; run `ab briefing set` only when user input is needed, a non-obvious, high-signal FYI arises, or a change ships to the base branch)";
@@ -2287,6 +2531,12 @@ fn format_active_build_line(b: &Build) -> String {
         .as_deref()
         .map(|id| format!(" (ticket: `{id}`)"))
         .unwrap_or_default();
+    if let Some(summary) = b.coordination_summary() {
+        return format!(
+            "- `{}`{ticket} [{} | {} | {summary} | {} completion | owner {}] — {}",
+            b.slug, b.status, b.stage, b.completion_mode, b.project_lead_instance_id, b.summary
+        );
+    }
     let pr = match (b.pr_number, b.pr_state.as_deref()) {
         (Some(n), Some(st)) => format!(" PR #{n} [{st}]"),
         (Some(n), None) => format!(" PR #{n}"),
@@ -2299,7 +2549,13 @@ fn format_active_build_line(b: &Build) -> String {
     };
     format!(
         "- `{}`{ticket}{pr} [status={}, stage={}, verify={}, turns={}/{}] — {}",
-        b.slug, b.status, b.stage, b.verify_status, b.turns_used, b.turns_budget, b.summary
+        b.slug,
+        b.status,
+        b.stage,
+        b.verify_status.as_deref().unwrap_or("—"),
+        b.turns_used,
+        b.turns_budget,
+        b.summary
     )
 }
 
@@ -2380,6 +2636,16 @@ pub fn format_active_runner_overrides_section(
     hold: Option<&crate::runner_overrides::DirectorFallbackHold>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<String> {
+    project_runner_overrides_section(repo, builds, hold, now, "director")
+}
+
+pub(crate) fn project_runner_overrides_section(
+    repo: &[crate::board::RunnerOverride],
+    builds: &[crate::board::BuildRunnerOverride],
+    hold: Option<&crate::runner_overrides::DirectorFallbackHold>,
+    now: chrono::DateTime<chrono::Utc>,
+    project_lead: &str,
+) -> Option<String> {
     use crate::board::collapse_whitespace;
     use crate::runner_overrides::{
         format_build_override_line, format_hold_line, format_override_line,
@@ -2407,7 +2673,7 @@ pub fn format_active_runner_overrides_section(
     }
     if let Some(h) = hold {
         lines.push(format!(
-            "- {} — lift early with `ab runner clear director`",
+            "- {} — lift early with `ab runner clear {project_lead}`",
             collapse_whitespace(&format_hold_line(h, now))
         ));
     }
@@ -2447,8 +2713,39 @@ pub fn compose_reactive_director_prompt_with(
     pending_timers: &[Timer],
     display_timezone: Option<&str>,
 ) -> Result<String> {
+    compose_project_prompt(
+        layout,
+        builds,
+        ready_tickets,
+        current_briefing,
+        unread_blocks,
+        cross_channel_messages,
+        health_check,
+        forge,
+        pending_timers,
+        display_timezone,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_project_prompt(
+    layout: &Layout,
+    builds: &[Build],
+    ready_tickets: &[Ticket],
+    current_briefing: Option<&str>,
+    unread_blocks: &[(String, Vec<Message>)],
+    cross_channel_messages: &[Message],
+    health_check: Option<&str>,
+    forge: Option<&crate::forge::PromptForgeContext>,
+    pending_timers: &[Timer],
+    display_timezone: Option<&str>,
+    custom: Option<(&str, &crate::config::RoleConfig)>,
+) -> Result<String> {
     let repo_root = layout.repo_root();
-    let skill = skills::load_skill(layout, "director")?;
+    let skill = match custom {
+        Some((name, role)) => skills::load_custom_skill(layout, name, role)?,
+        None => skills::load_skill(layout, "director")?,
+    };
     let setup_section = format_setup_section(layout);
     let display_timezone_section = display_timezone
         .map(str::trim)
@@ -2483,8 +2780,13 @@ pub fn compose_reactive_director_prompt_with(
     let cross_channel_section = format_cross_channel_section(cross_channel_messages);
     let timers_section = format_pending_timers_section(pending_timers);
 
+    let briefing_instructions = if custom.is_some() {
+        "With the briefing grant, maintain only your assigned channels using `ab briefing set --channel <name>`. Only the intake responder maintains `#general`."
+    } else {
+        "Maintain the `#general` Briefing via `ab briefing set` for `NEEDS YOUR INPUT` items, non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats), and a rolling 24-hour `RECENTLY SHIPPED` bullet-point changelog (newest first, one `time:`-prefixed bullet per change landed on the base branch, with a ticket link when ticket-backed; drop bullets older than 24 hours). Do NOT repeat basic ongoing build status (active builds, stages, or turn counts) in `FYI`, and put routine landed changes in `RECENTLY SHIPPED`, not `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` only when `NEEDS YOUR INPUT`, `FYI`, and `RECENTLY SHIPPED` are all empty. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged."
+    };
     Ok(format!(
-        "{skill}\n\n---\n\n{setup_section}\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. Maintain the `#general` Briefing via `ab briefing set` for `NEEDS YOUR INPUT` items, non-obvious, high-signal `FYI`s not already visible in the Builds pane (such as autonomous decisions like merge holds, budget top-ups, or restarts; non-obvious risks, regressions, or scope discoveries; or surprising completion caveats), and a rolling 24-hour `RECENTLY SHIPPED` bullet-point changelog (newest first, one `time:`-prefixed bullet per change landed on the base branch, with a ticket link when ticket-backed; drop bullets older than 24 hours). Do NOT repeat basic ongoing build status (active builds, stages, or turn counts) in `FYI`, and put routine landed changes in `RECENTLY SHIPPED`, not `FYI`; omit `FYI` by default when builds are progressing normally, and clear with `ab briefing set --clear` only when `NEEDS YOUR INPUT`, `FYI`, and `RECENTLY SHIPPED` are all empty. Only call `ab briefing set` when the Briefing content actually changes — do not rewrite the Briefing if its content is unchanged. {TICKET_LINK_REMINDER}\n"
+        "{skill}\n\n---\n\n{setup_section}\n\n{display_timezone_section}## Active Builds\n{builds_block}{ready_tickets_section}{health_check_section}{forge_section}{timers_section}\n\n## Current Briefing\n{briefing_block}\n\n## Unread Messages\n{msgs_rendered}{cross_channel_section}\n\n---\n\nRespond to pending requests using `ab` CLI commands (`ab build start`, `ab build abort`, `ab merge approve`, `ab msg post`, `ab briefing set`, `ab build budget`, `ab timer set`, `ab timer cancel`), then exit cleanly. {briefing_instructions} {TICKET_LINK_REMINDER}\n"
     ))
 }
 
@@ -2598,6 +2900,44 @@ pub fn format_mechanical_upgrades(
         ));
     }
     Some(text)
+}
+
+#[derive(Debug)]
+pub(crate) struct HomeUnavailable;
+impl std::fmt::Display for HomeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pinned home or turn unavailable before launch")
+    }
+}
+impl std::error::Error for HomeUnavailable {}
+
+pub(crate) fn profile_messages(channel: &str, messages: &[Message], state: &Path) -> String {
+    let mut body = format!("\n## #{channel}\n");
+    for m in messages {
+        let attachments = m
+            .attachments
+            .iter()
+            .map(|a| a.label_in_state(state))
+            .collect::<Vec<_>>();
+        body.push_str(&format!(
+            "[#{}] {} {}: {}\n",
+            m.id,
+            m.author,
+            attachments.join(" "),
+            m.body
+        ));
+    }
+    truncate_utf8_with_notice(
+        &body,
+        PROMPT_MESSAGES_MAX_BYTES,
+        &format!("\nRead more with ab msg read {channel}"),
+    )
+}
+pub(crate) fn profile_guidance(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.contains("ab msg pin-summary"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -3294,19 +3634,23 @@ mod tests {
 
     fn sample_build() -> Build {
         Build {
+            repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
+            project_lead_instance_id: "director".into(),
             id: "bld_test123".into(),
             slug: "demo".into(),
             ticket_id: Some("T-5".into()),
-            target_branch: "main-v2".into(),
-            branch: "ab/demo".into(),
-            worktree_path: "/tmp/demo".into(),
+            target_branch: Some("main-v2".into()),
+            branch: Some("ab/demo".into()),
+            worktree_path: Some("/tmp/demo".into()),
             status: "active".into(),
             stage: "coding".into(),
             summary: "Working".into(),
             head_sha: Some("deadbeef".into()),
             verify_receipt_id: None,
             verify_sha: None,
-            verify_status: "none".into(),
+            verify_status: Some("none".into()),
             blocked_reason: None,
             turns_used: 1,
             turns_budget: 10,
@@ -3330,6 +3674,7 @@ mod tests {
         body: &str,
     ) -> Message {
         Message {
+            author_instance_id: None,
             id,
             channel_id: channel_id.into(),
             thread_id,
@@ -3496,6 +3841,8 @@ mod tests {
 
     fn sample_job(role: &str, thread_id: Option<i64>, prompt: &str) -> SpecialistJob {
         SpecialistJob {
+            instance_id: String::new(),
+            change_id: None,
             id: "job_test123456".into(),
             build_id: "bld_test123".into(),
             role: role.into(),
@@ -4622,7 +4969,7 @@ echo "OK:${{#p_arg}}"
             .env("AB_BUILD", "child-1")
             .env("AB_BUILD_BRANCH", "ab/child-1")
             .env("AB_TARGET_BRANCH", "ab/parent");
-        apply_interactive_director_env(&mut interactive_cmd, &repo_root);
+        apply_interactive_director_env(&mut interactive_cmd, &repo_root, &repo_root).unwrap();
 
         let int_envs: BTreeMap<&OsStr, Option<&OsStr>> = interactive_cmd.get_envs().collect();
         assert_eq!(
@@ -4895,7 +5242,7 @@ echo "OK:${{#p_arg}}"
             assert!(
                 lead.contains("merge_policy: `director`") && lead.contains(&format!(
                     "\n- Linked PR: none yet — push `{}`, open one with `gh pr create`, record it with `ab build update --pr <url>`",
-                    build.branch
+                    build.branch.as_deref().unwrap_or("—")
                 )),
                 "{lead}"
             );

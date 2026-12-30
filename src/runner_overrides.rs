@@ -321,9 +321,9 @@ impl EffectiveRunner {
 
     /// True when this launch runs on the runtime's automatic Director failover override.
     pub fn is_director_fallback(&self) -> bool {
-        self.selected_override
-            .as_ref()
-            .is_some_and(|o| o.scope == DIRECTOR_SCOPE && o.set_by == SYSTEM_SET_BY)
+        self.selected_override.as_ref().is_some_and(|o| {
+            o.set_by == SYSTEM_SET_BY && (o.scope == DIRECTOR_SCOPE || o.source_turn_id.is_some())
+        })
     }
 }
 

@@ -1,3 +1,9 @@
+pub mod inspection;
+mod landing;
+mod start;
+pub mod verification;
+pub mod worktree;
+use crate::board::changes::LandingLease;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,6 +47,16 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
+    terminal_profile: Option<crate::finalize::terminal::Profile>,
+    selected: Option<crate::board::Change>,
+    briefing_channel: String,
+    turn_id: Option<String>,
+    // Environment-derived entry points hold shared transfer gates through effects.
+    _ownership: Option<crate::supervisor::ownership::Gates>,
+    checkouts: Vec<crate::context::CheckoutBinding>,
+    identity: Option<crate::context::Identity>,
+    managed_role: Option<String>,
+    interactive_holder: Option<String>,
     pub repo_root: PathBuf,
     pub config: Config,
     /// The personal or shared layout `config` was loaded from (docs/design/setup.md §1).
@@ -56,9 +72,7 @@ pub struct Service {
 }
 
 /// TTL of the forge path's `merge:<target>` lease: the `pr.merge` RPC bound plus 300s for the
-/// handshake, teardown and finalization, so another build's `acquire_lease` does not treat a
-/// live merge's lease as expired mid-RPC. This is not strict fencing: the same holder renews,
-/// and `event.pr_merged` finalization may release the lease while the RPC is still outstanding.
+/// handshake and teardown. Each submission has a unique holder token.
 const FORGE_MERGE_LEASE_TTL_SECS: i64 =
     crate::forge::client::PR_MERGE_RPC_TIMEOUT.as_secs() as i64 + 300;
 const _: () = assert!(
@@ -143,9 +157,67 @@ pub struct PromotionResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ProjectLeadStatus {
+    pub address: String,
+    pub id: String,
+    pub mode: config::DirectorMode,
+    pub home: String,
+    pub home_available: bool,
+    pub interactive: bool,
+    pub fallback_hold: Option<DirectorFallbackHold>,
+    pub recovery: String,
+}
+impl std::fmt::Display for ProjectLeadStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "@{} · {:?}", self.address, self.mode)?;
+        if self.interactive {
+            write!(f, " · in session")?
+        }
+        if !self.home_available {
+            write!(f, " · missing home {}", self.home)?
+        }
+        if let Some(hold) = &self.fallback_hold {
+            write!(f, " · held until {} · {}", hold.until, self.recovery)?
+        }
+        Ok(())
+    }
+}
+pub(crate) fn project_lead_status(
+    board: &Board,
+    config: &config::Config,
+) -> Result<Vec<ProjectLeadStatus>> {
+    let mut leads = Vec::new();
+    if let Some(rs) = &config.roster {
+        for (name, r) in rs.iter() {
+            if let Some(settings) = &r.project_lead
+                && let Some(i) = board.instance(name)?
+            {
+                leads.push(ProjectLeadStatus {
+                    mode: settings.mode.clone(),
+                    home_available: Path::new(&i.home).is_dir(),
+                    interactive: board
+                        .get_active_lease(&format!("{}:interactive", i.id))?
+                        .is_some(),
+                    fallback_hold: board
+                        .get_active_lease(&format!("{}:fallback-hold", i.id))?
+                        .as_ref()
+                        .map(DirectorFallbackHold::from_lease),
+                    recovery: format!("ab runner clear {}", i.address),
+                    address: i.address,
+                    id: i.id,
+                    home: i.home,
+                });
+            }
+        }
+    }
+    Ok(leads)
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mechanical_upgrade_prs: Vec<crate::board::mechanical_upgrade::MechanicalUpgradePr>,
+    pub project_leads: Vec<ProjectLeadStatus>,
     pub custom_roles: Vec<serde_json::Value>,
     pub schedules: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -241,16 +313,23 @@ fn group_by_channel(msgs: Vec<Message>) -> Vec<InboxChannel> {
 }
 
 /// Options for [`Service::build_start_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildStartOptions {
+    pub plan_first: bool,
+    pub lead_dir: Option<PathBuf>,
+    pub project_lead: Option<String>,
     /// Start even when the ticket has unresolved blockers (`ab build start --ignore-blockers`).
     pub ignore_blockers: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildDetailResponse {
+    #[serde(skip)]
+    pub inspection: serde_json::Value,
+    pub lead_home: String,
     pub build: Build,
     pub channel: Option<Channel>,
+    pub evidence: Vec<serde_json::Value>,
     pub latest_receipt: Option<VerifyReceipt>,
     pub specialist_jobs: Vec<SpecialistJob>,
     /// The build's most recent turns (newest first, at most 20).
@@ -274,6 +353,8 @@ pub struct BuildRunnerOverridesView {
 /// Options for [`Service::spawn_specialist_opts`] (`ab spawn`).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions<'a> {
+    pub change: Option<&'a str>,
+    pub dir: Option<&'a Path>,
     pub prompt: Option<&'a str>,
     pub thread_id: Option<i64>,
     pub build: Option<&'a str>,
@@ -327,7 +408,16 @@ pub struct ReconcileResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BuildCompleteResponse {
+    pub build: Build,
+    pub landed: Vec<crate::finalize::terminal::Landing>,
+    pub effects_pending: bool,
+    pub warnings: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildAbortResponse {
+    pub landed: Vec<crate::finalize::terminal::Landing>,
+    pub effects_pending: bool,
     pub build: Build,
     pub reason: Option<String>,
     pub cancelled_jobs: usize,
@@ -498,17 +588,22 @@ pub struct TicketShowReport {
 }
 
 /// [`Service::build_start_detailed`] result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildStartOutcome {
+    pub lead_home: String,
+    #[serde(flatten)]
     pub build: Build,
-    /// The build's channel id (ADR 028: its slug).
+    /// Actual ticket channel, including retries.
     pub channel_id: String,
     /// Non-fatal warnings (printed to stderr by the CLI; JSON stdout is unchanged).
+    #[serde(skip)]
     pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MergeCompleteResponse {
+    pub parent_build_slug: Option<String>,
+    pub parent_verify_invalidated: bool,
     pub already_finalized: bool,
     pub resumed: bool,
     pub finalization_complete: bool,
@@ -737,54 +832,152 @@ pub enum PrLinkArg {
     Clear,
 }
 
+pub fn message_caller(as_flag: Option<&str>) -> Result<String> {
+    resolve_msg_post_actor(as_flag, &env_nonempty)
+}
+pub fn caller() -> Result<String> {
+    resolve_actor(
+        env_nonempty("AB_ACTOR").as_deref(),
+        env_nonempty("AB_TURN_ID").as_deref(),
+        env_nonempty("AB_ROLE").as_deref(),
+    )
+}
 impl Service {
     pub fn from_env(cwd: &Path) -> Result<Self> {
-        Self::from_env_with_actor(cwd, || {
-            resolve_actor(
-                env_nonempty("AB_ACTOR").as_deref(),
-                env_nonempty("AB_TURN_ID").as_deref(),
-                env_nonempty("AB_ROLE").as_deref(),
-            )
-        })
+        Self::from_env_with_actor(cwd, caller)
     }
 
     /// Like [`Self::from_env`], but resolves the author with `ab msg post`'s `--as` flag and
     /// external agent harness auto-detection ([`resolve_msg_post_actor`], ADR 018 §2).
     pub fn from_env_for_msg_post(cwd: &Path, as_flag: Option<&str>) -> Result<Self> {
-        Self::from_env_with_actor(cwd, || resolve_msg_post_actor(as_flag, &env_nonempty))
+        Self::from_env_with_actor(cwd, || message_caller(as_flag))
     }
 
     fn from_env_with_actor(cwd: &Path, resolve: impl FnOnce() -> Result<String>) -> Result<Self> {
-        let repo_root = git::resolve_main_repo_root(cwd)?;
+        let (repo_root, context) = if crate::context::managed() {
+            crate::context::RuntimeContext::managed_checkout(cwd, None)?
+        } else {
+            let root = git::resolve_main_repo_root(cwd)?;
+            let ctx = crate::context::RuntimeContext::legacy(&root)?;
+            (root, ctx)
+        };
         let actor = resolve()?;
+        if std::env::var_os("AB_INTERACTIVE_TOKEN").is_some()
+            && (env_nonempty("AB_ROLE").is_none()
+                || env_nonempty("AB_TURN_ID").is_some()
+                || env_nonempty("AB_INTERACTIVE_TOKEN").is_none())
+        {
+            bail!("permission denied: mixed or partial interactive identity")
+        }
         let build_context = env_nonempty("AB_BUILD");
         let layout = resolve_layout(&repo_root).layout()?;
-        let config = layout.load()?;
+        let guard = context.writer()?;
+        let config = crate::board::director_migration::load(&repo_root)?;
         Ok(Self {
+            terminal_profile: None,
+            _ownership: Some(guard),
+            checkouts: context.identity.checkouts.values().cloned().collect(),
+            identity: (!context.identity.id.is_empty()).then_some(context.identity),
             repo_root,
             config,
             layout,
             actor,
             build_context,
+            turn_id: env_nonempty("AB_TURN_ID"),
+            managed_role: env_nonempty("AB_ROLE"),
+            briefing_channel: "general".into(),
+            interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
+                .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
+            selected: None,
             state_home: None,
         })
     }
 
+    pub fn for_tracker(
+        ctx: &crate::context::RuntimeContext,
+        name: &str,
+        actor: String,
+    ) -> Result<Self> {
+        let (repo_root, config) = ctx.current().tracker_config(name)?;
+        Ok(Self::profile_service(ctx, actor, repo_root, config))
+    }
+    pub fn for_profile_spawn(ctx: &crate::context::RuntimeContext, actor: String) -> Self {
+        let p = ctx.current();
+        let mut service = Self::profile_service(
+            ctx,
+            actor,
+            p.state_dir.clone(),
+            config::Config {
+                runtime: p.runtime.clone(),
+                roster: Some(p.roster.clone()),
+                channels: p.channels.clone(),
+                ..Default::default()
+            },
+        );
+        service.build_context = env_nonempty("AB_BUILD");
+        service
+    }
+    fn profile_service(
+        ctx: &crate::context::RuntimeContext,
+        actor: String,
+        repo_root: PathBuf,
+        config: config::Config,
+    ) -> Self {
+        Self {
+            terminal_profile: Some(crate::finalize::terminal::Profile::capture(ctx)),
+            _ownership: None,
+            checkouts: ctx.identity.checkouts.values().cloned().collect(),
+            identity: Some(ctx.identity.clone()),
+            layout: Layout::new(repo_root.clone(), config::LayoutKind::Shared),
+            repo_root,
+            config,
+            actor,
+            build_context: None,
+            turn_id: env_nonempty("AB_TURN_ID"),
+            managed_role: env_nonempty("AB_ROLE"),
+            interactive_holder: None,
+            briefing_channel: "general".into(),
+            forge_rpc_timeouts: None,
+            selected: None,
+            state_home: None,
+        }
+    }
+    pub fn profile_tracker(&self) -> bool {
+        self.identity.as_ref().is_some_and(|i| i.profile.is_some())
+    }
     pub fn for_repo(
         repo_root: PathBuf,
         actor: String,
         build_context: Option<String>,
     ) -> Result<Self> {
         let layout = resolve_layout(&repo_root).layout()?;
-        let config = layout.load()?;
+        let guard = crate::context::RuntimeContext::legacy(&repo_root)?.writer()?;
+        let config = crate::board::director_migration::load(&repo_root)?;
+        // A library client opening an independent checkout does not inherit
+        // the host checkout's managed turn.
+        let local =
+            std::env::var_os("AB_REPO_ROOT").is_none_or(|root| Path::new(&root) == repo_root);
         Ok(Self {
+            terminal_profile: None,
+            _ownership: Some(guard),
+            checkouts: crate::context::CheckoutBinding::new(&repo_root)
+                .into_iter()
+                .collect(),
+            identity: None,
             repo_root,
             config,
             layout,
             actor,
             build_context,
+            turn_id: env_nonempty("AB_TURN_ID").filter(|_| local),
+            managed_role: env_nonempty("AB_ROLE").filter(|_| local),
+            briefing_channel: "general".into(),
+            interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
+                .filter(|_| local)
+                .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
+            selected: None,
             state_home: None,
         })
     }
@@ -876,14 +1069,226 @@ impl Service {
     }
 
     pub fn open_board(&self) -> Result<Board> {
-        let mut board = Board::open_and_init(&board_db_path(&self.repo_root))?;
+        let mut board = match &self.identity {
+            Some(identity) => {
+                let mut board = Board::open_bound(identity)?;
+                board.migrate_context(
+                    self.config.explicit_seed(),
+                    &self.checkouts,
+                    identity.profile.is_some(),
+                )?;
+                board.seed_default_channels()?;
+                board
+            }
+            None => Board::open_with_checkouts(
+                &board_db_path(&self.repo_root),
+                self.config.explicit_seed(),
+                &self.checkouts,
+            )?,
+        };
+        board.bind_tracker(
+            &self.config.tickets,
+            self.identity.as_ref().is_some_and(|i| i.profile.is_some()),
+        )?;
+        if !self.profile_tracker() {
+            board.sync_instances(&self.config, &self.repo_root)?;
+        }
         board.ensure_custom_channels(&self.config.channels)?;
         Ok(board)
     }
 
-    fn require_capability(&self, capability: &str, action: &str, lead: bool) -> Result<()> {
-        if self.config.actor_has_capability(&self.actor, capability) {
+    fn managed(&self) -> bool {
+        self.turn_id.is_some() || self.managed_role.is_some() || self.interactive_holder.is_some()
+    }
+    fn human(&self) -> bool {
+        self.actor == "user" && !self.managed()
+    }
+
+    fn check_message_identity(&self) -> Result<()> {
+        if self.managed()
+            || (self.config.roster.is_some()
+                && !self.human()
+                && !crate::board::is_external_agent_actor(&self.actor))
+        {
+            self.verified_role()?;
+        }
+        Ok(())
+    }
+
+    fn verified_role(&self) -> Result<String> {
+        Ok(self.config.declared_role(&self.verified_instance()?).into())
+    }
+
+    fn verified_instance(&self) -> Result<crate::board::instances::Instance> {
+        let b = self.open_board()?;
+        let job =
+            crate::board::instances::running_job(b.conn(), &self.actor, self.turn_id.as_deref())?;
+        let i = b
+            .instance(job.as_ref().map_or(&self.actor, |j| &j.instance))?
+            .context("permission denied: unknown actor")?;
+        anyhow::ensure!(
+            i.lifecycle == "active"
+                && (job.is_some()
+                    || if self.config.is_migrated_director(&i) {
+                        i.id == self.actor
+                    } else {
+                        i.address == self.actor
+                    }),
+            "permission denied: inactive or noncanonical actor"
+        );
+        if self.managed() {
+            anyhow::ensure!(
+                self.managed_role.as_ref() == Some(&i.role)
+                    || (self.config.roster.is_none()
+                        && self.managed_role.is_none()
+                        && self.turn_id.is_some()
+                        && job.is_some()),
+                "permission denied: role mismatch"
+            );
+            match (&self.turn_id, &self.interactive_holder) {
+                (Some(turn), None) => {
+                    let valid:bool=b.conn().query_row("SELECT EXISTS(SELECT 1 FROM turn_runs WHERE id=?1 AND actor=?2 AND instance_id=?3 AND ended_at IS NULL AND build_id IS ?4)",rusqlite::params![turn,self.actor,i.id,i.build_id],|r|r.get(0))?;
+                    anyhow::ensure!(
+                        valid && (i.kind != "specialist" || job.is_some()),
+                        "permission denied: mismatched turn"
+                    );
+                }
+                (None, Some(holder)) if i.kind == "director" => {
+                    anyhow::ensure!(
+                        b.get_active_lease(&format!("{}:interactive", i.id))?
+                            .is_some_and(|l| l.holder == *holder),
+                        "permission denied: invalid interactive session"
+                    );
+                }
+                _ => bail!("permission denied: incomplete managed identity"),
+            }
+        } else if self.config.roster.is_some() {
+            bail!("permission denied: managed session required")
+        }
+        Ok(i)
+    }
+
+    // Unversioned custom specialists may have explicit status and spawn
+    // grants. Those grants never confer merge or budget authority.
+    fn legacy_specialist_grant(&self, capability: &str) -> bool {
+        self.config.roster.is_none()
+            && !self.managed()
+            && self
+                .actor
+                .split_once(':')
+                .is_some_and(|(name, _)| self.config.custom_specialist(name).is_some())
+            && self.config.actor_has_capability(&self.actor, capability)
+    }
+    fn require_owner(&self, slug: &str, lead_allowed: bool) -> Result<()> {
+        if self.human() {
             return Ok(());
+        }
+        let b = self.open_board()?;
+        let build = b
+            .get_build_by_slug(slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        self.verified_role()?;
+        let i = b
+            .instance(&self.actor)?
+            .context("permission denied: assignment required")?;
+        let assigned = lead_allowed
+            && i.kind == "lead"
+            && b.conn().query_row(
+                "SELECT lead_instance_id=? FROM builds WHERE id=?",
+                rusqlite::params![i.id, build.id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        anyhow::ensure!(
+            assigned || (i.kind == "director" && i.id == build.project_lead_instance_id),
+            "permission denied: requires the assigned Project Lead"
+        );
+        Ok(())
+    }
+    fn recovery_scope(&self, board: &Board, scope: &str) -> Result<String> {
+        // A named recovery command must still reach its owner after disablement.
+        // Only an unbound "director" is a legacy Project Lead selector.
+        if let Some(instance) = board.instance(scope)?
+            && instance.kind == "director"
+        {
+            return Ok(instance.id);
+        }
+        if scope != "director" || board.instance(scope)?.is_some() {
+            return Ok(scope.into());
+        }
+        if let Some(rs) = &self.config.roster {
+            let choices = rs
+                .iter()
+                .filter(|(_, r)| r.has_bare_instance() && r.project_lead.is_some())
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                choices.len() == 1,
+                "select a Project Lead from {}",
+                choices.join(", ")
+            );
+            return Ok(choices[0].into());
+        }
+        Ok(scope.into())
+    }
+    fn check_peer(&self, scope: &str) -> Result<()> {
+        if self.human() {
+            return Ok(());
+        }
+        if self.config.roster.is_some() {
+            let caller = self.verified_instance()?;
+            anyhow::ensure!(
+                matches!(caller.kind.as_str(), "director" | "reactive")
+                    && self
+                        .open_board()?
+                        .instance(scope)?
+                        .is_some_and(|i| i.id == caller.id),
+                "permission denied: only your own instance scope is allowed"
+            );
+        } else if let Some(i) = self.open_board()?.instance(scope)?
+            && i.kind == "director"
+            && i.address != self.actor
+        {
+            bail!("permission denied: peer Project Lead")
+        }
+        Ok(())
+    }
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        if self.managed() || self.config.roster.is_some() {
+            if self.human() {
+                return true;
+            }
+            let Ok(role) = self.verified_role() else {
+                return false;
+            };
+            if let Some(rs) = &self.config.roster {
+                return rs
+                    .get(&role)
+                    .is_some_and(|r| r.allow.iter().any(|c| c == capability || c == "*"));
+            }
+        }
+        if let Some((role, _)) = self.actor.split_once(':')
+            && self.config.custom_reactive(role).is_some()
+        {
+            let path = board_db_path(&self.repo_root);
+            return self.config.actor_has_capability(role, capability)
+                && path.exists()
+                && self
+                    .open_board()
+                    .and_then(|b| b.instance(&self.actor))
+                    .is_ok_and(|v| {
+                        v.is_some_and(|i| {
+                            i.role == role && i.kind == "reactive" && i.lifecycle == "active"
+                        })
+                    });
+        }
+        self.config.actor_has_capability(&self.actor, capability)
+    }
+    fn require_capability(&self, capability: &str, action: &str, lead: bool) -> Result<()> {
+        if self.has_capability(capability) {
+            return Ok(());
+        }
+        if self.config.roster.is_some() || (self.managed() && self.verified_role().is_err()) {
+            bail!("permission denied: required capability: {capability}")
         }
         let result = if lead {
             self.require_lead_or_director_or_user(action)
@@ -893,8 +1298,24 @@ impl Service {
         result.map_err(|err| anyhow::anyhow!("{err}; required capability: {capability}"))
     }
 
+    fn legacy_director(&self) -> bool {
+        if self.actor != "director" {
+            return false;
+        }
+        self.verified_role()
+            .is_ok_and(|role| match &self.config.roster {
+                None => role == "director",
+                Some(roster) => {
+                    self.config.migrated_name() == Some(role.as_str())
+                        && roster
+                            .get(&role)
+                            .is_some_and(|r| r.allow.iter().any(|grant| grant == "*"))
+                }
+            })
+    }
+
     fn require_director_or_user(&self, action: &str) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" {
+        if self.human() || self.legacy_director() {
             Ok(())
         } else {
             bail!(
@@ -905,7 +1326,14 @@ impl Service {
     }
 
     fn require_lead_or_director_or_user(&self, action: &str) -> Result<()> {
-        if self.actor == "director" || self.actor == "user" || self.actor.starts_with("lead:") {
+        if self.actor == "director"
+            || self.human()
+            || (self.actor.starts_with("lead:")
+                && self
+                    .open_board()?
+                    .instance(&self.actor)?
+                    .is_some_and(|i| i.kind == "lead" && i.lifecycle == "active"))
+        {
             Ok(())
         } else {
             bail!(
@@ -931,7 +1359,9 @@ impl Service {
         if let Some(slug) = self.actor.strip_prefix("lead:") {
             return Some(slug.to_string());
         }
-        if let Some((_, slug)) = self.actor.split_once(':') {
+        if let Some((role, slug)) = self.actor.split_once(':')
+            && self.config.custom_reactive(role).is_none()
+        {
             return Some(slug.to_string());
         }
         None
@@ -1111,8 +1541,10 @@ impl Service {
             restart_request,
         } = board.live_restart_rows()?;
 
+        let project_leads = project_lead_status(&board, &self.config)?;
         Ok(StatusResponse {
             mechanical_upgrade_prs: board.list_open_mechanical_upgrade_prs()?,
+            project_leads,
             custom_roles: self.role_list()?,
             schedules: self.schedule_list()?,
             custom_channels: self.config.channels.clone(),
@@ -1143,9 +1575,17 @@ impl Service {
         cancel: bool,
         reason: Option<&str>,
     ) -> Result<RestartResponse> {
-        use crate::board::restart::RestartMode;
         self.require_capability("restart", "restart the supervisor", false)?;
-        let mut board = self.open_board()?;
+        Self::restart_board(&mut self.open_board()?, &self.actor, now, cancel, reason)
+    }
+    pub fn restart_board(
+        board: &mut Board,
+        actor: &str,
+        now: bool,
+        cancel: bool,
+        reason: Option<&str>,
+    ) -> Result<RestartResponse> {
+        use crate::board::restart::RestartMode;
         let supervisor_runtime = board.live_restart_rows()?.supervisor_runtime;
         if cancel {
             let removed = board.cancel_restart_request()?;
@@ -1170,7 +1610,7 @@ impl Service {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .unwrap_or(DEFAULT_RESTART_REASON);
-        let Some((request, previous)) = board.request_restart(mode, &self.actor, reason)? else {
+        let Some((request, previous)) = board.request_restart(mode, actor, reason)? else {
             bail!("no `ab up` supervisor is running (nothing to restart)");
         };
         Ok(RestartResponse {
@@ -1194,10 +1634,37 @@ impl Service {
         for_wait: bool,
         ack: bool,
     ) -> Result<String> {
+        let target = Self::board_target(&self.actor, explicit, for_wait, ack)?;
+        if ack {
+            self.check_ack_target(&target)?;
+        }
+        if target != "user" && !crate::board::is_external_agent_actor(&target) {
+            let board = self.open_board()?;
+            let target = crate::board::instances::recipient(board.conn(), &target)?;
+            if let Some(i) = board.instance(&target)? {
+                anyhow::ensure!(
+                    !for_wait && !ack || i.lifecycle != "retired",
+                    "retired instance {target}"
+                );
+                return Ok(i.id);
+            }
+            anyhow::ensure!(
+                !target.contains(':') && self.config.custom_role(&target).is_some(),
+                "unknown instance {target}"
+            );
+        }
+        Ok(target)
+    }
+    fn board_target(
+        actor: &str,
+        explicit: Option<&str>,
+        for_wait: bool,
+        ack: bool,
+    ) -> Result<String> {
         let normalize = |raw: &str| -> Result<String> {
             Ok(crate::board::normalize_external_actor(raw)?.unwrap_or_else(|| raw.to_string()))
         };
-        let caller = normalize(&self.actor)?;
+        let caller = normalize(actor)?;
         let target = match explicit {
             Some(raw) => normalize(raw)?,
             None => caller.clone(),
@@ -1249,7 +1716,7 @@ impl Service {
         let (inbox, plan) = self.inbox_for_target(&board, &target)?;
         emit(&inbox)?;
         if ack {
-            Self::commit_ack(&mut board, &target, &plan)?;
+            self.commit_ack(&mut board, &target, &plan)?;
         }
         Ok(inbox)
     }
@@ -1265,32 +1732,111 @@ impl Service {
         }
         // Configured (not just active) responder channels, so inspecting a disabled reactive
         // role still shows its own channels rather than the repo backlog.
-        let is_reactive = self
-            .config
-            .custom_role(target)
-            .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
-        let responder_channels: Vec<&str> = if is_reactive {
-            self.config
-                .channels
-                .iter()
-                .filter(|(_, c)| c.enabled && c.responder.as_deref() == Some(target))
-                .map(|(ch, _)| ch.as_str())
-                .collect()
+        let binding = board.instance(target)?;
+        let is_reactive = binding.as_ref().is_some_and(|i| i.kind == "reactive")
+            || self
+                .config
+                .custom_role(target)
+                .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive));
+        let responder_channels: Vec<&str> =
+            if binding.as_ref().is_some_and(|i| i.kind == "director") {
+                let mut channels = REPO_CHANNELS.to_vec();
+                for ch in board.responder_channels(&self.config, target)? {
+                    if !channels.contains(&ch) {
+                        channels.push(ch)
+                    }
+                }
+                channels
+            } else if is_reactive {
+                board.responder_channels(&self.config, target)?
+            } else {
+                REPO_CHANNELS.to_vec()
+            };
+        Self::channel_inbox(
+            board,
+            target,
+            &responder_channels,
+            self.config.roster.is_some(),
+        )
+    }
+    pub fn profile_inbox(
+        board: &mut Board,
+        caller: &str,
+        actor: Option<&str>,
+        ack: bool,
+        profile: &crate::config::profile::ResolvedProfile,
+        emit: &mut dyn FnMut(&InboxResponse) -> Result<()>,
+    ) -> Result<()> {
+        let mut target = Self::board_target(caller, actor, false, ack)?;
+        if caller != "user" && target != caller {
+            bail!("only own inbox available")
+        }
+        let mut channels = vec![];
+        let dm;
+        if target == "user" {
+            channels.extend(crate::board::REPO_CHANNELS.iter().copied());
+            channels.extend(
+                profile
+                    .channels
+                    .iter()
+                    .filter(|(_, c)| c.enabled)
+                    .map(|(name, _)| name.as_str()),
+            );
+        } else if !crate::board::is_external_agent_actor(&target) {
+            if let Some(i) = board.instance(&target)?
+                && i.kind == "director"
+                && profile.roster.get(&i.role).is_some_and(|r| {
+                    r.kind == crate::config::roster::Kind::ProjectLead && r.has_bare_instance()
+                })
+            {
+                target = crate::board::instances::delivery(board.conn(), &target)?;
+                channels.push("intake");
+            } else {
+                target = board.profile_target(profile, &target)?;
+            }
+            for (name, c) in &profile.channels {
+                if c.enabled
+                    && let Some(r) = &c.responder
+                    && crate::board::instances::canonical(board.conn(), r)? == target
+                {
+                    channels.push(name.as_str());
+                }
+            }
+            dm = board.dm_channel_for_peer(&target)?;
+            if let Some(ch) = &dm
+                && ch.archived_at.is_none()
+            {
+                channels.push(&ch.id);
+            }
+        }
+        let (inbox, plan) = if crate::board::is_external_agent_actor(&target) {
+            Self::external_inbox(board, &target)?
         } else {
-            REPO_CHANNELS.to_vec()
+            Self::channel_inbox(board, &target, &channels, false)?
         };
-        let covered = responder_channels.as_slice();
+        emit(&inbox)?;
+        if ack {
+            board.ack_wakes_and_cursors(&target, &plan.wake_ids, &plan.cursors)?
+        }
+        Ok(())
+    }
+    fn channel_inbox(
+        board: &Board,
+        target: &str,
+        covered: &[&str],
+        explicit_roster: bool,
+    ) -> Result<(InboxResponse, AckPlan)> {
         let mut unread = Vec::new();
         let mut cursors = Vec::new();
         for &ch in covered {
             let cursor = board.get_cursor(target, ch)?;
-            let raw_msgs = board.read_messages(Some(ch), None, Some(cursor), 100)?;
+            let (raw_msgs, _) = board.delivery_page(target, ch, cursor, 100)?;
             if let Some(last) = raw_msgs.last() {
                 cursors.push((ch.to_string(), last.id));
             }
             let msgs: Vec<Message> = raw_msgs
                 .into_iter()
-                .filter(|m| m.author != target)
+                .filter(|m| !m.authored_by(target))
                 .collect();
             if !msgs.is_empty() {
                 unread.push(InboxChannel {
@@ -1300,7 +1846,16 @@ impl Service {
             }
         }
         let pending_wakes = board.list_pending_wakes(Some(target))?;
-        let extra_wake_msgs = board.cross_channel_wake_messages(&pending_wakes, target, covered)?;
+        let mut extra_wake_msgs = board.cross_channel_wake_messages(
+            &pending_wakes,
+            target,
+            if explicit_roster { &[] } else { covered },
+        )?;
+        extra_wake_msgs.retain(|m| {
+            !unread
+                .iter()
+                .any(|c| c.messages.iter().any(|d| d.id == m.id))
+        });
         unread.extend(group_by_channel(extra_wake_msgs));
         let plan = AckPlan {
             wake_ids: pending_wakes.iter().map(|w| w.id).collect(),
@@ -1336,8 +1891,27 @@ impl Service {
         ))
     }
 
+    fn check_ack_target(&self, target: &str) -> Result<()> {
+        if self.human() || (!self.managed() && crate::board::is_external_agent_actor(&self.actor)) {
+            return Ok(());
+        }
+        if self.config.roster.is_some() {
+            let caller = self.verified_instance()?;
+            anyhow::ensure!(
+                self.open_board()?
+                    .instance(target)?
+                    .is_some_and(|i| i.id == caller.id),
+                "permission denied: cannot acknowledge another instance's wakes"
+            );
+        } else if self.managed() {
+            self.verified_role()?;
+        }
+        Ok(())
+    }
+
     /// Commits an [`AckPlan`] in one transaction (see [`Board::ack_wakes_and_cursors`]).
-    fn commit_ack(board: &mut Board, target: &str, plan: &AckPlan) -> Result<()> {
+    fn commit_ack(&self, board: &mut Board, target: &str, plan: &AckPlan) -> Result<()> {
+        self.check_ack_target(target)?;
         board.ack_wakes_and_cursors(target, &plan.wake_ids, &plan.cursors)
     }
 
@@ -1387,27 +1961,14 @@ impl Service {
         let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             let mut board = self.open_board()?;
-            let (inbox, _) = self.inbox_for_target(&board, &target)?;
+            let (inbox, snapshot) = self.inbox_for_target(&board, &target)?;
             let fired = if wake_only {
                 !inbox.pending_wakes.is_empty()
             } else {
                 !inbox.pending_wakes.is_empty() || !inbox.unread.is_empty()
             };
             if fired {
-                let mut plan = AckPlan::default();
-                if ack {
-                    plan.wake_ids = inbox.pending_wakes.iter().map(|w| w.id).collect();
-                    if !wake_only {
-                        for ch in &inbox.unread {
-                            if !REPO_CHANNELS.contains(&ch.channel_id.as_str()) {
-                                continue;
-                            }
-                            if let Some(max) = ch.messages.iter().map(|m| m.id).max() {
-                                plan.cursors.push((ch.channel_id.clone(), max));
-                            }
-                        }
-                    }
-                }
+                let plan = if ack { snapshot } else { AckPlan::default() };
                 let res = WaitResponse {
                     actor: target.clone(),
                     timed_out: false,
@@ -1418,7 +1979,7 @@ impl Service {
                 emit(&res)?;
                 if ack {
                     before_ack(&mut board)?;
-                    Self::commit_ack(&mut board, &target, &plan)?;
+                    self.commit_ack(&mut board, &target, &plan)?;
                 }
                 return Ok(res);
             }
@@ -1478,13 +2039,28 @@ impl Service {
     }
 
     fn validate_tickets_for_config(&self, config: &Config) -> Result<TicketValidateResponse> {
-        let mut warnings = self.layout.warnings();
+        let profile = self.profile_tracker();
+        let mut warnings = if profile {
+            config.validate_profile_tracker()?;
+            Vec::new()
+        } else {
+            self.layout.warnings()
+        };
         if config.tickets.source == "local" {
             let mut errors = Vec::new();
-            if let Err(err) = config.validate_as(self.layout.primary_label()) {
-                errors.push(format!("{err:#}"));
-            }
-            if let Err(err) = Board::open_and_init(&board_db_path(&self.repo_root)) {
+            let board = if profile {
+                self.open_board()
+            } else {
+                if let Err(err) = config.validate_as(self.layout.primary_label()) {
+                    errors.push(format!("{err:#}"));
+                }
+                Board::open_with_checkouts(
+                    &board_db_path(&self.repo_root),
+                    self.config.explicit_seed(),
+                    &self.checkouts,
+                )
+            };
+            if let Err(err) = board {
                 errors.push(format!("failed to open/initialize Board DB: {err:#}"));
             }
             return Ok(TicketValidateResponse {
@@ -1545,6 +2121,19 @@ impl Service {
         })
     }
 
+    /// Decode once at the service boundary. Adapter IDs are opaque after this point.
+    fn ticket_operand(&self, id: &str) -> Result<String> {
+        if let Some(key) = crate::tickets::identity::TicketKey::parse(id)? {
+            anyhow::ensure!(
+                key.0 == self.config.tickets.source_id(),
+                "ticket belongs to another tracker"
+            );
+            Ok(key.1)
+        } else {
+            Ok(id.to_owned())
+        }
+    }
+
     pub fn ticket_create(
         &self,
         title: &str,
@@ -1569,6 +2158,9 @@ impl Service {
         target_branch: Option<&str>,
         mut opts: CreateTicketOptions,
     ) -> Result<Ticket> {
+        for id in opts.parent_id.iter_mut().chain(&mut opts.blocked_by) {
+            *id = self.ticket_operand(id)?;
+        }
         validate_ticket_status(status)?;
         if let Some(p) = &opts.priority {
             validate_ticket_priority(p)?;
@@ -1586,9 +2178,15 @@ impl Service {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             let target = target_branch.unwrap_or(&self.config.base_branch);
+            if let Some(id) = &mut opts.parent_id {
+                *id = board.tracker_id(id)?
+            }
+            for id in &mut opts.blocked_by {
+                *id = board.tracker_id(id)?
+            }
             let ticket = board.create_ticket_with_options(title, body, status, target, &opts)?;
             self.sync_intake_announcement(&mut board, &ticket, None, &self.actor);
-            return Ok(ticket);
+            return board.local_projection(ticket);
         }
 
         let client = self.ticket_adapter_client()?;
@@ -1633,13 +2231,24 @@ impl Service {
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             if let Some(s) = status {
-                return Ok(TicketListReport::local(board.list_tickets(Some(s))?));
+                return Ok(TicketListReport::local(
+                    board
+                        .list_tickets(Some(s))?
+                        .into_iter()
+                        .map(|t| board.local_projection(t))
+                        .collect::<Result<_>>()?,
+                ));
             }
             let mut tickets = board.list_tickets(None)?;
             if !include_closed {
                 tickets.retain(|t| !matches!(t.status.as_str(), "done" | "closed"));
             }
-            return Ok(TicketListReport::local(tickets));
+            return Ok(TicketListReport::local(
+                tickets
+                    .into_iter()
+                    .map(|t| board.local_projection(t))
+                    .collect::<Result<_>>()?,
+            ));
         }
 
         let client = self.ticket_adapter_client()?;
@@ -1700,11 +2309,13 @@ impl Service {
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            return Ok(TicketListReport::local(board.search_tickets(
-                query,
-                status,
-                limit as usize,
-            )?));
+            return Ok(TicketListReport::local(
+                board
+                    .search_tickets(query, status, limit as usize)?
+                    .into_iter()
+                    .map(|t| board.local_projection(t))
+                    .collect::<Result<_>>()?,
+            ));
         }
 
         let client = self.ticket_adapter_client()?;
@@ -1736,6 +2347,26 @@ impl Service {
         })
     }
 
+    pub fn probe_ticket(&self, id: &str) -> Result<Option<String>> {
+        if !self.uses_external_ticket_source() {
+            let board = self.open_board()?;
+            return board
+                .get_ticket(&board.tracker_id(id)?)?
+                .map(|t| board.wire_id(&self.config.tickets, &t.id))
+                .transpose();
+        }
+        match self.ticket_adapter_client()?.get(id) {
+            Ok(res) => Ok(res.value.ticket.map(|t| t.id)),
+            Err(err)
+                if err
+                    .downcast_ref::<AdapterRpcError>()
+                    .is_some_and(|e| e.code == ERR_NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
     pub fn ticket_show(&self, id: &str) -> Result<Ticket> {
         let report = self.ticket_show_report(id)?;
         match report.ticket {
@@ -1751,10 +2382,15 @@ impl Service {
     /// such row. `lookup_id` is the adapter's `resolved_id` when supplied, else `id`.
     /// Transport, other RPC, decode and conversion failures stay `Err`.
     pub fn ticket_show_report(&self, id: &str) -> Result<TicketShowReport> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
             return Ok(TicketShowReport {
-                ticket: board.get_ticket(id)?,
+                ticket: board
+                    .get_ticket(&board.tracker_id(id)?)?
+                    .map(|t| board.local_projection(t))
+                    .transpose()?,
                 diagnostics: Vec::new(),
                 lookup_id: id.to_string(),
             });
@@ -1830,6 +2466,12 @@ impl Service {
         id: &str,
         opts: UpdateTicketOptions,
     ) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let mut opts = opts;
+        if let Some(Some(pid)) = &mut opts.parent_id {
+            *pid = self.ticket_operand(pid)?;
+        }
         if let Some(s) = &opts.status {
             validate_ticket_status(s)?;
         }
@@ -1841,7 +2483,10 @@ impl Service {
         }
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let outcome = board.update_ticket_with_options(id, &opts)?;
+            if let Some(Some(pid)) = &mut opts.parent_id {
+                *pid = board.tracker_id(pid)?
+            }
+            let outcome = board.update_ticket_with_options(&board.tracker_id(id)?, &opts)?;
             let was_eligible =
                 is_ticket_ready_eligible_fields(&outcome.previous, &self.config.tickets);
             self.sync_intake_announcement(
@@ -1853,7 +2498,7 @@ impl Service {
             for dep in &outcome.newly_unblocked {
                 self.sync_intake_announcement(&mut board, dep, Some(false), "system");
             }
-            return Ok(outcome.ticket);
+            return board.local_projection(outcome.ticket);
         }
 
         let client = self.ticket_adapter_client()?;
@@ -1880,11 +2525,16 @@ impl Service {
     }
 
     pub fn ticket_block(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let blocker_id = self.ticket_operand(blocker_id)?;
+        let blocker_id = blocker_id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let updated = board.add_ticket_blocker(id, blocker_id)?;
+            let updated =
+                board.add_ticket_blocker(&board.tracker_id(id)?, &board.tracker_id(blocker_id)?)?;
             self.sync_intake_announcement(&mut board, &updated, None, &self.actor);
-            return Ok(updated);
+            return board.local_projection(updated);
         }
         let client = self.ticket_adapter_client()?;
         let res = client.add_blocker(id, blocker_id)?;
@@ -1898,13 +2548,19 @@ impl Service {
     }
 
     pub fn ticket_unblock(&self, id: &str, blocker_id: &str) -> Result<Ticket> {
+        let id = self.ticket_operand(id)?;
+        let id = id.as_str();
+        let blocker_id = self.ticket_operand(blocker_id)?;
+        let blocker_id = blocker_id.as_str();
         let mut board = self.open_board()?;
         if !self.uses_external_ticket_source() {
-            let (updated, previous) =
-                board.remove_ticket_blocker_returning_previous(id, blocker_id)?;
+            let (updated, previous) = board.remove_ticket_blocker_returning_previous(
+                &board.tracker_id(id)?,
+                &board.tracker_id(blocker_id)?,
+            )?;
             let was_eligible = is_ticket_ready_eligible_fields(&previous, &self.config.tickets);
             self.sync_intake_announcement(&mut board, &updated, Some(was_eligible), &self.actor);
-            return Ok(updated);
+            return board.local_projection(updated);
         }
         let client = self.ticket_adapter_client()?;
         let res = client.remove_blocker(id, blocker_id)?;
@@ -1960,7 +2616,11 @@ impl Service {
         let manifest = portable::BundleManifest {
             format: portable::BUNDLE_FORMAT.to_string(),
             version: portable::BUNDLE_VERSION,
-            source: self.config.tickets.source.clone(),
+            source: if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+                self.config.tickets.source_id().0
+            } else {
+                self.config.tickets.source.clone()
+            },
             adapter: None,
             base_branch: self.config.base_branch.clone(),
             exported_at: crate::board::now_rfc3339(),
@@ -1971,7 +2631,11 @@ impl Service {
         portable::write_bundle(dir, &manifest, &tickets, force)?;
         Ok(TicketExportReport {
             dir: dir.to_path_buf(),
-            source: self.config.tickets.source.clone(),
+            source: if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+                self.config.tickets.source_id().0
+            } else {
+                self.config.tickets.source.clone()
+            },
             adapter: None,
             count: tickets.len(),
             by_status,
@@ -1996,7 +2660,11 @@ impl Service {
         let map_file = opts
             .map_file
             .unwrap_or_else(|| dir.join(portable::ID_MAP_FILE));
-        let target = self.config.tickets.source.clone();
+        let target = if self.profile_tracker() || self.config.tickets.namespace.is_some() {
+            self.config.tickets.source_id().0
+        } else {
+            self.config.tickets.source.clone()
+        };
         let mut report = TicketImportReport {
             layout: input.layout,
             origin: input.origin.clone(),
@@ -2106,7 +2774,24 @@ impl Service {
         target_branch: Option<&str>,
         opts: &BuildStartOptions,
     ) -> Result<BuildStartOutcome> {
+        use crate::board::assignments::Pin;
+        let planning = opts.plan_first || self.profile_tracker();
+        anyhow::ensure!(
+            !planning || target_branch.is_none(),
+            "--target requires worktree provisioning"
+        );
         self.require_capability("builds", "start a build", false)?;
+        if let Some(turn) = &self.turn_id
+            && self.config.roster.is_some()
+        {
+            let board = self.open_board()?;
+            anyhow::ensure!(!board.conn().prepare("SELECT 1 FROM turn_bindings WHERE turn_id=? AND grants IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(grants) WHERE value IN ('builds','*'))")?.exists([turn])?,"permission denied: builds outside turn grants");
+        }
+        let key = crate::tickets::identity::TicketKey::parse(ticket_id)?;
+        if let Some(k) = &key {
+            anyhow::ensure!(k.0 == self.config.tickets.source_id(), "tracker mismatch")
+        }
+        let ticket_id = key.as_ref().map_or(ticket_id, |k| &k.1);
         let mut board = self.open_board()?;
         let external_client = if self.uses_external_ticket_source() {
             Some(self.ticket_adapter_client()?)
@@ -2144,12 +2829,56 @@ impl Service {
             };
             let mirrored =
                 wire_ticket_to_board(wire, &self.config.tickets.source, &self.config.base_branch)?;
-            board.upsert_mirrored_ticket(&mirrored)?
+            board
+                .upsert_mirrored_ticket_if_fresh(&mirrored, &self.config.tickets)?
+                .ticket
         } else {
             board
-                .get_ticket(ticket_id)?
+                .get_ticket(&board.tracker_id(ticket_id)?)?
                 .with_context(|| format!("ticket not found: {ticket_id}"))?
         };
+        let wire_id = board.wire_id(&self.config.tickets, &ticket.id)?;
+        let mut inherited = None;
+        let choices = board.project_leads()?;
+        let actor_is_project_lead = choices
+            .iter()
+            .any(|name| self.config.stored_role(name) == self.actor);
+        let mut selected = opts.project_lead.clone();
+        if selected.is_none()
+            && let Some(parent) = &ticket.parent_id
+        {
+            selected = Board::parent_owner(board.conn(), &ticket.id, parent)?;
+            if selected.is_some() {
+                inherited = Some(parent.as_str());
+            }
+        }
+        if selected.is_none() {
+            anyhow::ensure!(
+                self.human() || actor_is_project_lead || self.config.roster.is_none(),
+                "independent intake must select --project-lead from {}",
+                choices.join(", ")
+            );
+            selected = self.config.tickets.project_lead.clone();
+        }
+        if selected.is_none() && actor_is_project_lead {
+            selected = Some(self.actor.clone());
+        }
+        if selected.is_none()
+            && choices.len() == 1
+            && (self.human() || self.config.roster.is_none())
+        {
+            selected = Some(choices[0].clone());
+        }
+        let owner = selected
+            .as_deref()
+            .map(|s| board.instance(s))
+            .transpose()?
+            .flatten()
+            .filter(|i| choices.contains(&i.address))
+            .with_context(|| format!("select --project-lead from {}", choices.join(", ")))?;
+        if let Some(roster) = &self.config.roster {
+            roster.validate_for_build(self.config.declared_role(&owner))?;
+        }
         // Blocker guard on the fresh projection, before any lease, worktree or build row.
         let unresolved_blockers = if ticket.blockers_resolved {
             Vec::new()
@@ -2165,9 +2894,8 @@ impl Service {
                 unresolved_blockers.join(", ")
             );
         }
-        let pre_start_status = ticket.status.clone();
 
-        let derived_slug = if let Some(explicit) = slug {
+        let base = if let Some(explicit) = slug {
             let s = sanitize_slug(explicit);
             if s.is_empty() {
                 bail!("could not derive a valid build slug");
@@ -2183,258 +2911,308 @@ impl Service {
             }
             s
         } else {
-            let base = sanitize_slug(&format!("{}-{}", ticket.id, ticket.title));
+            let base = sanitize_slug(&format!("{}-{}", wire_id, ticket.title));
             if base.is_empty() {
                 bail!("could not derive a valid build slug");
             }
-            resolve_unique_implicit_slug(&board, &self.config.channels, &base)?
+            base
         };
-
-        // Resolved before the ticket lease so a missing state home fails fast with nothing to
-        // release. The absolute path is recorded on the build and read back everywhere else.
-        let wt_path = self.build_worktrees_root()?.join(&derived_slug);
-
-        let lease_key = format!("ticket:{}", ticket.id);
-        let acquired = board.acquire_lease(
-            &lease_key,
-            &format!("build:{derived_slug}"),
-            self.config.runtime.lease_ttl_seconds.max(86400),
-        )?;
-        if !acquired {
-            bail!(
-                "ticket `{}` is already claimed by another active build",
-                ticket.id
-            );
-        }
-
+        let root = (!planning)
+            .then(|| self.build_worktrees_root())
+            .transpose()?;
+        let physical_root = root
+            .as_deref()
+            .map(config::profile::snapshot::destination)
+            .transpose()?;
+        let candidates = (1..=if slug.is_some() { 1 } else { 10000 })
+            .map(|n| {
+                if slug.is_some() {
+                    base.clone()
+                } else if n == 1 {
+                    shape_slug_candidate(&base, "")
+                } else {
+                    shape_slug_candidate(&base, &format!("-{n}"))
+                }
+            })
+            .filter(|s| {
+                !REPO_CHANNELS.contains(&s.as_str()) && !self.config.channels.contains_key(s)
+            });
         let target = target_branch.unwrap_or(&ticket.target_branch);
-        let branch = format!("ab/{derived_slug}");
-
-        // Remote target sync (forge.md §6): only with a forge, and never for an active
-        // integration-branch target (that branch lives in a local parent worktree). Runs after the
-        // ticket lease so racing starts fail fast, and before the worktree is created.
-        let mut sync_warnings = Vec::new();
-        let mut start_point = None;
-        if self.config.forge.is_enabled() && git::branch_exists(&self.repo_root, target)? {
-            let integration_target = match board.get_active_build_by_branch(target, None) {
-                Ok(b) => b.is_some(),
-                Err(err) => {
-                    let _ = board.release_lease(&lease_key, None);
-                    return Err(err);
-                }
-            };
-            if !integration_target {
-                match git::sync_target_from_origin(
-                    &self.repo_root,
-                    target,
-                    git::SyncMode::StartPoint,
-                    git::BoundedGit::new(TARGET_SYNC_TIMEOUT),
-                    &mut || Ok(true),
-                ) {
-                    Ok(sync) => {
-                        if sync.start_point != target {
-                            start_point = Some(sync.start_point);
-                        }
-                        sync_warnings = sync.warnings;
-                    }
-                    Err(err) => sync_warnings.push(format!(
-                        "could not sync `{target}` from `origin` ({err:#}); the new worktree is rooted on local `{target}`"
-                    )),
-                }
-            }
-        }
-
-        let head_sha = match git::create_worktree_from(
-            &self.repo_root,
-            target,
-            &branch,
-            &wt_path,
-            start_point.as_deref(),
-        ) {
-            Ok(sha) => sha,
-            Err(err) => {
-                let _ = board.release_lease(&lease_key, None);
-                return Err(err);
-            }
+        let checkout = (!planning)
+            .then(|| crate::context::CheckoutBinding::new(&self.repo_root))
+            .transpose()?;
+        let home = opts
+            .lead_dir
+            .as_deref()
+            .or_else(|| planning.then(|| Path::new(&owner.home)))
+            .map(Pin::resolve)
+            .transpose()?;
+        let mode = if planning { "explicit" } else { "automatic" };
+        use sha2::Digest;
+        let setup = (!planning).then(|| {
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(self.config.commands.setup.as_deref().unwrap_or_default())
+            )
+        });
+        let fingerprint = serde_json::json!({
+            "slug": slug,
+            "mode": mode,
+            "owner": owner.id,
+            "parent": inherited,
+            "home": home,
+            "worktrees_root":root,
+            "target": (!planning).then_some(target),
+            "setup": setup,
+            "ignore_blockers": opts.ignore_blockers,
+            "source": self.config.tickets.source_id().0
+        })
+        .to_string();
+        let mut reservation = board.reserve_start(
+            &ticket.id,
+            candidates,
+            self.config.runtime.lease_ttl_seconds,
+            Some(crate::board::coordination::StartRequest {
+                fingerprint,
+                prior_status: &ticket.status,
+                git: checkout
+                    .as_ref()
+                    .zip(physical_root.as_ref())
+                    .map(|(c, p)| (c.common_dir.as_path(), p.as_path())),
+            }),
+        )?;
+        let _renewal = reservation.renew()?;
+        let derived_slug = reservation.slug.clone();
+        anyhow::ensure!(
+            !self.config.channels.contains_key(&derived_slug),
+            "pending slug now reserved"
+        );
+        let provision = if let Some((checkout, root)) = checkout.as_ref().zip(root) {
+            let lock_path = board
+                .path()
+                .with_file_name(format!("start-{}.lock", reservation.attempt));
+            Some(start::Provision {
+                base: None,
+                checkout,
+                path: root.join(&derived_slug),
+                physical_root: physical_root.context("missing worktree root")?,
+                branch: format!("ab/{derived_slug}"),
+                target,
+                lock: crate::worktree_lock::WorktreeLock::try_acquire_path(&lock_path)?
+                    .context("start creator still running")?,
+            })
+        } else {
+            None
         };
-
-        if let Some(setup_cmd) = &self.config.commands.setup {
-            let trimmed = setup_cmd.trim();
-            if !trimmed.is_empty() {
-                let out = Command::new("sh")
-                    .arg("-lc")
-                    .arg(trimmed)
-                    .current_dir(&wt_path)
-                    .output()
-                    .with_context(|| format!("failed to run setup command `{trimmed}`"))?;
-                if !out.status.success() {
-                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                    let _ = git::delete_branch(&self.repo_root, &branch);
-                    let _ = board.release_lease(&lease_key, None);
-                    bail!(
-                        "setup command `{trimmed}` failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
+        let pre_start_status = reservation.prior.clone();
+        let mut sync_warnings = Vec::new();
+        let mut compensate = false;
+        let mut uncertain = false;
+        let result = (|| -> Result<BuildStartOutcome> {
+            if let Some(p) = &provision {
+                p.prepare(&self.config, &board, &mut reservation, &mut sync_warnings)?;
+            } else if reservation.phase == "reserved" {
+                reservation.advance("setup_done", None)?;
             }
-        }
-
-        if let Some(client) = &external_client {
-            let update_params = TicketUpdateParams {
-                id: ticket.id.clone(),
-                status: Some("in_progress".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            match client.update(&update_params) {
-                Ok(res) => {
-                    if let Ok(in_prog) = wire_ticket_to_board(
-                        res.value.ticket,
+            let pin = home
+                .as_ref()
+                .or(reservation.pin.as_ref())
+                .context("missing Lead home")?
+                .clone();
+            pin.check()?;
+            if let Some(client) = &external_client {
+                if reservation.phase == "setup_done" {
+                    reservation.advance("tracker_writing", None)?;
+                    reservation.check(board.conn())?;
+                    compensate = true;
+                    let response = client
+                        .update(&TicketUpdateParams {
+                            id: wire_id.clone(),
+                            status: Some("in_progress".into()),
+                            ..Default::default()
+                        })
+                        .inspect_err(|err| {
+                            compensate = err.downcast_ref::<AdapterRpcError>().is_none()
+                        })
+                        .with_context(|| {
+                            format!(
+                                "failed to transition external ticket `{}` to `in_progress`",
+                                ticket.id
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        response.value.ticket.id == wire_id
+                            && response.value.ticket.status == "in_progress",
+                        "adapter did not confirm ticket transition"
+                    );
+                    reservation.check(board.conn())?;
+                    let mirrored = wire_ticket_to_board(
+                        response.value.ticket,
                         &self.config.tickets.source,
                         &self.config.base_branch,
-                    ) {
-                        let _ = board.upsert_mirrored_ticket(&in_prog);
-                    }
-                }
-                Err(err) => {
-                    let is_definitive_rpc = err.downcast_ref::<AdapterRpcError>().is_some();
-                    let revert_note = if is_definitive_rpc {
-                        None
-                    } else {
-                        // Ambiguous timeout/transport failure (NB2): attempt best-effort revert
-                        // to `pre_start_status` with a short timeout in case the write landed.
-                        let revert_params = TicketUpdateParams {
-                            id: ticket.id.clone(),
-                            status: Some(pre_start_status.clone()),
-                            ..TicketUpdateParams::default()
-                        };
-                        match self.ticket_adapter_client().and_then(|c| {
-                            c.with_timeout(Duration::from_secs(5))
-                                .update(&revert_params)
-                        }) {
-                            Ok(rev) => {
-                                if let Ok(rev_t) = wire_ticket_to_board(
-                                    rev.value.ticket,
-                                    &self.config.tickets.source,
-                                    &self.config.base_branch,
-                                ) {
-                                    let _ = board.upsert_mirrored_ticket(&rev_t);
-                                }
-                                Some(format!(
-                                    "reverted upstream ticket `{}` back to `{pre_start_status}`",
-                                    ticket.id
-                                ))
-                            }
-                            Err(rev_err) => Some(format!(
-                                "warning: best-effort revert of `{}` to `{pre_start_status}` also failed ({rev_err:#}); check upstream ticket status manually",
-                                ticket.id
-                            )),
-                        }
-                    };
-                    let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                    let _ = git::delete_branch(&self.repo_root, &branch);
-                    let _ = board.release_lease(&lease_key, None);
-                    if let Some(note) = revert_note {
-                        return Err(anyhow!(
-                            "failed to transition external ticket `{}` to `in_progress`: {err:#} ({note})",
-                            ticket.id
-                        ));
-                    }
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to transition external ticket `{}` to `in_progress`",
-                            ticket.id
-                        )
-                    });
+                    )?;
+                    board.upsert_mirrored_ticket_if_fresh(&mirrored, &response.tickets)?;
+                } else {
+                    uncertain = true;
+                    let current = client
+                        .get(&wire_id)?
+                        .value
+                        .ticket
+                        .context("missing upstream ticket")?;
+                    anyhow::ensure!(
+                        current.id == wire_id && current.status == "in_progress",
+                        "uncertain upstream transition"
+                    );
+                    uncertain = false;
+                    compensate = true;
                 }
             }
-        }
-
-        let build = match board.create_build(
-            &derived_slug,
-            Some(&ticket.id),
-            target,
-            &branch,
-            &wt_path.display().to_string(),
-            Some(&head_sha),
-            self.config.runtime.default_turns_budget,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                if external_client.is_some() {
-                    let revert_params = TicketUpdateParams {
-                        id: ticket.id.clone(),
-                        status: Some(pre_start_status.clone()),
-                        ..TicketUpdateParams::default()
-                    };
-                    match self.ticket_adapter_client().and_then(|c| {
-                        c.with_timeout(Duration::from_secs(5))
-                            .update(&revert_params)
-                    }) {
-                        Ok(rev) => {
-                            if let Ok(rev_t) = wire_ticket_to_board(
-                                rev.value.ticket,
-                                &self.config.tickets.source,
-                                &self.config.base_branch,
-                            ) {
-                                let _ = board.upsert_mirrored_ticket(&rev_t);
-                            }
-                        }
-                        Err(rev_err) => {
-                            eprintln!(
-                                "warning: failed to revert external ticket `{}` back to `{pre_start_status}` after build creation error: {rev_err:#}",
-                                ticket.id
-                            );
-                        }
-                    }
-                }
-                let _ = git::remove_worktree(&self.repo_root, &wt_path);
-                let _ = git::delete_branch(&self.repo_root, &branch);
-                let _ = board.release_lease(&lease_key, None);
-                return Err(err);
+            if reservation.phase != "tracker_done" {
+                reservation.advance("tracker_done", None)?;
             }
-        };
-
-        let ch = board.build_channel(&build)?;
-        let mut warning_notes = Vec::new();
-        if pre_start_status == "icebox" {
-            warning_notes.push(format!(
-                "ticket `{}` was started while parked in `icebox` status",
-                ticket.id
-            ));
-        }
-        if !ticket.blockers_resolved {
-            warning_notes.push(format!(
+            let mut warning_notes = Vec::new();
+            if pre_start_status == "icebox" {
+                warning_notes.push(format!(
+                    "ticket `{}` was started while parked in `icebox` status",
+                    wire_id
+                ));
+            }
+            if !ticket.blockers_resolved {
+                warning_notes.push(format!(
                 "ticket `{}` was started with `--ignore-blockers` despite unresolved blocker(s): {}",
-                ticket.id,
+                wire_id,
                 unresolved_blockers.join(", ")
             ));
-        }
-        warning_notes.extend(sync_warnings.iter().cloned());
-        let warning_block = if warning_notes.is_empty() {
-            String::new()
-        } else {
-            format!("\n\n> **Warning:** {}", warning_notes.join("; "))
+            }
+            warning_notes.extend(sync_warnings.iter().cloned());
+            let warning_block = if warning_notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n> **Warning:** {}", warning_notes.join("; "))
+            };
+            let details = match &provision {
+                Some(p) => format!("Target branch: `{target}`\nBuild branch: `{}`", p.branch),
+                None => "Planning only. No Git change or verification yet.".into(),
+            };
+            let kickoff = format!(
+                "@lead Build started for ticket **{} — {}**.\n\n{details}\nProject Lead: `{}`\nCompletion: {mode}\nLead home: `{}`{warning_block}\n\n### Ticket\n{}",
+                crate::tickets::intake::ticket_link(&wire_id, &ticket.id),
+                ticket.title,
+                owner.id,
+                pin.home,
+                ticket.body
+            );
+            let changes = provision
+                .iter()
+                .map(|p| crate::board::NewChange {
+                    name: "default",
+                    checkout: p.checkout,
+                    worktree_path: &p.path,
+                    owns_worktree: true,
+                    branch: &p.branch,
+                    target_branch: p.target,
+                    head_sha: reservation.sha.as_deref(),
+                    integration_change_id: None,
+                })
+                .collect::<Vec<_>>();
+            if let Some(wt) = &reservation.pin {
+                wt.check()?;
+            }
+            let (build, channel_id) = board.create_coordinated(
+                crate::board::BuildCoordination {
+                    slug: &derived_slug,
+                    ticket_id: Some(&ticket.id),
+                    lead_home: Path::new(&pin.home),
+                    turns_budget: self.config.runtime.default_turns_budget,
+                    owner: Some(&owner.id),
+                    inherited,
+                },
+                &changes,
+                !planning,
+                Some(&reservation),
+                opts.ignore_blockers,
+                Some(crate::board::queries::Kickoff {
+                    author: &self.actor,
+                    turn: self.turn_id.as_deref(),
+                    body: &kickoff,
+                    pin: &pin,
+                    grants: self
+                        .config
+                        .roster
+                        .as_ref()
+                        .and_then(|rs| rs.get("lead"))
+                        .map(|r| r.allow.as_slice()),
+                }),
+            )?;
+            Ok(BuildStartOutcome {
+                build,
+                channel_id,
+                lead_home: pin.home,
+                warnings: sync_warnings,
+            })
+        })();
+        let Err(err) = result else { return result };
+        let phase = reservation.phase.clone();
+        reservation.advance("rolling_back", None).with_context(|| {
+            format!(
+                "{err:#}; lost reservation for {derived_slug} during {phase}, inspect start_intents"
+            )
+        })?;
+        let revert = |board: &mut Board| -> Result<()> {
+            reservation.check(board.conn())?;
+            let rev = self
+                .ticket_adapter_client()?
+                .with_timeout(Duration::from_secs(5))
+                .update(&TicketUpdateParams {
+                    id: wire_id.clone(),
+                    status: Some(pre_start_status.clone()),
+                    ..Default::default()
+                })?;
+            anyhow::ensure!(
+                rev.value.ticket.id == wire_id,
+                "adapter returned another ticket"
+            );
+            let t = wire_ticket_to_board(
+                rev.value.ticket,
+                &self.config.tickets.source,
+                &self.config.base_branch,
+            )?;
+            board.upsert_mirrored_ticket_if_fresh(&t, &rev.tickets)?;
+            Ok(())
         };
-        let kickoff = format!(
-            "@lead Build started for ticket **{} — {}**.\n\nTarget branch: `{}`\nBuild branch: `{}`{warning_block}\n\n### Ticket\n{}",
-            ticket.id, ticket.title, target, branch, ticket.body
+        let mut errors = Vec::new();
+        let mut note = String::new();
+        if uncertain {
+            errors.push("check upstream ticket status manually".to_owned());
+        }
+        if compensate {
+            match revert(&mut board) {
+                Ok(()) => {
+                    note = format!(
+                        " (reverted upstream ticket `{}` back to `{pre_start_status}`)",
+                        ticket.id
+                    )
+                }
+                Err(e) => errors.push(format!("best-effort revert failed: {e:#}")),
+            }
+        }
+        if let Some(p) = &provision
+            && let Err(e) = p.cleanup(&board, &reservation)
+        {
+            errors.push(format!("{} at {}: {e:#}", p.branch, p.path.display()));
+        }
+        if errors.is_empty() {
+            reservation.rolled_back()?;
+            bail!("{err:#}{note}");
+        }
+        let evidence = format!(
+            "{err:#}{note}; {derived_slug} failed in {phase}, reconcile manually: {}",
+            errors.join("; ")
         );
-        board.post_message(
-            &ch,
-            None,
-            &self.actor,
-            &kickoff,
-            &[Attachment {
-                kind: "ticket".to_string(),
-                reference: ticket.id.clone(),
-            }],
-        )?;
-
-        Ok(BuildStartOutcome {
-            build,
-            channel_id: ch,
-            warnings: sync_warnings,
-        })
+        reservation
+            .advance("cleanup_failed", Some(&evidence))
+            .context(evidence.clone())?;
+        bail!("{evidence}")
     }
 
     pub fn build_list(&self, include_finished: bool) -> Result<Vec<Build>> {
@@ -2452,21 +3230,45 @@ impl Service {
             Some(id) => board.get_channel(&id)?,
             None => None,
         };
-        let latest_receipt = match &build.verify_receipt_id {
-            Some(id) => board.get_receipt(id)?,
-            None => None,
+        let inspection = board.inspect_build(&build, true)?;
+        let mut evidence: Vec<_> = inspection["changes"]
+            .as_array()
+            .context("missing changes")?
+            .iter()
+            .map(|v| v["evidence"].clone())
+            .collect();
+        let latest_receipt = if evidence.len() == 1 && evidence[0]["integrity"] == "valid" {
+            build
+                .verify_receipt_id
+                .as_deref()
+                .and_then(|id| board.get_receipt(id).ok().flatten())
+        } else {
+            None
         };
         let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
         let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
-        let landing_source = board.get_build_finalization(&build.id)?.map(|j| j.source);
+        let landing_source = match board.get_build_finalization(&build.id) {
+            Ok(j) => j.map(|j| j.source),
+            Err(_) if evidence.len() == 1 => {
+                evidence[0]["journal_integrity"] = serde_json::json!("invalid");
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let runner_overrides = BuildRunnerOverridesView {
             build: board.list_build_runner_overrides(Some(&build.id), false)?,
             jobs: self.job_runner_overrides(&board, Some(&build.id))?,
         };
         Ok(BuildDetailResponse {
+            lead_home: inspection["lead_home"]
+                .as_str()
+                .context("missing lead home")?
+                .into(),
+            inspection,
             build,
             channel,
+            evidence,
             latest_receipt,
             specialist_jobs,
             recent_turns,
@@ -2502,22 +3304,42 @@ impl Service {
     ) -> Result<Build> {
         let protected =
             status.is_some() || stage.is_some() || summary.is_some() || blocked_reason.is_some();
-        let write_specialist = self
-            .actor
-            .split_once(':')
-            .filter(|(role, slug)| {
-                !slug.is_empty()
-                    && !slug.contains(':')
-                    && (matches!(*role, "coder" | "reconciler")
+        let job = if pr.is_some()
+            && self.actor.contains(':')
+            && (self.profile_tracker() || board_db_path(&self.repo_root).exists())
+        {
+            let board = self.open_board()?;
+            crate::board::instances::running_job(
+                board.conn(),
+                &self.actor,
+                self.turn_id.as_deref(),
+            )?
+        } else {
+            None
+        };
+        let write_specialist = job
+            .as_ref()
+            .filter(|j| {
+                j.write
+                    && (matches!(j.role.as_str(), "coder" | "reconciler")
                         || self
                             .config
-                            .custom_specialist(role)
+                            .custom_specialist(&j.role)
                             .is_some_and(|r| r.write_access.unwrap_or(false)))
             })
-            .map(|(_, s)| s.to_string());
+            .map(|j| j.slug.clone());
+        if pr.is_some()
+            && self
+                .actor
+                .split_once(':')
+                .is_some_and(|(r, _)| matches!(r, "coder" | "reconciler"))
+            && write_specialist.is_none()
+        {
+            bail!("permission denied: a running writer may only update its own build")
+        }
         let resolved = self.resolve_build_slug(slug)?;
         match &write_specialist {
-            _ if self.config.actor_has_capability(&self.actor, "builds") => {}
+            _ if self.has_capability("builds") => {}
             Some(own) if pr.is_some() => {
                 if protected {
                     bail!(
@@ -2532,6 +3354,8 @@ impl Service {
                     );
                 }
             }
+            _ if self.config.roster.is_some()
+                && self.verified_role().is_ok_and(|r| r == "lead") => {}
             _ => self.require_capability("builds", "update build status", true)?,
         }
         let mut board = self.open_board()?;
@@ -2539,7 +3363,41 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let pr_only = pr.is_some() && !protected;
-        let mut current = existing.clone();
+        if pr.is_some() {
+            anyhow::ensure!(
+                job.is_none() || (pr_only && write_specialist.as_ref() == Some(&resolved)),
+                "permission denied: a running writer may only update PR linkage on its own build"
+            );
+            self.require_pinned_grant("builds")?;
+        }
+        if pr_only && write_specialist.as_ref() == Some(&resolved) {
+            self.verified_role()?;
+        } else if pr.is_some() || !self.legacy_specialist_grant("builds") {
+            self.require_owner(&resolved, true)?;
+        }
+        let change = if pr.is_some() {
+            Some(self.selected_change(&board, &existing)?)
+        } else if existing.worktree_path.is_some() {
+            Some(board.single_change(&existing.id)?)
+        } else {
+            None
+        };
+        if pr.is_some() {
+            change
+                .as_ref()
+                .context("PR update requires one change")?
+                .check_root(&self.repo_root)?;
+        }
+        let head = change
+            .as_ref()
+            .filter(|c| !pr_only && c.check_root(&self.repo_root).is_ok())
+            .and_then(|c| {
+                let p = Path::new(&c.worktree_path);
+                (git::common_dir(p).ok()?.to_str()? == c.repository_id)
+                    .then(|| git::head_sha(p).ok())
+                    .flatten()
+            });
+        let tx = board.write_tx()?;
         if let Some(pr) = pr {
             let update = match pr {
                 PrLinkArg::Clear => PrLinkUpdate::Clear,
@@ -2557,15 +3415,43 @@ impl Service {
                     {
                         bail!("--pr-number must be a positive integer (got {n})");
                     }
+                    // Legacy callers can override URL parsing by number. Never store
+                    // a contradictory URL alongside that number.
+                    let url = if number.is_some()
+                        && url
+                            .as_deref()
+                            .and_then(parse_pr_number)
+                            .is_some_and(|n| Some(n) != number)
+                    {
+                        anyhow::ensure!(
+                            self.selected.is_none() && existing.change_count == 1,
+                            "conflicting PR identifiers"
+                        );
+                        None
+                    } else {
+                        url
+                    };
                     let number = number.or_else(|| url.as_deref().and_then(parse_pr_number));
                     PrLinkUpdate::Set { url, number }
                 }
             };
-            current = board.set_build_pr(&existing.slug, update)?;
+            Board::pr_tx(
+                &tx,
+                &existing.slug,
+                update,
+                write_specialist.as_ref().and(job.as_ref()).map(|j| {
+                    (
+                        self.actor.as_str(),
+                        self.turn_id.as_deref(),
+                        j.instance.as_str(),
+                    )
+                }),
+                change.as_ref(),
+            )?;
         }
         if !pr_only {
-            let head = git::head_sha(Path::new(&existing.worktree_path)).ok();
-            current = board.update_build_fields(
+            Board::update_fields_tx(
+                &tx,
                 &existing.slug,
                 status,
                 stage,
@@ -2574,15 +3460,27 @@ impl Service {
                 head.as_deref(),
             )?;
         }
+        let current = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [existing.id],
+            crate::board::queries::row_to_build,
+        )?;
+        let current = if let Some(c) = change {
+            crate::board::changes::by_id(&tx, &c.id)?.project(current)
+        } else {
+            current
+        };
+        tx.commit()?;
         Ok(current)
     }
 
     pub fn build_budget(&self, slug: &str, add_turns: i64) -> Result<Build> {
         self.require_capability("builds", "increase build budget", false)?;
+        self.require_owner(slug, false)?;
         let mut board = self.open_board()?;
         let updated = board.add_build_budget(slug, add_turns)?;
         let ch = board.build_channel(&updated)?;
-        board.post_message(
+        board.post_message_with_options(
             &ch,
             None,
             &self.actor,
@@ -2591,6 +3489,10 @@ impl Service {
                 updated.turns_used, updated.turns_budget
             ),
             &[],
+            PostOptions {
+                author_turn: self.turn_id.as_deref(),
+                ..Default::default()
+            },
         )?;
         Ok(updated)
     }
@@ -2616,16 +3518,19 @@ impl Service {
                 bail!("pass exactly one of <slug>, --director or --role <name>")
             }
             (Some(slug), false) => {
+                self.require_owner(slug, false)?;
                 let build = board
                     .get_build_by_slug(slug)?
                     .with_context(|| format!("build `{slug}` not found"))?;
                 let held = board.held_turns(HoldScope::Build(&build.id))?;
                 (build.slug, held)
             }
-            (None, true) => (
-                "director".to_string(),
-                board.held_turns(HoldScope::Director)?,
-            ),
+            (None, true) => {
+                let name = self.recovery_scope(&board, "director")?;
+                self.check_peer(&name)?;
+                let held = board.held_turns(HoldScope::Actor(&name))?;
+                (name, held)
+            }
         };
         self.reconcile_held_turns(board, target, held, reason, poll)
     }
@@ -2645,12 +3550,19 @@ impl Service {
             bail!("--reason must not be empty");
         }
         let board = self.open_board()?;
+        self.check_peer(role)?;
+        let binding = board.instance(role)?;
+        let role = binding.as_ref().map_or(role, |i| i.id.as_str());
         // Chat agents (ADR 027) are accepted archived or not, so a held turn can always be
         // cleaned up.
         if !self
             .config
             .roles
-            .get(role)
+            .get(
+                binding
+                    .as_ref()
+                    .map_or(role, |i| self.config.declared_role(i)),
+            )
             .is_some_and(|r| r.kind == Some(config::RoleKind::Reactive))
             && board.chat_agent(role)?.is_none()
         {
@@ -2756,131 +3668,115 @@ impl Service {
         }
     }
 
+    fn terminal_board(&self, slug: &str) -> Result<(Board, Build)> {
+        self.require_capability("builds", "finish a build", false)?;
+        self.require_owner(slug, false)?;
+        self.require_pinned_grant("builds")?;
+        let board = self.open_board()?;
+        let build = board.get_build_by_slug(slug)?.context("unknown build")?;
+        Ok((board, build))
+    }
+    pub fn build_complete(&self, slug: &str, summary: &str) -> Result<BuildCompleteResponse> {
+        use crate::finalize::{FinalizePoint, fire_env_point, terminal};
+        let (mut board, b) = self.terminal_board(slug)?;
+        anyhow::ensure!(!summary.trim().is_empty(), "nonblank summary required");
+        fire_env_point(&FinalizePoint::BeforeCommit);
+        board.commit_completion(&b, &self.actor, summary.trim())?;
+        fire_env_point(&FinalizePoint::AfterCommit);
+        let build = board.get_build_by_slug(&b.id)?.context("missing build")?;
+        let landed = terminal::landed(&board, &b.id)?;
+        let ctx = crate::finalize::FinalizeCtx::cli(&crate::finalize::CliGate);
+        if build.completion_mode == "automatic" && build.change_count == 1 {
+            let out = crate::finalize::run_finalization(
+                &mut board,
+                self.finalize_env(),
+                &build.slug,
+                &ctx,
+            )?;
+            return Ok(BuildCompleteResponse {
+                build,
+                landed,
+                effects_pending: !out.finalization_complete,
+                warnings: out.warnings,
+            });
+        }
+        let result = terminal::execute(
+            &mut board,
+            self.finalize_env(),
+            self.terminal_profile.as_ref(),
+            build.clone(),
+            &ctx,
+            None,
+        );
+        let mut state = terminal::state(board.conn(), &b.id)?;
+        if let Err(e) = result {
+            state
+                .stats
+                .warnings
+                .push(format!("completion committed, recovery pending: {e:#}"))
+        }
+        Ok(BuildCompleteResponse {
+            build,
+            landed,
+            effects_pending: state.pending,
+            warnings: state.stats.warnings,
+        })
+    }
     pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
-        self.require_capability("builds", "abort a build", false)?;
-        let mut board = self.open_board()?;
-        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
-        let stats = board.abort_build(slug, &self.actor, clean_reason)?;
-
-        // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
-        // `warnings` with explicit context rather than returning an ambiguous generic error.
-        let mut warnings = Vec::new();
-        let wt_path = PathBuf::from(&stats.build.worktree_path);
-        let wt_existed = wt_path.exists();
-        let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {
-            Ok(()) => wt_existed,
-            Err(err) => {
-                warnings.push(format!("worktree cleanup warning: {err}"));
-                false
-            }
-        };
-
-        let branch_deleted = match git::branch_exists(&self.repo_root, &stats.build.branch) {
-            Ok(true) => match git::delete_branch(&self.repo_root, &stats.build.branch) {
-                Ok(()) => true,
-                Err(err) => {
-                    warnings.push(format!("branch cleanup warning: {err}"));
-                    false
-                }
-            },
-            Ok(false) => false,
-            Err(err) => {
-                warnings.push(format!(
-                    "branch existence check warning for `{}`: {err}",
-                    stats.build.branch
-                ));
-                false
-            }
-        };
-
-        let audit_body = match clean_reason {
-            Some(r) => format!(
-                "Build `{}` aborted by `{}`: {r}",
-                stats.build.slug, self.actor
-            ),
-            None => format!("Build `{}` aborted by `{}`.", stats.build.slug, self.actor),
-        };
-        let attachments: Vec<Attachment> = stats
-            .build
-            .ticket_id
-            .as_ref()
-            .map(|tid| {
-                vec![Attachment {
-                    kind: "ticket".to_string(),
-                    reference: tid.clone(),
-                }]
-            })
-            .unwrap_or_default();
-
-        match board.channel_for_build(&stats.build.id) {
-            Ok(Some(build_ch)) => {
-                if let Err(err) =
-                    board.post_message(&build_ch, None, &self.actor, &audit_body, &attachments)
-                {
-                    warnings.push(format!(
-                        "audit message post to #{build_ch} failed after build teardown committed: {err}"
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warnings.push(format!(
-                    "build channel lookup for `{}` failed after build teardown committed: {err}",
-                    stats.build.slug
-                ));
-            }
-        }
-        if let Err(err) =
-            board.post_message("general", None, &self.actor, &audit_body, &attachments)
-        {
-            warnings.push(format!(
-                "audit message post to #general failed after build teardown committed: {err}"
-            ));
-        }
-
-        if self.uses_external_ticket_source()
-            && stats.ticket_reset
-            && let Some(tid) = stats.build.ticket_id.as_deref()
-        {
-            let update_params = TicketUpdateParams {
-                id: tid.to_string(),
-                status: Some("ready".to_string()),
-                ..TicketUpdateParams::default()
-            };
-            match self
-                .ticket_adapter_client()
-                .and_then(|client| client.update(&update_params))
+        use crate::finalize::{FinalizePoint, fire_env_point, terminal};
+        let (mut board, b) = self.terminal_board(slug)?;
+        let changes = board.list_changes(&b.id)?;
+        let mut reset = None;
+        if b.status == "aborted" {
+            anyhow::ensure!(
+                board
+                    .conn()
+                    .prepare(
+                        "SELECT 1 FROM build_terminals WHERE build_id=? AND completed_at IS NULL"
+                    )?
+                    .exists([&b.id])?,
+                "build `{}` is already aborted",
+                b.slug
+            );
+        } else {
+            if let Some(tid) = &b.ticket_id
+                && board.get_ticket(tid)?.is_some_and(|t| t.source != "local")
             {
-                Ok(res) => {
-                    if let Ok(reset_ticket) = wire_ticket_to_board(
-                        res.value.ticket,
-                        &self.config.tickets.source,
-                        &self.config.base_branch,
-                    ) {
-                        // Record fresh adapter `updated_at` while preserving the
-                        // `ticket_intake_announcements` abort suppression row (ON CONFLICT DO UPDATE).
-                        let _ = board.upsert_mirrored_ticket(&reset_ticket);
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "external ticket `{tid}` reset to `ready` failed after build abort committed: {err:#}"
-                    ));
-                }
+                reset = Some(board.reserve_reset(tid)?);
             }
+            fire_env_point(&FinalizePoint::BeforeCommit);
+            board.abort_snapshot(slug, &self.actor, reason, &changes)?;
+            fire_env_point(&FinalizePoint::AfterCommit);
         }
-
+        let build = board.get_build_by_slug(&b.id)?.context("missing build")?;
+        let ctx = crate::finalize::FinalizeCtx::cli(&crate::finalize::CliGate);
+        let result = terminal::execute(
+            &mut board,
+            self.finalize_env(),
+            self.terminal_profile.as_ref(),
+            build,
+            &ctx,
+            reset.as_ref(),
+        );
+        let state = terminal::state(board.conn(), &b.id)?;
+        let stats = state.stats;
+        let mut warnings = stats.warnings;
+        if let Err(e) = result {
+            warnings.push(format!("abort committed, recovery pending: {e:#}"))
+        }
         Ok(BuildAbortResponse {
             build: stats.build,
-            reason: clean_reason.map(ToString::to_string),
+            reason: state.summary,
             cancelled_jobs: stats.cancelled_jobs,
             cancelled_wakes: stats.cancelled_wakes,
             cancelled_timers: stats.cancelled_timers,
             lease_released: stats.lease_released,
             ticket_reset: stats.ticket_reset,
-            worktree_removed,
-            branch_deleted,
+            worktree_removed: state.cleanup.removed,
+            branch_deleted: state.cleanup.deleted,
             warnings,
+            landed: terminal::landed(&board, &b.id)?,
+            effects_pending: state.pending,
         })
     }
 
@@ -2906,26 +3802,47 @@ impl Service {
 
     // --- Direct messages (ADR 025) ---
 
-    /// Whether `peer` can be DM'd right now (ADR 025 §2): the Director, an enabled reactive
-    /// custom role, or the Lead of a build that is not `merged`/`aborted`. Anything else is
-    /// read-only, with the reason shown to the user.
+    fn dm_kind(kind: &str) -> bool {
+        matches!(kind, "director" | "lead" | "chat" | "reactive")
+    }
+
+    /// Suggest preferred addresses only. Archived raw chats cannot be reopened.
+    fn dm_choices(board: &Board) -> Result<String> {
+        let mut stmt = board.conn().prepare(
+            "SELECT id, address, kind FROM instances WHERE lifecycle='active' ORDER BY address",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut choices = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(2)?;
+            if Self::dm_kind(&kind)
+                && !(kind == "chat" && board.chat_is_archived(&row.get::<_, String>(0)?)?)
+            {
+                choices.push(row.get::<_, String>(1)?);
+            }
+        }
+        Ok(if choices.is_empty() {
+            "no active DM peers".into()
+        } else {
+            format!("valid peers: {}", choices.join(", "))
+        })
+    }
+
     fn dm_peer_state(&self, board: &Board, peer: &str) -> Result<DmPeerState> {
-        if peer == "director"
-            || self.config.custom_reactive(peer).is_some()
-            || board.chat_agent(peer)?.is_some()
-        {
-            return Ok(DmPeerState::Active);
+        if let Some(i) = board.instance(peer)? {
+            if i.lifecycle == "active" && Self::dm_kind(&i.kind) {
+                return Ok(DmPeerState::Active);
+            }
+            if i.kind == "lead" {
+                return Ok(DmPeerState::ReadOnly("build ended"));
+            }
+            return Ok(DmPeerState::ReadOnly("role removed or disabled"));
         }
-        if let Some(slug) = peer.strip_prefix("lead:") {
-            return Ok(match board.get_build_by_slug(slug)? {
-                Some(b) if !matches!(b.status.as_str(), "merged" | "aborted") => {
-                    DmPeerState::Active
-                }
-                Some(_) => DmPeerState::ReadOnly("build ended"),
-                None => DmPeerState::ReadOnly("unknown build"),
-            });
-        }
-        Ok(DmPeerState::ReadOnly("role removed or disabled"))
+        Ok(DmPeerState::ReadOnly(if peer.starts_with("lead:") {
+            "unknown build"
+        } else {
+            "unknown instance"
+        }))
     }
 
     /// The state of a DM channel: read-only once archived (ADR 027 §4), else its peer's state.
@@ -2937,7 +3854,7 @@ impl Service {
     }
 
     fn require_user(&self, action: &str) -> Result<()> {
-        if self.actor == "user" {
+        if self.human() {
             Ok(())
         } else {
             bail!(
@@ -2953,6 +3870,9 @@ impl Service {
         self.require_user("open a direct message")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
+        // Generic role suggestions can include job-only instances. Offer DM peers below.
+        let peer = &crate::board::instances::canonical(board.conn(), peer)?;
+        let peer = peer.as_str();
         if let Some(agent) = board.chat_agent(peer)?
             && board.chat_is_archived(peer)?
         {
@@ -2965,7 +3885,8 @@ impl Service {
         // DM-able stays archived and refused.
         if let DmPeerState::ReadOnly(reason) = self.dm_peer_state(&board, peer)? {
             bail!(
-                "cannot open a DM with `{peer}` ({reason}); valid peers are `director`, an enabled reactive custom role, `lead:<slug>` for an active build, or a chat agent"
+                "cannot open a DM with `{peer}` ({reason}); {}",
+                Self::dm_choices(&board)?
             );
         }
         let id = board.ensure_dm_channel(peer)?;
@@ -2996,7 +3917,7 @@ impl Service {
             let agent = board.chat_agent(&peer)?;
             out.push(serde_json::json!({
                 "id": c.id,
-                "peer": c.peer,
+                "peer": board.instance(&peer)?.map(|i|i.address).or(c.peer),
                 "state": state,
                 "reason": reason,
                 "runner": agent.as_ref().map(|a| a.runner.clone()),
@@ -3026,8 +3947,38 @@ impl Service {
         model: Option<&str>,
         path: Option<&std::ffi::OsStr>,
     ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
-        use crate::board::chat_agents::{CHAT_HARNESSES, chat_harness_label};
         self.require_user("start a chat agent")?;
+        Self::chat_at(
+            &mut self.open_board()?,
+            runner,
+            model,
+            path,
+            &self.repo_root,
+        )
+    }
+    pub fn dm_new_at(
+        &self,
+        runner: &str,
+        model: Option<&str>,
+        dir: &Path,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        self.require_user("start a chat agent")?;
+        Self::chat_at(
+            &mut self.open_board()?,
+            runner,
+            model,
+            std::env::var_os("PATH").as_deref(),
+            dir,
+        )
+    }
+    pub fn chat_at(
+        board: &mut Board,
+        runner: &str,
+        model: Option<&str>,
+        path: Option<&std::ffi::OsStr>,
+        dir: &Path,
+    ) -> Result<(crate::board::chat_agents::ChatAgent, Channel)> {
+        use crate::board::chat_agents::{CHAT_HARNESSES, chat_harness_label};
         let runner = runner.trim();
         if chat_harness_label(runner).is_none() {
             let known: Vec<&str> = CHAT_HARNESSES.iter().map(|(r, _)| *r).collect();
@@ -3040,7 +3991,7 @@ impl Service {
             bail!("`{runner}` is not on PATH");
         }
         let model = model.map(str::trim).filter(|m| !m.is_empty());
-        self.open_board()?.create_chat_agent(runner, model)
+        board.create_chat_at(runner, model, Some(dir))
     }
 
     /// Archives the user's chat with `peer` (`ab dm archive`, ADR 027 §4). Idempotent. A running
@@ -3048,7 +3999,9 @@ impl Service {
     pub fn dm_archive(&self, peer: &str) -> Result<crate::board::chat_agents::ArchiveOutcome> {
         self.require_user("archive a chat")?;
         let peer = peer.trim().trim_start_matches('@');
-        self.open_board()?.archive_dm(peer)
+        let mut board = self.open_board()?;
+        let peer = crate::board::instances::recipient(board.conn(), peer)?;
+        board.archive_dm(&peer)
     }
 
     pub fn channel_list(&self, all: bool) -> Result<Vec<serde_json::Value>> {
@@ -3116,6 +4069,22 @@ impl Service {
         attachments: &[Attachment],
     ) -> Result<Message> {
         let mut board = self.open_board()?;
+        // Legacy harnesses use role-only specialist labels for attribution in
+        // general chat. This does not authorize actions or private messages.
+        let legacy_chat = self.config.roster.is_none()
+            && self.turn_id.is_none()
+            && self.interactive_holder.is_none()
+            && channel.trim_start_matches('#') == "general"
+            && self.actor.split_once(':').is_some_and(|(role, suffix)| {
+                self.managed_role.as_deref() == Some(role)
+                    && skills::is_valid_specialist(role)
+                    && !suffix.is_empty()
+                    && !suffix.contains(':')
+            });
+        if !legacy_chat {
+            self.check_message_identity()?;
+        }
+        let channel = &crate::board::coordination::channel_id(board.conn(), channel)?;
         self.require_writable_channel(&board, channel)?;
         let responder = self.config.active_channel_responder(channel);
         let reactive_names = self.config.enabled_reactive_names();
@@ -3128,6 +4097,7 @@ impl Service {
             crate::board::PostOptions {
                 custom_responder: responder,
                 enabled_custom_reactive_roles: &reactive_names,
+                author_turn: self.turn_id.as_deref(),
                 ..Default::default()
             },
         )
@@ -3177,19 +4147,39 @@ impl Service {
 
     pub fn msg_pin_summary(&self, channel: &str, summary: &str) -> Result<()> {
         let mut board = self.open_board()?;
+        let channel = &crate::board::coordination::channel_id(board.conn(), channel)?;
         let ch = board.get_channel(channel)?;
-        if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
+        self.check_message_identity()?;
+        if let Some(b) = board.build_for_channel(channel)? {
+            self.require_owner(&b.slug, true)?;
+        } else if self.config.roster.is_some() && ch.as_ref().is_some_and(|c| c.kind != "dm") {
+            self.check_briefing(channel.trim_start_matches('#'))?;
+        } else if let Some(ch) = ch.as_ref().filter(|c| c.kind == "dm") {
             // ADR 025 §5: only the user and the peer may pin a DM (checked before the generic
             // gate, so a reactive-role peer can pin its own DM).
             let peer = ch.peer.as_deref().unwrap_or_default();
-            if self.actor != "user" && self.actor != peer {
+            if self.actor != "user"
+                && crate::board::instances::canonical(board.conn(), &self.actor)?
+                    != crate::board::instances::canonical(board.conn(), peer)?
+            {
                 bail!(
                     "permission denied: only `user` and `{peer}` may pin #{}",
                     ch.id
                 );
             }
-        } else if self.config.custom_reactive(&self.actor).is_none()
-            || self.config.active_channel_responder(channel) != Some(self.actor.as_str())
+        } else if !board
+            .instance(&self.actor)?
+            .is_some_and(|i| i.kind == "reactive" && i.lifecycle == "active")
+            || self
+                .config
+                .active_channel_responder(channel)
+                .map(|r| crate::board::instances::canonical(board.conn(), r))
+                .transpose()?
+                .as_deref()
+                != Some(&crate::board::instances::canonical(
+                    board.conn(),
+                    &self.actor,
+                )?)
         {
             self.require_lead_or_director_or_user("pin a channel summary")?;
         }
@@ -3199,19 +4189,49 @@ impl Service {
 
     // --- Director Briefing (`#general` pinned summary) ---
 
+    pub fn with_briefing_channel(mut self, channel: &str) -> Self {
+        self.briefing_channel = channel.trim_start_matches('#').to_owned();
+        self
+    }
+
+    fn check_briefing(&self, channel: &str) -> Result<()> {
+        if channel == "general" && self.config.roster.is_none() {
+            return Ok(());
+        }
+        let responder = if channel == "general" {
+            self.config.intake_responder.as_deref()
+        } else {
+            self.config.active_channel_responder(channel)
+        };
+        anyhow::ensure!(
+            channel == "general" || responder.is_some(),
+            "no responder for #{channel}"
+        );
+        if self.actor != "user" || self.managed() {
+            anyhow::ensure!(
+                responder.map(|name| self.config.stored_role(name)) == Some(self.actor.as_str())
+                    && self.has_capability("briefing"),
+                "permission denied: not the briefing responder"
+            )
+        }
+        Ok(())
+    }
+
     pub fn briefing_show(&self) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         let board = self.open_board()?;
         let briefing = board
-            .get_channel("general")?
+            .get_channel(&self.briefing_channel)?
             .and_then(|c| c.pinned_summary)
             .filter(|s| !s.trim().is_empty());
         Ok(BriefingResponse {
-            channel: "general".to_string(),
+            channel: self.briefing_channel.clone(),
             briefing,
         })
     }
 
     pub fn briefing_set(&self, text: Option<&str>) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let mut board = self.open_board()?;
         let normalized = text
@@ -3219,16 +4239,16 @@ impl Service {
             .filter(|s| !s.trim().is_empty());
         match normalized {
             Some(body) => {
-                board.set_pinned_summary("general", body)?;
+                board.set_pinned_summary(&self.briefing_channel, body)?;
                 Ok(BriefingResponse {
-                    channel: "general".to_string(),
+                    channel: self.briefing_channel.clone(),
                     briefing: Some(body.to_string()),
                 })
             }
             None => {
-                board.clear_pinned_summary("general")?;
+                board.clear_pinned_summary(&self.briefing_channel)?;
                 Ok(BriefingResponse {
-                    channel: "general".to_string(),
+                    channel: self.briefing_channel.clone(),
                     briefing: None,
                 })
             }
@@ -3236,6 +4256,7 @@ impl Service {
     }
 
     pub fn briefing_set_from_file(&self, path: &Path) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read briefing file {}", path.display()))?;
@@ -3246,6 +4267,7 @@ impl Service {
         &self,
         mut reader: R,
     ) -> Result<BriefingResponse> {
+        self.check_briefing(&self.briefing_channel)?;
         self.require_capability("briefing", "update the Director briefing", false)?;
         let mut contents = String::new();
         reader
@@ -3288,6 +4310,8 @@ impl Service {
                 prompt,
                 thread_id,
                 build: slug,
+                change: None,
+                dir: None,
                 force,
                 fresh,
                 runner_override: None,
@@ -3307,7 +4331,10 @@ impl Service {
         opts: &SpawnOptions<'_>,
     ) -> Result<SpecialistJob> {
         self.require_capability("spawn", "spawn a specialist", true)?;
-        if !skills::is_valid_specialist(role) && self.config.custom_specialist(role).is_none() {
+        if self.config.roster.is_none()
+            && !skills::is_valid_specialist(role)
+            && self.config.custom_specialist(role).is_none()
+        {
             bail!(
                 "invalid specialist role `{role}`; expected one of: {}",
                 skills::SPECIALIST_ROLES.join(", ")
@@ -3319,6 +4346,13 @@ impl Service {
         let (prompt, thread_id, force, fresh) =
             (opts.prompt, opts.thread_id, opts.force, opts.fresh);
         let resolved = self.resolve_build_slug(opts.build)?;
+        if let Some(rs) = &self.config.roster {
+            let specialist = rs
+                .get(role)
+                .filter(|r| r.kind == config::roster::Kind::Specialist)
+                .with_context(|| format!("invalid specialist role `{role}`"))?;
+            anyhow::ensure!(specialist.instantiable, "specialist is not instantiable");
+        }
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(&resolved)?
@@ -3326,13 +4360,32 @@ impl Service {
         if opts.runner_override.is_some() {
             self.require_spawn_override_authority(&build)?;
         }
-        let write_access = if let Some(custom) = self.config.custom_specialist(role) {
+        if !self.legacy_specialist_grant("spawn") {
+            self.require_owner(&resolved, true)?;
+        }
+        let declared = self.config.roster.as_ref().and_then(|rs| rs.get(role));
+        if declared.is_some()
+            && let Some(turn) = &self.turn_id
+        {
+            anyhow::ensure!(!board.conn().prepare("SELECT 1 FROM turn_bindings WHERE turn_id=? AND NOT EXISTS(SELECT 1 FROM json_each(grants) WHERE value IN ('spawn','*'))")?.exists([turn])?,"permission denied: spawn grant required");
+        }
+        let write_access = if let Some(r) = declared {
+            r.write_access
+        } else if let Some(custom) = self.config.custom_specialist(role) {
             skills::load_custom_skill(&self.layout, role, custom)?;
             custom.write_access.unwrap_or(false)
         } else {
             skills::specialist_requires_write_access(role)
         };
-        let latest = board.latest_job_for_role(&build.id, role)?;
+        let change = crate::board::specialists::select(board.conn(), &build.id, opts.change)?;
+        let cid = change.as_ref().map(|c| c.id.as_str());
+        let selection = crate::board::specialists::Selection {
+            name: opts.change,
+            dir: opts.dir,
+            grants: declared.map(|r| r.allow.as_slice()),
+            expected: Some(cid),
+        };
+        let latest = board.latest_selected_job(&build.id, role, cid)?;
         let mut override_note = String::new();
         let (job, note) = match latest.filter(|l| l.status == "interrupted") {
             Some(prev) => {
@@ -3365,7 +4418,9 @@ impl Service {
                         ),
                     }
                 };
-                let job = board.enqueue_specialist_job_with_lineage(
+                // Config changes affect new roots. The lineage keeps its original
+                // admission class through manual and automatic retries.
+                let job = board.enqueue_selected(
                     &build.id,
                     role,
                     thread,
@@ -3375,6 +4430,7 @@ impl Service {
                     Some((&prev.id, mode)),
                     prompt.is_some(),
                     request.as_ref(),
+                    selection,
                 )?;
                 let verb = match mode {
                     RetryMode::Resume => "resumes",
@@ -3388,7 +4444,7 @@ impl Service {
                         "--prompt is required: the latest `{role}` job is not interrupted, so there is nothing to continue"
                     );
                 };
-                let job = board.enqueue_specialist_job_with_lineage(
+                let job = board.enqueue_selected(
                     &build.id,
                     role,
                     thread_id,
@@ -3398,6 +4454,7 @@ impl Service {
                     None,
                     false,
                     opts.runner_override.as_ref(),
+                    selection,
                 )?;
                 (job, String::new())
             }
@@ -3411,8 +4468,8 @@ impl Service {
             job.thread_id,
             &self.actor,
             &format!(
-                "Queued specialist `{role}` ({}){note}{override_note}.",
-                job.id
+                "Queued specialist `{role}` ({}){note}{override_note}. Instance `{}`, Build `{}`, change `{}`. ",
+                job.id,job.instance_id,job.build_id,job.change_id.as_deref().unwrap_or("none")
             ),
             &[],
             PostOptions {
@@ -3426,14 +4483,17 @@ impl Service {
     /// Per-spawn override authority (ADR 009 amendment): Director / User anywhere; a Lead only on
     /// its own build. Runs after build resolution and before any spawn-related write.
     fn require_spawn_override_authority(&self, build: &Build) -> Result<()> {
-        if self.actor == "director"
-            || self.actor == "user"
-            || self.config.actor_has_capability(&self.actor, "spawn")
-        {
+        if self.human() || self.legacy_director() || self.has_capability("spawn") {
             return Ok(());
         }
         if let Some(slug) = self.actor.strip_prefix("lead:") {
-            if slug == build.slug {
+            if slug == build.slug
+                && self.open_board()?.instance(&self.actor)?.is_some_and(|i| {
+                    i.kind == "lead"
+                        && i.lifecycle == "active"
+                        && i.build_id.as_ref() == Some(&build.id)
+                })
+            {
                 return Ok(());
             }
             bail!(
@@ -3512,7 +4572,7 @@ impl Service {
             runner: runner.runner.clone(),
             model: runner.model.clone(),
             adapter_supports_resume: crate::runner::adapter_supports_resume(&runner),
-            workdir_exists: std::path::Path::new(&build.worktree_path).is_dir(),
+            workdir_exists: board.job_home(&prev.id)?.is_dir(),
             resume_interrupted: self.config.runtime.resume_interrupted,
             max_resume_chain: self.config.runtime.max_resume_chain,
         };
@@ -3531,8 +4591,10 @@ impl Service {
         if delay_seconds <= 0 {
             bail!("timer duration must be positive");
         }
-        let target_actor = target.unwrap_or(&self.actor).to_string();
         let mut board = self.open_board()?;
+        self.check_message_identity()?;
+        let target_actor =
+            crate::board::instances::delivery(board.conn(), target.unwrap_or(&self.actor))?;
         let ch = match channel {
             Some(c) => normalize_channel_id(c),
             None => {
@@ -3562,12 +4624,16 @@ impl Service {
     ) -> Result<Vec<TimerEntry>> {
         let target_filter = timer_list_target(&self.actor, target);
         let board = self.open_board()?;
+        let target_filter = target_filter
+            .map(|t| crate::board::instances::recipient(board.conn(), &t))
+            .transpose()?;
         board.list_timer_entries(status, target_filter.as_deref())
     }
 
     /// Cancels a pending timer (`ab timer cancel`). Returns `false` for an unknown, fired, or
     /// already-cancelled timer; refuses the timer backing the active Director fallback hold.
     pub fn timer_cancel(&self, id: &str) -> Result<bool> {
+        self.check_message_identity()?;
         let mut board = self.open_board()?;
         match board.cancel_timer_checked(id)? {
             TimerCancel::Cancelled => Ok(true),
@@ -3628,6 +4694,10 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<SetOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
+        let mut board = self.open_board()?;
+        let name = self.recovery_scope(&board, scope)?;
+        let scope = name.as_str();
+        self.check_peer(scope)?;
         if self.config.custom_role(scope).is_none() {
             validate_override_scope(scope)?;
         }
@@ -3638,7 +4708,6 @@ impl Service {
             bail!("--model must not be empty");
         }
         let ttl_seconds = parse_required_override_ttl(ttl)?;
-        let mut board = self.open_board()?;
         board.set_runner_override(
             &NewRunnerOverride {
                 scope: scope.to_string(),
@@ -3666,6 +4735,7 @@ impl Service {
         reason: Option<&str>,
     ) -> Result<SetBuildOverrideOutcome> {
         self.require_capability("runners", "set runner overrides", false)?;
+        self.require_owner(build, false)?;
         if self.config.custom_specialist(scope).is_none() {
             validate_build_override_scope(scope)?;
         }
@@ -3707,16 +4777,31 @@ impl Service {
         build: Option<&str>,
     ) -> Result<ClearOverrideOutcome> {
         self.require_capability("runners", "clear runner overrides", false)?;
+        let mut board = self.open_board()?;
+        let translated = match (build, scope) {
+            (None, Some(sc)) => Some(self.recovery_scope(&board, sc)?),
+            _ => None,
+        };
+        let scope = translated.as_deref().or(scope);
+        if let Some(slug) = build {
+            self.require_owner(slug, false)?
+        } else if all {
+            anyhow::ensure!(
+                self.human() || self.legacy_director(),
+                "permission denied: global clear"
+            )
+        } else if let Some(sc) = scope {
+            self.check_peer(sc)?
+        }
         let build_id = match build {
             Some(slug) => Some(
-                self.open_board()?
+                board
                     .get_build_by_slug(slug)?
                     .with_context(|| format!("build not found: {slug}"))?
                     .id,
             ),
             None => None,
         };
-        let mut board = self.open_board()?;
         if let Some(sc) = scope {
             if let Some(id) = build_id.as_deref() {
                 if self.config.custom_specialist(sc).is_none()
@@ -3791,72 +4876,14 @@ impl Service {
     /// The absolute path of a receipt's verify log. `receipt.log_path` stays relative to the
     /// artifacts directory (board.md); this is what humans and agents in any cwd can open.
     pub fn verify_log_file(&self, receipt: &VerifyReceipt) -> PathBuf {
-        let joined = config::artifacts_dir(&self.repo_root).join(&receipt.log_path);
+        let joined = verify::log_file(&config::state_dir(&self.repo_root), &receipt.log_path);
         std::path::absolute(&joined).unwrap_or(joined)
     }
 
     /// [`Self::verify_build`]; when no slug resolves from `slug`, `AB_BUILD` or the actor, a
     /// `cwd` inside a non-finished build's worktree (or a subdirectory of it) names the build.
     pub fn verify_build_in(&self, slug: Option<&str>, cwd: Option<&Path>) -> Result<VerifyReceipt> {
-        let mut board = self.open_board()?;
-        let resolved = match self.resolve_build_slug_opt(slug) {
-            Some(s) => s,
-            None => {
-                let from_cwd = match cwd {
-                    Some(cwd) => build_slug_for_cwd(&board, cwd)?,
-                    None => None,
-                };
-                from_cwd.context(
-                    "build slug is required: pass `--build <slug>`, set AB_BUILD, or run `ab verify` inside a build worktree",
-                )?
-            }
-        };
-        let build = board
-            .get_build_by_slug(&resolved)?
-            .with_context(|| format!("build not found: {resolved}"))?;
-        let wt = PathBuf::from(&build.worktree_path);
-        if !wt.exists() {
-            bail!("build worktree does not exist: {}", wt.display());
-        }
-        let receipt = verify::run_verify(
-            &self.repo_root,
-            &self.config,
-            self.layout.primary_label(),
-            &mut board,
-            &build,
-            &wt,
-        )?;
-        let ch = board.build_channel(&build)?;
-        let status_label = if !receipt.clean {
-            "DIRTY"
-        } else if receipt.passed {
-            "PASSED"
-        } else {
-            "FAILED"
-        };
-        let has_running_specialist = board.has_running_specialist_job(&build.id, None)?;
-        let lead_actor = format!("lead:{}", build.slug);
-        let suppress_lead_wake = has_running_specialist || self.actor == lead_actor;
-        let _ = board.post_message_with_options(
-            &ch,
-            None,
-            "system",
-            &format!(
-                "`ab verify` {status_label} on `{}` (receipt `{}`). Log: `{}`",
-                &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
-                receipt.id,
-                self.verify_log_file(&receipt).display()
-            ),
-            &[Attachment {
-                kind: "receipt".to_string(),
-                reference: receipt.id.clone(),
-            }],
-            PostOptions {
-                suppress_lead_wake,
-                ..PostOptions::default()
-            },
-        );
-        Ok(receipt)
+        Ok(self.verify_selected(slug, cwd, None, None)?.receipt)
     }
 
     // --- Merge ---
@@ -3904,16 +4931,25 @@ impl Service {
     ) -> Result<MergeApproveResponse> {
         let waive_verify = opts.waive_verify.as_deref();
         let allow_active_children = opts.allow_active_children;
-        self.require_capability("merge", "approve and execute a merge", false)?;
+        self.require_landing_authority(slug, "approve and execute a merge")?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
-        if build.status == "merged" {
+        let change = self.selected_change(&board, &build)?;
+        let build = change.project(build);
+        if build.status == "merged" || change.landing_state == "merged" {
             // A4: a retry of an approval whose finalization is still owed resumes it.
-            if let Some(j) = board.get_build_finalization(&build.id)?
+            let journal = Board::journal_for(board.conn(), &change.id)?;
+            let automatic = build.status == "merged"
+                && build.completion_mode == "automatic"
+                && build.change_count == 1;
+            // Pre-journal automatic history has no approval or SHA to return.
+            anyhow::ensure!(automatic || journal.is_some(), "missing landing journal");
+            if let Some(j) = &journal
                 && !j.is_complete()
             {
+                anyhow::ensure!(automatic, "incomplete change journal");
                 let gate = crate::finalize::CliGate;
                 let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
                 ctx.hooks = hooks;
@@ -3932,7 +4968,7 @@ impl Service {
                     );
                 }
                 outcome.resumed = true;
-                let target = build.target_branch.clone();
+                let target = change.target_branch.clone();
                 let path = match j.source_kind() {
                     Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
                     _ => "forge",
@@ -3943,56 +4979,56 @@ impl Service {
             }
             // Already merged and finalized: a successful no-op (no posts, lease or
             // finalization), matching `ab merge complete` (forge.md §5.2).
-            let journal = board.get_build_finalization(&build.id)?;
-            return Ok(Self::already_finalized_response(build, journal));
+            let path = match journal.as_ref().and_then(|j| j.source_kind()) {
+                Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
+                None if build.pr_number.is_none() => "local",
+                _ => "forge",
+            };
+            let out = crate::finalize::already_finalized_outcome(build, journal);
+            return Ok(self.merge_response_from_outcome(out, &change.target_branch, None, path));
         }
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
         }
-        Self::refuse_held_turns(&board, &build)?;
-
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
         // Preflight active-children guard runs before worktree/receipt checks so parents
         // with stale verify receipts still report the actionable active-children error first.
-        let active_children = board.list_active_children_for_branch(&build.branch, &build.id)?;
+        let holder = format!("landing:{}:{}", build.id, uuid::Uuid::new_v4());
+        let target = change.target_lease(board.conn())?;
+        let lease =
+            LandingLease::take(&board, target.clone(), &holder, FORGE_MERGE_LEASE_TTL_SECS)?
+                .with_context(|| {
+                    format!("merge lock `{target}` is currently held by another merge in progress")
+                })?;
+        let _source = LandingLease::take(
+            &board,
+            crate::board::changes::source_fence(&change.repository_id, &change.branch),
+            &holder,
+            FORGE_MERGE_LEASE_TTL_SECS,
+        )?
+        .context("merge already in progress")?;
+        self.require_landing_authority(slug, "approve and execute a merge")?;
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
+        change.current(board.conn())?;
+        Self::refuse_held_turns(&board, &build)?;
+        let parent_build = board.bound_parent(&change)?;
+        if let Some(p) = &parent_build {
+            Self::refuse_held_turns(&board, p)?;
+        }
+        let active_children = change.consumers(board.conn())?;
         if !active_children.is_empty() && !allow_active_children {
-            let listing = active_children
-                .iter()
-                .map(|c| format!("{} ({}/{})", c.slug, c.status, c.stage))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let listing = active_children.join(", ");
             bail!(
                 "refusing to merge `{}`: {} active child build(s) still target `{}`: {}. Wait for them to merge or abort, or pass `--allow-active-children` to override.",
                 build.slug,
                 active_children.len(),
-                build.branch,
+                change.branch.as_str(),
                 listing
             );
         }
 
-        let wt = PathBuf::from(&build.worktree_path);
-        if !wt.exists() {
-            bail!("build worktree is missing: {}", wt.display());
-        }
-        if !git::is_clean(&wt)? {
-            bail!(
-                "refusing to merge `{}`: build worktree has uncommitted changes",
-                build.slug
-            );
-        }
-        let head_sha = git::head_sha(&wt)?;
-        let tree_sha = git::head_tree_sha(&wt)?;
-
-        let receipt = board.latest_clean_passing_receipt(&build.id, &head_sha, &tree_sha)?;
-        if receipt.is_none() && waive_verify.is_none() {
-            bail!(
-                "refusing to merge `{}`: no clean passing Verify Receipt matches HEAD {} (tree {}). Run `ab verify` on a clean worktree or pass `--waive-verify \"<reason>\"`.",
-                build.slug,
-                head_sha,
-                tree_sha
-            );
-        }
-
-        let receipt_id = receipt.as_ref().map(|r| r.id.clone());
+        let (head_sha, receipt_id) =
+            verification::merge_evidence(&board, &build, &change, waive_verify)?;
         let approval = crate::board::finalize::ApprovalContext {
             receipt_id: receipt_id.clone(),
             waived_reason: waive_verify.map(ToString::to_string),
@@ -4000,7 +5036,7 @@ impl Service {
             allow_active_children: (allow_active_children && !active_children.is_empty()).then(
                 || crate::board::finalize::AllowActiveChildren {
                     actor: self.actor.clone(),
-                    remaining: active_children.iter().map(|c| c.slug.clone()).collect(),
+                    remaining: active_children,
                 },
             ),
         };
@@ -4011,85 +5047,74 @@ impl Service {
             path_warnings.push("`--method/--auto` ignored: local merge path".to_string());
         }
         if forge_path {
-            return self.merge_via_forge(&mut board, &build, &head_sha, approval, opts, hooks);
-        }
-
-        let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", build.target_branch);
-        if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
-            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
-        }
-
-        let parent_build =
-            match board.get_active_build_by_branch(&build.target_branch, Some(&build.id)) {
-                Ok(parent) => parent,
-                Err(err) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    return Err(err);
-                }
-            };
-
-        let parent_write_lease = if let Some(parent) = &parent_build {
-            let pw_lease = format!("worktree-write:{}", parent.slug);
-            match board.acquire_lease(&pw_lease, &lease_holder, 300) {
-                Ok(true) => Some(pw_lease),
-                Ok(false) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    bail!(
-                        "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held by another specialist or merge",
-                        build.slug,
-                        build.target_branch,
-                        parent.slug
-                    );
-                }
-                Err(err) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    return Err(err);
-                }
+            if build.change_count > 1 || build.completion_mode == "explicit" {
+                let got = self
+                    .forge_merge_client()?
+                    .pr_get(&ab_forge_protocol::PrGetParams {
+                        branch: Some(change.branch.clone()),
+                        pr_number: change.pr_number.map(u64::try_from).transpose()?,
+                        pr_url: change.pr_url.clone(),
+                        include_merge_status: false,
+                    })?;
+                let pr = got.pr.context("linked PR not found")?;
+                anyhow::ensure!(
+                    pr.head_sha == head_sha,
+                    "remote head differs from approved revision"
+                );
+                change.validate_pr(&pr)?;
+                change.current(board.conn())?;
+                self.require_landing_authority(slug, "approve and execute a merge")?;
             }
-        } else {
-            None
-        };
+            return self.merge_via_forge(
+                &mut board, &build, &change, &head_sha, approval, opts, hooks, lease,
+            );
+        }
 
-        // Parent worktree lock (forge.md §5.1.6): every parent writer also holds the `flock`, so
-        // a finalizer Git child that outlived its executor keeps this merge out. Refusal releases
-        // the merge and parent leases this call just acquired. Held in-process for the duration of
-        // the local merge and **shared** with every Git child of the merge (T-72), so a SIGKILLed
-        // CLI still excludes parent writers until its in-flight Git child exits.
-        // Unix only; elsewhere behaviour is unchanged.
+        let mut writers = Vec::new();
         #[cfg(unix)]
-        let _parent_lock = match (&parent_build, &parent_write_lease) {
-            (Some(parent), Some(pw_lease)) => {
-                match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &parent.slug)
-                {
-                    Ok(Some(lock)) => {
-                        lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
-                        Some(lock)
-                    }
-                    Ok(None) => {
-                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
-                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                        bail!(
-                            "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held: its worktree lock is held by {}",
-                            build.slug,
-                            build.target_branch,
-                            parent.slug,
-                            crate::worktree_lock::WorktreeLock::holder_description(
-                                &self.repo_root,
-                                &parent.slug
-                            )
-                        );
-                    }
-                    Err(err) => {
-                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
-                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                        return Err(err);
-                    }
-                }
+        let mut _parent_lock = None;
+        if let Some(parent) = &parent_build {
+            let c = crate::board::changes::by_id(
+                board.conn(),
+                change
+                    .integration_change_id
+                    .as_deref()
+                    .context("missing parent")?,
+            )?;
+            let pin = crate::board::assignments::Pin::resolve(Path::new(&c.worktree_path))?;
+            let key = pin.resource();
+            let compat = !self.profile_tracker() && parent.change_count == 1;
+            let legacy = format!("worktree-write:{}", parent.slug);
+            let busy = format!(
+                "parent build `{}` worktree write lease (`{}`) is currently held",
+                parent.slug,
+                if compat { &legacy } else { &key }
+            );
+            if compat {
+                writers
+                    .push(LandingLease::take(&board, legacy, &holder, 300)?.context(busy.clone())?);
             }
-            _ => None,
-        };
-
+            #[cfg(unix)]
+            {
+                use crate::worktree_lock::{WorktreeLock, describe_holder};
+                let context = compat.then_some((self.repo_root.as_path(), parent.slug.as_str()));
+                let lock =
+                    WorktreeLock::parent(&board, &pin, context, &holder)?.with_context(|| {
+                        let description = describe_holder(
+                            WorktreeLock::parent_diag(&board, &key, context).as_ref(),
+                        );
+                        format!("{busy}: its worktree lock is held by {description}")
+                    })?;
+                lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
+                _parent_lock = Some(lock);
+            }
+            writers.push(
+                LandingLease::take(&board, key, &holder, 300)?
+                    .context("parent worktree write lease held")?,
+            );
+            c.check_live(board.conn())?;
+            crate::board::coordination::no_pending(board.conn(), &parent.id)?;
+        }
         let commit_msg = format!(
             "Merge build {} ({})",
             build.slug,
@@ -4100,10 +5125,11 @@ impl Service {
         let merge_lock = _parent_lock.as_ref();
         #[cfg(not(unix))]
         let merge_lock = None;
-        let merge_result = git::merge_branch_locally_with_lock(
+        let merge_result = git::merge_approved(
             &self.repo_root,
-            &build.target_branch,
-            &build.branch,
+            change.target_branch.as_str(),
+            change.branch.as_str(),
+            &head_sha,
             &commit_msg,
             merge_lock,
             // Lazy: only a target checked out nowhere (Case 3) needs a temporary worktree, and
@@ -4111,16 +5137,9 @@ impl Service {
             &|| self.build_worktrees_root(),
         );
 
-        #[cfg(unix)]
-        drop(_parent_lock);
-        if let Some(pw_lease) = &parent_write_lease {
-            let _ = board.release_lease(pw_lease, Some(&lease_holder));
-        }
-
         let merged_sha = match merge_result {
             Ok(sha) => sha,
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 if err
                     .downcast_ref::<git::DirtyTargetWorktreeError>()
                     .is_some()
@@ -4137,10 +5156,10 @@ impl Service {
                         "system",
                         &format!(
                             "Merge of `{}` into `{}` failed: {}. This is an environment problem on the host running `ab merge approve`, not a branch problem: fix it and retry the merge; no rebase is needed.",
-                            build.slug, build.target_branch, err
+                            build.slug, change.target_branch.as_str(), err
                         ),
                         &[],
-                        PostOptions {
+                        PostOptions {build_id:Some(&build.id),
                             suppress_lead_wake: true,
                             suppress_director_wake: true,
                             suppress_mentions: true,
@@ -4148,15 +5167,15 @@ impl Service {
                         },
                     );
                 } else {
-                    let _ = board.post_message(
+                    let _ = board.post_message_with_options(
                         "merges",
                         None,
                         "system",
                         &format!(
                             "Merge of `{}` into `{}` failed: {}. @lead:{} please rebase and re-verify.",
-                            build.slug, build.target_branch, err, build.slug
+                            build.slug, change.target_branch.as_str(), err, build.slug
                         ),
-                        &[],
+                        &[],PostOptions{build_id:Some(&build.id),..Default::default()},
                     );
                 }
                 return Err(err);
@@ -4170,7 +5189,7 @@ impl Service {
             shas: crate::finalize::FinalizeShas {
                 merged_sha: Some(merged_sha.clone()),
                 sha_kind: crate::board::finalize::ShaKind::LocalMergeCommit,
-                approved_sha: Some(merged_sha.clone()),
+                approved_sha: Some(head_sha.clone()),
             },
             pr_backed: false,
             pr_number: None,
@@ -4180,24 +5199,25 @@ impl Service {
         let gate = crate::finalize::CliGate;
         let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
         ctx.hooks = hooks;
-        let outcome = match crate::finalize::finalize_merged_build(
+        let outcome = match crate::finalize::finalize_change(
             &mut board,
             self.finalize_env(),
             &build.slug,
+            &change,
             &request,
             &ctx,
+            None,
         ) {
             Ok(crate::board::forge::Guarded::Done(o)) => o,
             Ok(crate::board::forge::Guarded::Fenced) => unreachable!("unguarded finalization"),
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 return Err(err);
             }
         };
-        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
         let mut res = self.merge_response_from_outcome(
             outcome,
-            &build.target_branch,
+            change.target_branch.as_str(),
             Some(merged_sha),
             "local",
         );
@@ -4207,21 +5227,19 @@ impl Service {
 
     /// The forge path of `ab merge approve` (forge.md §4): `pr.merge` at the verified HEAD,
     /// then finalize (`merged`/`already_merged`) or record the queued approval (`queued`).
+    #[allow(clippy::too_many_arguments)]
     fn merge_via_forge(
         &self,
         board: &mut Board,
         build: &Build,
+        change: &crate::board::Change,
         head_sha: &str,
         approval: crate::board::finalize::ApprovalContext,
         opts: &MergeApproveOptions,
         hooks: Option<crate::finalize::FinalizeHooks>,
+        lease: LandingLease,
     ) -> Result<MergeApproveResponse> {
         use ab_forge_protocol::{PrMergeParams, PrMergeStatus};
-        let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", build.target_branch);
-        if !board.acquire_lease(&merge_lease, &lease_holder, FORGE_MERGE_LEASE_TTL_SECS)? {
-            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
-        }
         let gh = &self.config.forge.github;
         let method = opts
             .method
@@ -4231,6 +5249,8 @@ impl Service {
             pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
             pr_url: build.pr_url.clone(),
             head_sha: head_sha.to_string(),
+            expected_head_branch: Some(change.branch.clone()),
+            expected_base_branch: Some(change.target_branch.clone()),
             method,
             auto_merge: Some(opts.auto || gh.auto_merge),
             delete_branch: Some(gh.delete_branch_on_merge),
@@ -4240,13 +5260,12 @@ impl Service {
         let requested = crate::board::forge::PrIdentity::of(build);
         let pr_label = requested.label();
         let (res, merge_timeout) = match self.forge_merge_client() {
-            Ok(client) => (client.pr_merge(&params), client.merge_timeout()),
+            Ok(client) => (client.merge_checked(&params), client.merge_timeout()),
             Err(err) => (Err(err), crate::forge::client::PR_MERGE_RPC_TIMEOUT),
         };
         let res = match res {
             Ok(r) => r,
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 return Err(forge_merge_failure(
                     build,
                     head_sha,
@@ -4256,10 +5275,11 @@ impl Service {
                 ));
             }
         };
+        self.require_landing_authority(&build.slug, "approve and execute a merge")?;
         match res.status {
             PrMergeStatus::Unknown => {
                 // Fail closed: only an explicit `merged` / `already_merged` confirms a landing.
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
                 bail!(
                     "forge adapter returned an unrecognized or missing `pr.merge` status for `{}` ({pr_label}); the merge was NOT confirmed and the build was left active. Check the PR on the forge, then use `ab merge complete {}` once it has landed.",
                     build.slug,
@@ -4273,6 +5293,15 @@ impl Service {
                     "{pr_label} for `{}` queued for merge (auto-merge/merge queue) at `{sha7}`; finalization runs when the forge reports the merge.",
                     build.slug,
                 );
+                let notice = if build.change_count > 1 {
+                    format!(
+                        "{notice} Change {} targets {}.",
+                        crate::forge::ForgeText(&change.name),
+                        crate::forge::ForgeText(&change.target_branch)
+                    )
+                } else {
+                    notice
+                };
                 let quiet = PostOptions {
                     suppress_lead_wake: true,
                     ..PostOptions::default()
@@ -4299,15 +5328,19 @@ impl Service {
                         ));
                     }
                 }
-                let recorded = board.record_merge_queued(&QueuedMergeRequest {
-                    build_id: &build.id,
-                    actor: &self.actor,
-                    head_sha,
-                    approval: &approval,
-                    requested: &requested,
-                    notices: &notices,
-                });
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+                let recorded = board.queue_change(
+                    &QueuedMergeRequest {
+                        build_id: &build.id,
+                        actor: &self.actor,
+                        head_sha,
+                        approval: &approval,
+                        requested: &requested,
+                        notices: &notices,
+                    },
+                    build.pr_head_sha.as_deref(),
+                    Some(change),
+                );
+
                 let mut warnings: Vec<String> = res
                     .diagnostics
                     .iter()
@@ -4355,7 +5388,7 @@ impl Service {
                 Ok(MergeApproveResponse {
                     build: updated,
                     merged_sha: None,
-                    target_branch: build.target_branch.clone(),
+                    target_branch: change.target_branch.clone(),
                     receipt_id: approval.receipt_id,
                     waived_reason: approval.waived_reason,
                     parent_build_slug: None,
@@ -4388,20 +5421,26 @@ impl Service {
                 let gate = crate::finalize::CliGate;
                 let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
                 ctx.hooks = hooks;
-                let out = crate::finalize::finalize_merged_build(
+                let out = crate::finalize::finalize_change(
                     board,
                     self.finalize_env(),
                     &build.slug,
+                    change,
                     &request,
                     &ctx,
+                    Some(lease),
                 );
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
                 let outcome = match out? {
                     crate::board::forge::Guarded::Done(o) => o,
                     crate::board::forge::Guarded::Fenced => unreachable!("unguarded finalization"),
                 };
-                let mut resp =
-                    self.merge_response_from_outcome(outcome, &build.target_branch, None, "forge");
+                let mut resp = self.merge_response_from_outcome(
+                    outcome,
+                    change.target_branch.as_str(),
+                    None,
+                    "forge",
+                );
                 if res.status == PrMergeStatus::AlreadyMerged {
                     resp.outcome = "already_merged".to_string();
                 }
@@ -4429,11 +5468,29 @@ impl Service {
         hooks: Option<crate::finalize::FinalizeHooks>,
     ) -> Result<MergeCompleteResponse> {
         use crate::board::finalize::{FinalizeSource, ShaKind};
-        self.require_capability("merge", "complete a merge", false)?;
+        self.require_landing_authority(slug, "complete a merge")?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
+        let change = self.selected_change(&board, &build)?;
+        let build = change.project(build);
+        if change.landing_state == "merged" {
+            let journal = Board::journal_for(board.conn(), &change.id)?;
+            let automatic = build.status == "merged"
+                && build.completion_mode == "automatic"
+                && build.change_count == 1;
+            anyhow::ensure!(
+                automatic || journal.as_ref().is_some_and(|j| j.is_complete()),
+                "missing or incomplete landing journal"
+            );
+            if journal.as_ref().is_none_or(|j| j.is_complete()) {
+                return self.merge_complete_response(
+                    crate::finalize::already_finalized_outcome(build, journal),
+                    false,
+                );
+            }
+        }
         if build.status == "aborted" {
             bail!(
                 "cannot complete merge of `{}`: build is aborted",
@@ -4456,6 +5513,19 @@ impl Service {
             out.already_finalized = !was_incomplete;
             return self.merge_complete_response(out, was_incomplete);
         }
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
+        let holder = format!("landing:{}:{}", build.id, uuid::Uuid::new_v4());
+        let target = change.target_lease(board.conn())?;
+        let lease =
+            LandingLease::take(&board, target.clone(), &holder, FORGE_MERGE_LEASE_TTL_SECS)?
+                .with_context(|| {
+                    format!("merge lock `{target}` is currently held by another merge in progress")
+                })?;
+        change.current(board.conn())?;
+        // A12: completion records an existing landing. Held turns defer cleanup and
+        // parent sync in the executor, even when the landing was forced.
+        change.check_destination(board.conn(), true)?;
+        let mut pr_number = build.pr_number;
         let shas = if force {
             crate::finalize::FinalizeShas {
                 merged_sha: None,
@@ -4470,7 +5540,7 @@ impl Service {
                 include_merge_status: false,
                 pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
                 pr_url: build.pr_url.clone(),
-                branch: Some(build.branch.clone()),
+                branch: build.branch.clone(),
             };
             let got = crate::forge::client::ForgeAdapterClient::for_config(
                 &self.repo_root,
@@ -4481,7 +5551,7 @@ impl Service {
                 bail!(
                     "no pull request found for `{}` (branch `{}`); pass `--force` to finalize manually",
                     build.slug,
-                    build.branch
+                    build.branch.as_deref().unwrap_or("—")
                 );
             };
             let state = pr.state.as_board_state().unwrap_or("unknown");
@@ -4492,9 +5562,11 @@ impl Service {
                     crate::forge::ForgeText(state)
                 );
             }
+            change.validate_pr(&pr)?;
+            pr_number = Some(i64::try_from(pr.number)?);
             crate::finalize::FinalizeShas::from_pr(&pr, build.head_sha.as_deref())
         };
-        let pr_number = build.pr_number;
+        self.require_landing_authority(slug, "complete a merge")?;
         let request = crate::finalize::FinalizeRequest {
             source: FinalizeSource::MergeComplete,
             actor: self.actor.clone(),
@@ -4505,12 +5577,14 @@ impl Service {
             merged_by: None,
             approval: Default::default(),
         };
-        let out = crate::finalize::finalize_merged_build(
+        let out = crate::finalize::finalize_change(
             &mut board,
             self.finalize_env(),
             &build.slug,
+            &change,
             &request,
             &ctx,
+            Some(lease),
         )?;
         let out = match out {
             crate::board::forge::Guarded::Done(o) => o,
@@ -4532,6 +5606,8 @@ impl Service {
             );
         }
         Ok(MergeCompleteResponse {
+            parent_build_slug: out.parent_build_slug,
+            parent_verify_invalidated: out.parent_verify_invalidated,
             already_finalized: out.already_finalized,
             resumed,
             finalization_complete: out.finalization_complete,
@@ -4549,25 +5625,18 @@ impl Service {
     /// A12 held-turn guard: refuses a merge while the build, or the active parent whose
     /// worktree the landing writes or syncs, has an unreconciled orphaned turn.
     pub(crate) fn refuse_held_turns(board: &Board, build: &Build) -> Result<()> {
-        let mut scoped = vec![build.clone()];
-        if let Some(parent) =
-            board.get_active_build_by_branch(&build.target_branch, Some(&build.id))?
+        let b = build;
+        if let Some(t) = board
+            .held_turns(crate::board::lifecycle::HoldScope::Build(&b.id))?
+            .into_iter()
+            .next()
         {
-            scoped.push(parent);
-        }
-        for b in scoped {
-            if let Some(t) = board
-                .held_turns(crate::board::lifecycle::HoldScope::Build(&b.id))?
-                .into_iter()
-                .next()
-            {
-                bail!(
-                    "unreconciled orphaned turn {} ({}) on `{}`; see #escalations or run `ab build reconcile`",
-                    t.id,
-                    t.actor,
-                    b.slug
-                );
-            }
+            bail!(
+                "unreconciled orphaned turn {} ({}) on `{}`; see #escalations or run `ab build reconcile`",
+                t.id,
+                t.actor,
+                b.slug
+            );
         }
         Ok(())
     }
@@ -4576,58 +5645,6 @@ impl Service {
         crate::finalize::FinalizeEnv {
             repo_root: &self.repo_root,
             config: &self.config,
-        }
-    }
-
-    /// `ab merge approve` on a build that is already merged with a complete (or absent) journal.
-    /// Facts come from the journal; a pre-journal row reports no SHA and infers the path from
-    /// its PR linkage.
-    fn already_finalized_response(
-        build: Build,
-        journal: Option<crate::board::finalize::BuildFinalization>,
-    ) -> MergeApproveResponse {
-        let (merged_sha, merged_sha_kind, path, pr_number, approval) = match journal {
-            Some(j) => {
-                let path = match j.source_kind() {
-                    Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
-                    _ => "forge",
-                };
-                (
-                    j.merged_sha,
-                    Some(j.sha_kind),
-                    path,
-                    j.pr_number.or(build.pr_number),
-                    j.approval,
-                )
-            }
-            None => (
-                None,
-                None,
-                if build.pr_number.is_some() {
-                    "forge"
-                } else {
-                    "local"
-                },
-                build.pr_number,
-                crate::board::finalize::ApprovalContext::default(),
-            ),
-        };
-        MergeApproveResponse {
-            target_branch: build.target_branch.clone(),
-            build,
-            merged_sha,
-            receipt_id: approval.receipt_id,
-            waived_reason: approval.waived_reason,
-            parent_build_slug: None,
-            parent_verify_invalidated: false,
-            parent_update_error: None,
-            cleanup_deferred: false,
-            resumed: false,
-            path: path.to_string(),
-            outcome: "already_merged".to_string(),
-            pr_number,
-            merged_sha_kind,
-            warnings: Vec::new(),
         }
     }
 
@@ -4714,7 +5731,7 @@ fn forge_merge_failure(
                 build.slug,
                 sha_mismatch_head(rpc.remote_head_sha(), build.pr_head_sha.as_deref()),
                 crate::forge::short_sha(head_sha, 7),
-                build.branch,
+                build.branch.as_deref().unwrap_or("—"),
                 crate::forge::ForgeText(&crate::git::bounded::bound_chars(&rpc.message, 300))
             );
         }
@@ -4817,6 +5834,7 @@ fn shape_slug_candidate(base: &str, suffix: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn resolve_unique_implicit_slug(
     board: &Board,
     channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
@@ -4952,10 +5970,16 @@ pub(crate) fn ticket_adapter_validation(
 /// subdirectory of it). `None` when `cwd` cannot be canonicalized or no build matches.
 fn build_slug_for_cwd(board: &Board, cwd: &Path) -> Result<Option<String>> {
     let builds = board.list_builds(false)?;
+    let mut candidates = Vec::new();
+    for b in &builds {
+        for c in board.list_changes(&b.id)? {
+            if !matches!(c.landing_state.as_str(), "merged" | "aborted") {
+                candidates.push((b.slug.as_str(), c.worktree_path));
+            }
+        }
+    }
     Ok(slug_for_cwd(
-        builds
-            .iter()
-            .map(|b| (b.slug.as_str(), Path::new(&b.worktree_path))),
+        candidates.iter().map(|(slug, p)| (*slug, Path::new(p))),
         cwd,
     ))
 }
@@ -4968,15 +5992,17 @@ fn slug_for_cwd<'a>(
     cwd: &Path,
 ) -> Option<String> {
     let cwd = fs::canonicalize(cwd).ok()?;
-    builds
+    let mut matches: Vec<_> = builds
         .into_iter()
         .filter_map(|(slug, wt)| {
             let wt = fs::canonicalize(wt).ok()?;
             cwd.starts_with(&wt)
                 .then(|| (wt.components().count(), slug))
         })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, slug)| slug.to_string())
+        .collect();
+    matches.sort_unstable();
+    let (depth, slug) = matches.pop()?;
+    (!matches.last().is_some_and(|(d, _)| *d == depth)).then(|| slug.to_owned())
 }
 
 #[cfg(test)]
@@ -5557,19 +6583,23 @@ mod tests {
 
         fn build() -> Build {
             Build {
+                repository_id: None,
+                completion_mode: "automatic".into(),
+                change_count: 1,
+                project_lead_instance_id: "director".into(),
                 id: "b1".into(),
                 slug: "feat".into(),
                 ticket_id: None,
-                target_branch: "main".into(),
-                branch: "ab/feat".into(),
-                worktree_path: "/wt".into(),
+                target_branch: Some("main".into()),
+                branch: Some("ab/feat".into()),
+                worktree_path: Some("/wt".into()),
                 status: "active".into(),
                 stage: "verifying".into(),
                 summary: String::new(),
                 head_sha: None,
                 verify_receipt_id: None,
                 verify_sha: None,
-                verify_status: "passed".into(),
+                verify_status: Some("passed".into()),
                 blocked_reason: None,
                 turns_used: 0,
                 turns_budget: 0,
@@ -5670,6 +6700,22 @@ mod tests {
 
         fn svc(dir: &TempDir, actor: &str) -> Service {
             Service::for_repo(dir.path().to_path_buf(), actor.into(), None).unwrap()
+        }
+
+        #[test]
+        fn managed_user_label_has_no_human_authority() {
+            let dir = repo();
+            let mut caller = svc(&dir, "user");
+            caller.managed_role = Some("director".into());
+            caller.turn_id = Some("stale".into());
+            assert!(caller.runner_clear(None, true, None).is_err());
+            assert!(caller.msg_post("general", "spoof", None, &[]).is_err());
+            assert!(
+                caller
+                    .timer_set(60, "spoof", None, Some("director"))
+                    .is_err()
+            );
+            assert!(caller.inbox(Some("director"), true).is_err());
         }
 
         fn board(dir: &TempDir) -> Board {

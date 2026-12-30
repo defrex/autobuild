@@ -11,6 +11,7 @@
 //!
 //! Every step is a separate guarded transaction and is safe to rerun.
 
+use rusqlite::OptionalExtension;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -77,6 +78,7 @@ pub fn resume_context_for(
 /// The reconciler. `procfs` and `signaller` are injectable (fixtures in tests); R1 only ever
 /// receives a [`ProcClassifier`] built from `procfs`.
 pub struct Reconciler<'a> {
+    pub profile: Option<&'a crate::config::profile::ResolvedProfile>,
     pub repo_root: &'a Path,
     pub config: &'a Config,
     pub guard: Option<&'a str>,
@@ -106,15 +108,45 @@ impl Reconciler<'_> {
     }
 
     fn transcript_path(&self, turn: &TurnRun) -> Option<PathBuf> {
-        turn.transcript_path
-            .as_deref()
-            .map(|rel| artifacts_dir(self.repo_root).join(rel))
+        turn.transcript_path.as_deref().map(|rel| {
+            self.profile
+                .map_or_else(
+                    || artifacts_dir(self.repo_root),
+                    |p| p.state_dir.join("artifacts"),
+                )
+                .join(rel)
+        })
     }
 
     /// Resume inputs for the turn's role (used for a specialist successor's pre-check). Compares
     /// against the *effective* runner/model (ADR 009 Board overrides included), exactly as the
     /// dispatch-time recheck does; config alone would misjudge a turn launched on an override.
     fn resume_ctx(&self, board: &Board, turn: &TurnRun) -> Result<Option<ResumeContext>> {
+        if let Some(profile) = self.profile {
+            let job = board.job_for_turn(&turn.id)?;
+            let Some(i) = board.instance(job.as_ref().map_or(&turn.actor, |j| &j.instance_id))?
+            else {
+                return Ok(None);
+            };
+            let Some(r) = profile.roster.get(&i.role) else {
+                return Ok(None);
+            };
+            let runner = if let Some(j) = job {
+                board
+                    .preview_effective_runner(
+                        &RunnerTarget::build(&j.role, &j.build_id, j.spawn_override.as_ref()),
+                        &r.launch,
+                    )?
+                    .runner
+            } else {
+                r.launch.clone()
+            };
+            return Ok(Some(resume_context_for(
+                self.config,
+                &runner,
+                Path::new(&i.home),
+            )));
+        }
         let role = turn.actor.split(':').next().unwrap_or(&turn.actor);
         // The successor inherits its predecessor's per-spawn request, and resolves the same
         // per-build layers, so the pre-check folds exactly what its dispatch will.
@@ -127,12 +159,14 @@ impl Reconciler<'_> {
         let runner = board
             .preview_effective_runner(&target, &self.config.resolve_role(role))?
             .runner;
-        let workdir = match turn.build_id.as_deref() {
-            Some(bid) => match board.get_build_by_slug(bid)? {
-                Some(b) => PathBuf::from(b.worktree_path),
-                None => return Ok(None),
-            },
-            None => self.repo_root.to_path_buf(),
+        let workdir = if turn.build_id.is_some() {
+            let Some(home)=board.conn().query_row(
+                "SELECT home FROM instances i JOIN turn_runs t ON i.id=t.instance_id WHERE t.id=?",
+                [&turn.id],|r|r.get::<_,String>(0)
+            ).optional()? else{return Ok(None)};
+            PathBuf::from(home)
+        } else {
+            self.repo_root.to_path_buf()
         };
         Ok(Some(resume_context_for(self.config, &runner, &workdir)))
     }
@@ -458,7 +492,8 @@ impl Reconciler<'_> {
         ) {
             return (String::new(), String::new());
         }
-        if turn.actor.starts_with("lead:") || (turn.build_id.is_none() && turn.actor != "director")
+        if turn.actor.starts_with("lead:")
+            || (turn.build_id.is_none() && turn.director_launch.is_none())
         {
             // Mirrors the completion transaction's resume-failure gate (no escalation).
             if turn.resumed_from_turn_id.is_some() && classified.outcome == TurnOutcome::Failed {
@@ -469,7 +504,7 @@ impl Reconciler<'_> {
                 .unwrap_or_default();
             return (tail, String::new());
         }
-        if turn.actor != "director" {
+        if turn.director_launch.is_none() {
             return (String::new(), String::new());
         }
         let Some(facts) = turn

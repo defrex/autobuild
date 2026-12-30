@@ -317,7 +317,7 @@ fn flush_paragraph(para: &mut String, out: &mut String) {
     }
 }
 
-fn strip_markdown_code(body: &str) -> String {
+pub(crate) fn strip_markdown_code(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut para = String::new();
     let mut containers: Vec<Container> = Vec::new();
@@ -530,6 +530,9 @@ pub(crate) fn extract_mention_token(token: &str) -> Option<(std::ops::Range<usiz
     {
         return None;
     }
+    if token[end..].starts_with("::") {
+        return Some((start..end + 2, &token[start + 1..end + 2]));
+    }
     Some((start..end, handle))
 }
 
@@ -580,15 +583,12 @@ fn timestamps_equal_rfc3339(incoming: &str, existing: &str) -> bool {
     inc.with_timezone(&Utc) == ext.with_timezone(&Utc)
 }
 
-/// The `kind = 'build'` channel linked to `build_id` through `channels.build_id`, whatever its
-/// name (ADR 028). Works on a `Transaction` through deref.
+/// The actual channel for this attempt, even after a retry has taken over dispatch.
 pub(crate) fn channel_for_build_conn(conn: &Connection, build_id: &str) -> Result<Option<String>> {
-    conn.prepare_cached(
-        "SELECT id FROM channels WHERE kind = 'build' AND build_id = ?1 ORDER BY created_at, id LIMIT 1",
-    )?
-    .query_row(params![build_id], |r| r.get(0))
-    .optional()
-    .map_err(Into::into)
+    conn.prepare_cached("SELECT bc.channel_id FROM build_channels bc JOIN channels c ON c.id=bc.channel_id WHERE bc.build_id=?1 AND c.kind='build'")?
+        .query_row(params![build_id], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
 }
 
 /// `(build_id, slug)` of the build linked to the `kind = 'build'` channel `channel_id`.
@@ -661,8 +661,20 @@ pub(crate) fn row_to_ticket(row: &Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
+pub(crate) struct Kickoff<'a> {
+    pub author: &'a str,
+    pub turn: Option<&'a str>,
+    pub body: &'a str,
+    pub pin: &'a super::assignments::Pin,
+    pub grants: Option<&'a [String]>,
+}
+
 pub(crate) fn row_to_build(row: &Row<'_>) -> rusqlite::Result<Build> {
     Ok(Build {
+        completion_mode: row.get("completion_mode")?,
+        change_count: row.get("change_count")?,
+        repository_id: row.get("repository_id")?,
+        project_lead_instance_id: row.get("project_lead_instance_id")?,
         id: row.get("id")?,
         slug: row.get("slug")?,
         ticket_id: row.get("ticket_id")?,
@@ -697,6 +709,7 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     let mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
     let attachments = serde_json::from_str(&attachments_json).unwrap_or_default();
     Ok(Message {
+        author_instance_id: row.get("author_instance_id")?,
         id: row.get("id")?,
         channel_id: row.get("channel_id")?,
         thread_id: row.get("thread_id")?,
@@ -710,11 +723,14 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
 
 fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
     let commands_json: String = row.get("commands_json")?;
-    let commands: Vec<CommandResultRecord> =
-        serde_json::from_str(&commands_json).unwrap_or_default();
+    let commands: Vec<CommandResultRecord> = serde_json::from_str(&commands_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     let clean: i64 = row.get("clean")?;
     let passed: i64 = row.get("passed")?;
     Ok(VerifyReceipt {
+        change_id: row.get("change_id")?,
+        repository_id: row.get("repository_id")?,
         id: row.get("id")?,
         build_id: row.get("build_id")?,
         commit_sha: row.get("commit_sha")?,
@@ -730,13 +746,16 @@ fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
 pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
     Ok(Wake {
         id: row.get("id")?,
-        target: row.get("target")?,
+        target: row
+            .get::<_, Option<String>>("target_instance_id")?
+            .unwrap_or(row.get("target")?),
         reason: row.get("reason")?,
         channel_id: row.get("channel_id")?,
         message_id: row.get("message_id")?,
         status: row.get("status")?,
         created_at: row.get("created_at")?,
         processed_at: row.get("processed_at")?,
+        specialist_job_id: row.get("specialist_job_id")?,
         claimed_by_turn_id: row.get("claimed_by_turn_id")?,
     })
 }
@@ -744,7 +763,9 @@ pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
 fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
     Ok(Timer {
         id: row.get("id")?,
-        target: row.get("target")?,
+        target: row
+            .get::<_, Option<String>>("target_instance_id")?
+            .unwrap_or(row.get("target")?),
         channel_id: row.get("channel_id")?,
         note: row.get("note")?,
         fire_at: row.get("fire_at")?,
@@ -756,6 +777,8 @@ fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
 pub(crate) fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
     let write_access: i64 = row.get("write_access")?;
     Ok(SpecialistJob {
+        instance_id: row.get("instance_id")?,
+        change_id: row.get("change_id")?,
         id: row.get("id")?,
         build_id: row.get("build_id")?,
         role: row.get("role")?,
@@ -856,7 +879,7 @@ impl Board {
         }
         let parent_row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT kind, parent_id FROM tickets WHERE id = ?1",
+                "SELECT kind, parent_id FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')",
                 params![pid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -955,11 +978,11 @@ impl Board {
     ) -> Result<Vec<Ticket>> {
         let mut stmt = tx.prepare(
             "SELECT * FROM tickets
-             WHERE source = 'local' AND blocked_by_json != '[]'
+             WHERE source = 'local' AND source_id=(SELECT source_id FROM tickets WHERE id=?1) AND blocked_by_json != '[]'
              ORDER BY id ASC",
         )?;
         let candidates: Vec<Ticket> = stmt
-            .query_map([], row_to_ticket)?
+            .query_map([changed_ticket_id], row_to_ticket)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
 
@@ -1042,17 +1065,26 @@ impl Board {
 
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let source:String=tx.query_row(
+ "SELECT CASE WHEN tracker_scope() LIKE 'local:%' THEN tracker_scope() ELSE 'local:board' END",
+ [],|r|r.get(0))?;
+        let counter = if source == "local:board" {
+            "ticket".to_owned()
+        } else {
+            format!("ticket:{source}")
+        };
         tx.execute(
-            "INSERT INTO counters (name, value) VALUES ('ticket', 1)
+            "INSERT INTO counters (name, value) VALUES (?1, 1)
              ON CONFLICT(name) DO UPDATE SET value = value + 1",
-            [],
+            [&counter],
         )?;
         let seq: i64 = tx.query_row(
-            "SELECT value FROM counters WHERE name = 'ticket'",
-            [],
+            "SELECT value FROM counters WHERE name = ?",
+            [&counter],
             |r| r.get(0),
         )?;
-        let id = format!("T-{seq}");
+        let canonical = format!("T-{seq}");
+        let id = super::coordination::storage_id(&tx, &canonical)?;
 
         let parent_id = match opts.parent_id.as_deref() {
             Some(pid) => Some(Self::validate_parent_tx(&tx, &id, pid)?),
@@ -1064,7 +1096,7 @@ impl Board {
                 bail!("ticket `{id}` cannot block itself");
             }
             let exists: Option<i64> = tx
-                .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+                .query_row("SELECT 1 FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')", params![bid], |r| {
                     r.get(0)
                 })
                 .optional()?;
@@ -1090,8 +1122,8 @@ impl Board {
                 labels_json, priority, assignees_json,
                 blocked_by_json, blockers_resolved, unresolved_blockers_json,
                 kind, parent_id, external_url, source,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'local', ?15, ?15)",
+                created_at, updated_at,source_id,canonical_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'local', ?15, ?15,?17,?16)",
             params![
                 id,
                 title,
@@ -1107,7 +1139,7 @@ impl Board {
                 kind,
                 parent_id,
                 external_url,
-                now
+                now, canonical, source
             ],
         )?;
         tx.commit()?;
@@ -1131,7 +1163,7 @@ impl Board {
         if let Some(status) = status_filter {
             let mut stmt = self
                 .conn()
-                .prepare("SELECT * FROM tickets WHERE status = ?1 ORDER BY created_at ASC")?;
+                .prepare("SELECT * FROM tickets WHERE (tracker_scope() IS NULL OR source_id=tracker_scope()) AND status = ?1 ORDER BY created_at ASC")?;
             let rows = stmt.query_map(params![status], row_to_ticket)?;
             for r in rows {
                 out.push(r?);
@@ -1139,7 +1171,7 @@ impl Board {
         } else {
             let mut stmt = self
                 .conn()
-                .prepare("SELECT * FROM tickets ORDER BY created_at ASC")?;
+                .prepare("SELECT * FROM tickets WHERE tracker_scope() IS NULL OR source_id=tracker_scope() ORDER BY created_at ASC")?;
             let rows = stmt.query_map([], row_to_ticket)?;
             for r in rows {
                 out.push(r?);
@@ -1165,13 +1197,15 @@ impl Board {
         if terms.is_empty() {
             bail!("search query must not be empty");
         }
-        let mut sql = String::from("SELECT * FROM tickets WHERE 1 = 1");
+        let mut sql = String::from(
+            "SELECT * FROM tickets WHERE (tracker_scope() IS NULL OR source_id=tracker_scope()) = 1",
+        );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         for term in &terms {
             args.push(format!("%{}%", escape_like(term)).into());
             let n = args.len();
             sql.push_str(&format!(
-                " AND (id LIKE ?{n} ESCAPE '\\' OR title LIKE ?{n} ESCAPE '\\' \
+                " AND (canonical_id LIKE ?{n} ESCAPE '\\' OR title LIKE ?{n} ESCAPE '\\' \
                  OR body LIKE ?{n} ESCAPE '\\' \
                  OR EXISTS (SELECT 1 FROM json_each(tickets.labels_json) je \
                             WHERE je.value LIKE ?{n} ESCAPE '\\'))"
@@ -1378,7 +1412,7 @@ impl Board {
             bail!("ticket `{id}` cannot block itself");
         }
         let blocker_exists: Option<i64> = tx
-            .query_row("SELECT 1 FROM tickets WHERE id = ?1", params![bid], |r| {
+            .query_row("SELECT 1 FROM tickets WHERE id = ?1 AND source_id=coalesce(tracker_scope(),'local:board')", params![bid], |r| {
                 r.get(0)
             })
             .optional()?;
@@ -1588,6 +1622,20 @@ impl Board {
         validate_ticket_status(&ticket.status)?;
         validate_ticket_priority(&ticket.priority)?;
         validate_ticket_kind(&ticket.kind)?;
+        let bound: Option<String> = tx.query_row("SELECT tracker_scope()", [], |r| r.get(0))?;
+        if let Some(scope) = bound {
+            anyhow::ensure!(
+                scope.starts_with(&format!("{}:", ticket.source)),
+                "mismatched tracker adapter"
+            )
+        }
+        let canonical = &ticket.id;
+        let mut stored = ticket.clone();
+        stored.id = super::coordination::storage_id(tx, canonical)?;
+        if let Some(parent) = &ticket.parent_id {
+            stored.parent_id = Some(super::coordination::storage_id(tx, parent)?);
+        }
+        let ticket = &stored;
 
         let existing: Option<Ticket> = tx
             .query_row(
@@ -1658,8 +1706,8 @@ impl Board {
                 labels_json, priority, assignees_json,
                 blocked_by_json, blockers_resolved, unresolved_blockers_json,
                 kind, parent_id, external_url, source,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                created_at, updated_at,source_id,canonical_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,coalesce(tracker_scope(),?15||':legacy'),?18)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 body = excluded.body,
@@ -1694,7 +1742,7 @@ impl Board {
                 ticket.external_url,
                 ticket.source,
                 ticket.created_at,
-                ticket.updated_at
+                ticket.updated_at,canonical
             ],
         )?;
         let stored = tx
@@ -1814,6 +1862,32 @@ impl Board {
             return Ok(false);
         }
 
+        let (assigned, profile): (Option<String>, bool) =
+            tx.query_row("SELECT tracker_recipient(),tracker_profile()", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let inherited = ticket
+            .parent_id
+            .as_deref()
+            .map(|p| Self::parent_owner(tx, &ticket.id, p))
+            .transpose()?
+            .flatten();
+        let recipient = inherited
+            .or(assigned)
+            .map(|n| super::instances::canonical(tx, &n))
+            .transpose()?;
+        if profile && recipient.is_none() {
+            bail!("select a tracker project_lead for intake")
+        }
+        if let Some(id) = &recipient {
+            anyhow::ensure!(
+                tx.prepare(
+                    "SELECT 1 FROM instances WHERE id=? AND kind='director' AND lifecycle='active'"
+                )?
+                .exists([id])?,
+                "inactive tracker Project Lead"
+            )
+        }
         let body = format_intake_ready_body(ticket);
         Self::post_message_with_options_tx(
             tx,
@@ -1826,6 +1900,9 @@ impl Board {
                 reference: ticket.id.clone(),
             }],
             PostOptions {
+                build_id: None,
+                recipient: recipient.as_deref(),
+                author_turn: None,
                 suppress_lead_wake: false,
                 suppress_director_wake: !intake_wake,
                 suppress_mentions: true,
@@ -1904,17 +1981,18 @@ impl Board {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let mut stats = SnapshotReconcileStats::default();
-        let present_ids: HashSet<&str> = tickets
+        let present_ids: HashSet<String> = tickets
             .iter()
             .map(|t| t.id.as_str())
             .chain(unapplied_present_ids.iter().map(String::as_str))
-            .collect();
+            .map(|id| super::coordination::storage_id(&tx, id))
+            .collect::<Result<_>>()?;
 
         for ticket in tickets {
             let existing_source: Option<String> = tx
                 .query_row(
                     "SELECT source FROM tickets WHERE id = ?1",
-                    params![ticket.id],
+                    params![super::coordination::storage_id(&tx, &ticket.id)?],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -1952,7 +2030,7 @@ impl Board {
 
         let existing_mirrored: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, status FROM tickets WHERE source != 'local' ORDER BY id ASC",
+                "SELECT id, status FROM tickets WHERE source != 'local' AND (tracker_scope() IS NULL OR source_id=tracker_scope()) ORDER BY id ASC",
             )?;
             stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1998,6 +2076,7 @@ impl Board {
     /// preserving its existing `updated_at`.
     pub fn apply_mirrored_ticket_removed(&mut self, id: &str) -> Result<MirroredRemoveOutcome> {
         let tx = self.write_tx()?;
+        let id = &super::coordination::storage_id(&tx, id)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT source, status FROM tickets WHERE id = ?1",
@@ -2050,6 +2129,7 @@ impl Board {
     /// Refuses to remove `source == "local"` rows and fails cleanly if any `builds` row still
     /// references `ticket_id = id`.
     pub fn remove_mirrored_ticket(&mut self, id: &str) -> Result<bool> {
+        let id = &self.tracker_id(id)?;
         let tx = self.write_tx()?;
         let existing_source: Option<String> = tx
             .query_row(
@@ -2092,6 +2172,8 @@ impl Board {
         holder: &str,
         ttl_seconds: i64,
     ) -> Result<bool> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         if resource == super::lifecycle::SUPERVISOR_LEASE {
             bail!("the `supervisor` lease is only acquired through the supervisor takeover API");
         }
@@ -2110,6 +2192,38 @@ impl Board {
         let now_str = now.to_rfc3339();
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
+        // Secondary target and physical leases belong to the same unique landing
+        // attempt. Once its writer lease expires the inherited flock still fences Git.
+        if holder.starts_with("landing:") || holder.starts_with("finalize-parent|") {
+            tx.execute("DELETE FROM leases WHERE (holder LIKE 'landing:%' OR holder LIKE 'finalize-parent|%')
+              AND holder IN (SELECT holder FROM leases WHERE resource LIKE 'worktree-write:%' AND expires_at<=?)",[&now_str])?;
+        }
+        if resource.starts_with("worktree-write:") && super::specialists::busy(&tx, resource)? {
+            return Ok(false);
+        }
+        if let Some(slug) = holder.strip_prefix("merge:") {
+            anyhow::ensure!(!tx.prepare("SELECT 1 FROM change_intents i JOIN builds b ON b.id=i.build_id WHERE b.slug=? OR 'worktree-write:'||b.slug=?")?.exists(params![slug,resource])?,"pending worktree creation");
+        }
+        if let Some(id) = resource.strip_suffix(":interactive") {
+            let busy = tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE resource IN ('turn:'||?1,?1||':fallback-hold')
+                   AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')
+                 UNION ALL SELECT 1 FROM turn_runs WHERE instance_id=?1 AND ended_at IS NULL",
+                )?
+                .exists(params![id, now_str])?;
+            if busy {
+                return Ok(false);
+            }
+        } else if let Some(id) = resource.strip_prefix("turn:")
+            && tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE resource=?1||':interactive' AND expires_at>?2",
+                )?
+                .exists(params![id, now_str])?
+        {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM leases WHERE resource = ?1 AND expires_at <= ?2 AND holder NOT LIKE 'orphan-hold:%'",
             params![resource, now_str],
@@ -2148,6 +2262,8 @@ impl Board {
     /// Releases a lease. With `holder = None` the release is unconditional, except that it never
     /// deletes an `orphan-hold:` hold and refuses the `supervisor` lease.
     pub fn release_lease(&mut self, resource: &str, holder: Option<&str>) -> Result<()> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         if holder.is_none() && resource == super::lifecycle::SUPERVISOR_LEASE {
             bail!("refusing an unconditional release of the `supervisor` lease");
         }
@@ -2168,6 +2284,8 @@ impl Board {
     }
 
     pub fn get_active_lease(&self, resource: &str) -> Result<Option<Lease>> {
+        let resource = &super::instances::lease_key(self.conn(), resource)?;
+        let resource = resource.as_str();
         let now = now_rfc3339();
         self.conn()
             .query_row(
@@ -2188,6 +2306,29 @@ impl Board {
     }
 
     // --- Builds ---
+    pub fn parent_owner(
+        db: &rusqlite::Connection,
+        child: &str,
+        parent: &str,
+    ) -> Result<Option<String>> {
+        // Bare legacy parent IDs may also exist on an unrelated tracker.
+        let mut stmt = db.prepare(
+            "WITH attempts AS (
+                SELECT b.project_lead_instance_id AS owner, b.status NOT IN ('merged','aborted') AS active
+                FROM tickets child JOIN tickets parent ON parent.id=child.parent_id
+                JOIN builds b ON b.ticket_id=parent.id
+                WHERE child.id=? AND parent.id=? AND child.source_id=parent.source_id
+             )
+             SELECT DISTINCT owner FROM attempts WHERE active=(SELECT max(active) FROM attempts)"
+        )?;
+        let mut owners = stmt
+            .query_map(params![child, parent], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        if owners.len() > 1 {
+            anyhow::bail!("ambiguous parent ownership, specify --project-lead");
+        }
+        Ok(owners.pop())
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_build(
@@ -2200,11 +2341,189 @@ impl Board {
         head_sha: Option<&str>,
         turns_budget: i64,
     ) -> Result<Build> {
+        self.create_build_with_owner(
+            slug,
+            ticket_id,
+            target_branch,
+            branch,
+            worktree_path,
+            head_sha,
+            turns_budget,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_build_with_owner(
+        &mut self,
+        slug: &str,
+        ticket_id: Option<&str>,
+        target_branch: &str,
+        branch: &str,
+        worktree_path: &str,
+        head_sha: Option<&str>,
+        turns_budget: i64,
+        owner: Option<&str>,
+        inherited: Option<&str>,
+    ) -> Result<Build> {
+        self.create_reserved_build(
+            slug,
+            ticket_id,
+            target_branch,
+            branch,
+            worktree_path,
+            head_sha,
+            turns_budget,
+            owner,
+            inherited,
+            None,
+            false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_reserved_build(
+        &mut self,
+        slug: &str,
+        ticket_id: Option<&str>,
+        target_branch: &str,
+        branch: &str,
+        worktree_path: &str,
+        head_sha: Option<&str>,
+        turns_budget: i64,
+        owner: Option<&str>,
+        inherited: Option<&str>,
+        reservation: Option<&super::coordination::Reservation>,
+        ignore: bool,
+    ) -> Result<Build> {
+        let path = std::path::Path::new(worktree_path);
+        let checkout = super::changes::registered(path).or_else(|_| -> Result<_> {
+            if let Some(id) = super::read_identity(self.conn())? {
+                anyhow::ensure!(id.checkouts.len() == 1, "ambiguous checkout");
+                return Ok(id.checkouts.into_values().next().unwrap());
+            }
+            // Detached Board fixtures can model a checkout without a Git directory.
+            let root = self
+                .path()
+                .parent()
+                .context("missing Board directory")?
+                .canonicalize()?;
+            Ok(crate::context::CheckoutBinding {
+                common_dir: root.join(".git"),
+                main_root: root,
+            })
+        })?;
+        self.create_coordinated(
+            super::BuildCoordination {
+                slug,
+                ticket_id,
+                lead_home: path,
+                turns_budget,
+                owner,
+                inherited,
+            },
+            &[super::NewChange {
+                name: "default",
+                checkout: &checkout,
+                worktree_path: path,
+                owns_worktree: true,
+                branch,
+                target_branch,
+                head_sha,
+                integration_change_id: None,
+            }],
+            true,
+            reservation,
+            ignore,
+            None,
+        )
+        .map(|(build, _)| build)
+    }
+
+    pub fn create_build_with_changes(
+        &mut self,
+        coord: super::BuildCoordination<'_>,
+        changes: &[super::NewChange<'_>],
+    ) -> Result<Build> {
+        self.create_coordinated(coord, changes, false, None, false, None)
+            .map(|(build, _)| build)
+    }
+    pub(crate) fn create_coordinated(
+        &mut self,
+        coord: super::BuildCoordination<'_>,
+        changes: &[super::NewChange<'_>],
+        legacy: bool,
+        reservation: Option<&super::coordination::Reservation>,
+        ignore: bool,
+        kickoff: Option<Kickoff<'_>>,
+    ) -> Result<(Build, String)> {
+        let super::BuildCoordination {
+            slug,
+            ticket_id,
+            lead_home,
+            turns_budget,
+            owner,
+            inherited,
+        } = coord;
+        let pin = match &kickoff {
+            Some(k) => Some(k.pin.clone()),
+            None if !legacy => Some(super::assignments::Pin::resolve(lead_home)?),
+            None => None,
+        };
+        let mode = if legacy { "automatic" } else { "explicit" };
+        anyhow::ensure!(lead_home.is_absolute(), "absolute lead home required");
         let id = format!("bld_{}", &Uuid::new_v4().simple().to_string()[..12]);
         // ADR 028: a new build's channel is named by its slug.
         let ch_id = slug.to_string();
         let now = now_rfc3339();
+        for c in changes {
+            if !legacy {
+                super::changes::validate_checkout(c)?;
+                anyhow::ensure!(c.worktree_path.try_exists()?, "missing change worktree");
+            }
+            if kickoff.is_some() {
+                anyhow::ensure!(
+                    super::changes::registered(c.worktree_path)? == *c.checkout
+                        && crate::git::current_branch(c.worktree_path)? == c.branch
+                        && Some(crate::git::head_sha(c.worktree_path)?.as_str()) == c.head_sha,
+                    "worktree changed before kickoff"
+                );
+            }
+        }
         let tx = self.write_tx()?;
+        anyhow::ensure!(!tx.prepare("SELECT 1 FROM build_terminals t JOIN builds b ON t.build_id=b.id WHERE b.ticket_id=? AND t.completed_at IS NULL")?.exists([ticket_id])?,"terminal effects pending");
+        if let Some(r) = reservation {
+            r.commit(&tx, slug, ticket_id, ignore)?;
+        } else {
+            let reserved = tx
+                .prepare(
+                    "SELECT 1 FROM leases WHERE holder LIKE 'setup:%'
+ AND resource IN ('ticket:'||?1,'attempt:'||?2) AND expires_at>?3
+ UNION ALL SELECT 1 FROM start_intents WHERE ticket_id=?1 OR slug=?2",
+                )?
+                .exists(params![ticket_id, slug, now])?;
+            anyhow::ensure!(!reserved, "attempt reserved");
+        }
+        let owner = match owner {
+            Some(id) => id.to_owned(),
+            None => tx
+                .query_row(
+                    "SELECT min(id) FROM instances
+                 WHERE kind='director' AND is_default AND lifecycle='active'
+                 HAVING count(*)=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .context("select a unique Project Lead")?,
+        };
+        if let Some(parent) = inherited {
+            anyhow::ensure!(
+                Self::parent_owner(&tx, ticket_id.context("missing child ticket")?, parent)?
+                    .as_ref()
+                    == Some(&owner),
+                "parent Project Lead changed"
+            );
+        }
         let taken: Option<String> = tx
             .query_row(
                 "SELECT kind FROM channels WHERE id = ?1",
@@ -2215,17 +2534,88 @@ impl Board {
         if let Some(kind) = taken {
             anyhow::bail!("channel #{ch_id} already exists (kind {kind})");
         }
+        anyhow::ensure!(
+            tx.prepare(
+                "SELECT 1 FROM instances WHERE id=? AND lifecycle='active' AND kind='director'"
+            )?
+            .exists([&owner])?,
+            "inactive Project Lead"
+        );
+        for c in changes {
+            if let Some(r) = reservation
+                && let Some(pin) = &r.pin
+            {
+                pin.check()?;
+            }
+            let origin = reservation
+                .and_then(|r| r.sha.as_deref())
+                .map_or((None, None), |sha| (Some(c.target_branch), Some(sha)));
+            super::changes::insert(&tx, &id, c, origin)?;
+        }
+        // The active-parent lookup joins builds, so siblings in this new batch
+        // become visible together. Resolve them independently of input order.
+        if changes.len() > 1 {
+            tx.execute(
+                "UPDATE changes AS child SET integration_change_id=(
+                    SELECT p.id FROM changes p WHERE p.build_id=child.build_id
+                    AND p.id<>child.id AND p.repository_id=child.repository_id
+                    AND p.branch=child.target_branch)
+                 WHERE child.build_id=? AND child.integration_change_id IS NULL",
+                [&id],
+            )?;
+        }
+        tx.execute("INSERT INTO builds(id,slug,ticket_id,status,stage,summary,turns_budget,created_at,updated_at,project_lead_instance_id,completion_mode)
+          VALUES(?1,?2,?3,'active','init','Build created',?4,?5,?5,?6,?7)",params![id,slug,ticket_id,turns_budget,now,owner,mode])?;
+        anyhow::ensure!(
+            tx.execute(
+                "UPDATE instances SET home=? WHERE build_id=? AND kind='lead' AND home=''",
+                params![
+                    pin.as_ref().map(|p| p.home.as_str()).or(lead_home.to_str()),
+                    id
+                ]
+            )? == 1,
+            "missing lead instance"
+        );
+        if let Some(pin) = pin {
+            pin.check()?;
+            let lead = format!("lead:{slug}");
+            pin.insert(&tx, &lead)?;
+            if let Some(grants) = kickoff.as_ref().and_then(|k| k.grants) {
+                tx.execute(
+                    "UPDATE instance_home_pins SET grants=? WHERE instance_id=?",
+                    params![serde_json::to_string(grants)?, lead],
+                )?;
+            }
+        }
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT channel_id FROM ticket_channels WHERE ticket_id=?",
+                [ticket_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let channel = if let Some(channel) = prior {
+            tx.execute(
+                "UPDATE channels SET build_id=? WHERE id=?",
+                params![id, channel],
+            )?;
+            channel
+        } else {
+            tx.execute(
+                "INSERT INTO channels (id,kind,build_id,created_at) VALUES (?1,'build',?2,?3)",
+                params![ch_id, id, now],
+            )?;
+            if let Some(tid) = ticket_id {
+                tx.execute(
+                    "INSERT INTO ticket_channels VALUES (?,?)",
+                    params![tid, ch_id],
+                )?;
+            }
+            ch_id
+        };
         tx.execute(
-            "INSERT INTO builds (
-                id, slug, ticket_id, target_branch, branch, worktree_path,
-                status, stage, summary, head_sha, verify_status, turns_used,
-                turns_budget, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 'init', 'Build created', ?7, 'none', 0, ?8, ?9, ?9)",
-            params![id, slug, ticket_id, target_branch, branch, worktree_path, head_sha, turns_budget, now],
-        )?;
-        tx.execute(
-            "INSERT INTO channels (id, kind, build_id, created_at) VALUES (?1, 'build', ?2, ?3)",
-            params![ch_id, id, now],
+            "INSERT INTO build_channels VALUES (?,?)",
+            params![id, channel],
         )?;
         if let Some(tid) = ticket_id {
             let prev_status: Option<String> = tx
@@ -2250,15 +2640,33 @@ impl Board {
                 let _ = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
             }
         }
+        if let Some(k) = kickoff {
+            Self::post_message_with_options_tx(
+                &tx,
+                &channel,
+                None,
+                k.author,
+                k.body,
+                &[Attachment {
+                    kind: "ticket".into(),
+                    reference: ticket_id.context("missing ticket")?.into(),
+                }],
+                PostOptions {
+                    author_turn: k.turn,
+                    ..Default::default()
+                },
+                &now,
+            )?;
+        }
+        let build = tx.query_row("SELECT * FROM build_compat WHERE id=?", [&id], row_to_build)?;
         tx.commit()?;
-        self.get_build_by_slug(slug)?
-            .context("build missing immediately after insert")
+        Ok((build, channel))
     }
 
     pub fn get_build_by_slug(&self, slug: &str) -> Result<Option<Build>> {
         self.conn()
             .query_row(
-                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
+                "SELECT * FROM build_compat WHERE slug = ?1 OR id = ?1",
                 params![slug],
                 row_to_build,
             )
@@ -2268,9 +2676,9 @@ impl Board {
 
     pub fn list_builds(&self, include_finished: bool) -> Result<Vec<Build>> {
         let sql = if include_finished {
-            "SELECT * FROM builds ORDER BY updated_at DESC"
+            "SELECT * FROM build_compat ORDER BY updated_at DESC"
         } else {
-            "SELECT * FROM builds WHERE status NOT IN ('merged', 'aborted') ORDER BY updated_at DESC"
+            "SELECT * FROM build_compat WHERE status NOT IN ('merged', 'aborted') ORDER BY updated_at DESC"
         };
         let mut stmt = self.conn().prepare(sql)?;
         let rows = stmt.query_map([], row_to_build)?;
@@ -2290,19 +2698,55 @@ impl Board {
         blocked_reason: Option<Option<&str>>,
         head_sha: Option<&str>,
     ) -> Result<Build> {
-        let existing = self
-            .get_build_by_slug(slug)?
+        let tx = self.write_tx()?;
+        Self::update_fields_tx(&tx, slug, status, stage, summary, blocked_reason, head_sha)?;
+        let build = tx.query_row(
+            "SELECT * FROM build_compat WHERE slug=?1 OR id=?1",
+            [slug],
+            row_to_build,
+        )?;
+        tx.commit()?;
+        Ok(build)
+    }
+
+    pub(crate) fn update_fields_tx(
+        tx: &Transaction<'_>,
+        slug: &str,
+        status: Option<&str>,
+        stage: Option<&str>,
+        summary: Option<&str>,
+        blocked_reason: Option<Option<&str>>,
+        head_sha: Option<&str>,
+    ) -> Result<()> {
+        let existing = tx
+            .query_row(
+                "SELECT * FROM build_compat WHERE slug=?1 OR id=?1",
+                [slug],
+                row_to_build,
+            )
             .with_context(|| format!("build not found: {slug}"))?;
+        anyhow::ensure!(
+            !matches!(status, Some("merged" | "aborted"))
+                && !matches!(existing.status.as_str(), "merged" | "aborted"),
+            "terminal build status requires completion or abort"
+        );
+        if let Some(sha) = head_sha {
+            let c = super::require_single_change_tx(tx, &existing.id)?;
+            tx.execute(
+                "UPDATE changes SET head_sha=? WHERE id=?",
+                params![sha, c.id],
+            )?;
+        }
         let now = now_rfc3339();
         let next_blocked: Option<String> = match blocked_reason {
             Some(opt) => opt.map(|s| s.to_string()),
             None => existing.blocked_reason.clone(),
         };
-        let tx = self.write_tx()?;
+
         tx.execute(
             "UPDATE builds
              SET status = ?2, stage = ?3, summary = ?4, blocked_reason = ?5,
-                 head_sha = COALESCE(?6, head_sha), updated_at = ?7
+                 updated_at = ?6
              WHERE id = ?1",
             params![
                 existing.id,
@@ -2310,13 +2754,10 @@ impl Board {
                 stage.unwrap_or(&existing.stage),
                 summary.unwrap_or(&existing.summary),
                 next_blocked,
-                head_sha,
                 now
             ],
         )?;
-        tx.commit()?;
-        self.get_build_by_slug(&existing.slug)?
-            .context("build missing after update")
+        Ok(())
     }
 
     pub fn add_build_budget(&mut self, slug: &str, add_turns: i64) -> Result<Build> {
@@ -2411,13 +2852,13 @@ impl Board {
     }
 
     /// Retires a finished build's queued work (shared by abort and merge finalization): queued
-    /// specialist jobs are cancelled, pending timers cancelled, and `lead:<slug>` wakes that are
+    /// specialist jobs are cancelled, pending timers cancelled, and Build assignment wakes that are
     /// `pending` or claimed-but-unstamped (`running`, `claimed_by_turn_id IS NULL`, a launch that
     /// has not committed and will be refused with `BuildFinished`) are marked `done`.
     pub(crate) fn drain_build_work_tx(
         tx: &Transaction<'_>,
         build_id: &str,
-        slug: &str,
+        _slug: &str,
         job_summary: &str,
         now: &str,
     ) -> Result<DrainedWork> {
@@ -2427,20 +2868,19 @@ impl Board {
              WHERE build_id = ?1 AND status = 'queued'",
             params![build_id, now, job_summary],
         )?;
-        let lead_target = format!("lead:{slug}");
         let wakes = tx.execute(
             "UPDATE wakes
              SET status = 'done', processed_at = ?2
-             WHERE target = ?1
+             WHERE target_instance_id IN (SELECT id FROM instances WHERE build_id=?1)
                AND (status = 'pending' OR (status = 'running' AND claimed_by_turn_id IS NULL))",
-            params![lead_target, now],
+            params![build_id, now],
         )?;
         let channel_id = channel_for_build_conn(tx, build_id)?;
         let timers = tx.execute(
             "UPDATE timers
              SET status = 'cancelled'
-             WHERE status = 'pending' AND (target = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
-            params![lead_target, channel_id],
+             WHERE status = 'pending' AND (target_instance_id IN (SELECT id FROM instances WHERE build_id=?1) OR (?2 IS NOT NULL AND channel_id = ?2))",
+            params![build_id, channel_id],
         )?;
         Ok(DrainedWork {
             jobs,
@@ -2455,48 +2895,106 @@ impl Board {
         actor: &str,
         reason: Option<&str>,
     ) -> Result<AbortBuildStats> {
+        let before = self
+            .get_build_by_slug(slug_or_id)?
+            .with_context(|| format!("build not found: {slug_or_id}"))?;
+        // This compatibility entry point has no selected repository bindings.
+        anyhow::ensure!(
+            before.change_count <= 1,
+            "use the Service to abort a multi-change build"
+        );
+        self.abort_snapshot(slug_or_id, actor, reason, &self.list_changes(&before.id)?)
+    }
+    pub(crate) fn abort_snapshot(
+        &mut self,
+        slug_or_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+        changes: &[super::Change],
+    ) -> Result<AbortBuildStats> {
         let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let before = self
+            .get_build_by_slug(slug_or_id)?
+            .context("unknown build")?;
+        let attempts = super::coordination::pending(self.conn(), &before.id)?;
+        let _locks = attempts
+            .iter()
+            .map(|p| super::coordination::attempt_lock(self, &p.attempt))
+            .collect::<Result<Vec<_>>>()?;
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-
-        let existing = tx
-            .query_row(
-                "SELECT * FROM builds WHERE slug = ?1 OR id = ?1",
-                params![slug_or_id],
-                row_to_build,
-            )
-            .optional()?
-            .with_context(|| format!("build not found: {slug_or_id}"))?;
-
-        if existing.status == "merged" {
-            bail!(
-                "cannot abort build `{}`: build is already merged",
-                existing.slug
-            );
+        anyhow::ensure!(
+            attempts == super::coordination::pending(&tx, &before.id)?
+                && tx
+                    .prepare("SELECT id FROM changes WHERE build_id=? ORDER BY name")?
+                    .query_map([&before.id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .iter()
+                    .eq(changes.iter().map(|c| &c.id)),
+            "build changes raced abort"
+        );
+        let existing = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [&before.id],
+            row_to_build,
+        )?;
+        anyhow::ensure!(
+            existing.status != "merged",
+            "cannot abort build `{}`: build is already merged",
+            existing.slug
+        );
+        anyhow::ensure!(
+            existing.status != "aborted",
+            "build `{}` is already aborted",
+            existing.slug
+        );
+        anyhow::ensure!(
+            existing.project_lead_instance_id == before.project_lead_instance_id,
+            "changed Build owner"
+        );
+        super::terminal::check_landing(&tx, &existing)?;
+        let mut warnings = attempts
+            .iter()
+            .map(|p| p.dismiss(&tx, &before.id, actor))
+            .collect::<Result<Vec<_>>>()?;
+        for c in changes {
+            let c = super::changes::by_id(&tx, &c.id)?;
+            if c.landing_state == "merged" {
+                continue;
+            }
+            if (c.pr_url.is_some() || c.pr_number.is_some())
+                && !matches!(c.pr_state.as_deref(), Some("closed" | "merged"))
+            {
+                warnings.push(format!(
+                    "{} may still have an outstanding remote PR. Check it manually.",
+                    c.name
+                ));
+            }
+            tx.execute(
+                "DELETE FROM evidence WHERE kind='queue' AND subject=?",
+                [&c.id],
+            )?;
+            tx.execute("UPDATE changes SET landing_state='aborted',merge_approval_json=NULL,merge_approved_by=NULL,merge_approved_at=NULL,merge_approved_sha=NULL WHERE id=?", [&c.id])?;
         }
-        if existing.status == "aborted" {
-            bail!("build `{}` is already aborted", existing.slug);
-        }
+        let summary = format!(
+            "Aborted by {actor}{}",
+            clean_reason.map(|r| format!(": {r}")).unwrap_or_default()
+        );
+        let job_summary = format!(
+            "cancelled: build aborted by {actor}{}",
+            clean_reason.map(|r| format!(": {r}")).unwrap_or_default()
+        );
+        let drained =
+            Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
+        let (cancelled_jobs, cancelled_wakes, cancelled_timers) =
+            (drained.jobs, drained.wakes, drained.timers);
 
-        let summary = match clean_reason {
-            Some(r) => format!("Aborted by {actor}: {r}"),
-            None => format!("Aborted by {actor}"),
-        };
         tx.execute(
             "UPDATE builds
              SET status = 'aborted', summary = ?2, blocked_reason = NULL, updated_at = ?3
              WHERE id = ?1",
             params![existing.id, summary, now],
         )?;
-
-        let job_summary = match clean_reason {
-            Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
-            None => format!("cancelled: build aborted by {actor}"),
-        };
-        let drained =
-            Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
-        let (cancelled_jobs, cancelled_wakes, cancelled_timers) =
-            (drained.jobs, drained.wakes, drained.timers);
 
         let mut lease_released = false;
         let mut ticket_reset = false;
@@ -2528,18 +3026,23 @@ impl Board {
             }
         }
 
-        tx.commit()?;
-        let build = self
-            .get_build_by_slug(&existing.id)?
-            .context("build missing after abort")?;
-        Ok(AbortBuildStats {
+        let build = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [&existing.id],
+            row_to_build,
+        )?;
+        let stats = AbortBuildStats {
+            warnings,
             build,
             cancelled_jobs,
             cancelled_wakes,
             cancelled_timers,
             lease_released,
             ticket_reset,
-        })
+        };
+        super::terminal::record(&tx, &stats, actor, clean_reason, &[])?;
+        tx.commit()?;
+        Ok(stats)
     }
 
     pub fn get_active_build_by_branch(
@@ -2547,19 +3050,15 @@ impl Board {
         branch: &str,
         exclude_build_id: Option<&str>,
     ) -> Result<Option<Build>> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM builds
-                 WHERE branch = ?1
-                   AND status NOT IN ('merged', 'aborted')
-                   AND (?2 IS NULL OR id != ?2)
-                 ORDER BY created_at DESC
-                 LIMIT 1",
-                params![branch, exclude_build_id],
-                row_to_build,
-            )
-            .optional()
-            .map_err(Into::into)
+        let mut stmt=self.conn().prepare("SELECT c.build_id FROM changes c JOIN builds b ON b.id=c.build_id WHERE branch=?1 AND status NOT IN ('merged','aborted') AND (?2 IS NULL OR (b.id!=?2 AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2)))")?;
+        let mut rows =
+            stmt.query_map(params![branch, exclude_build_id], |r| r.get::<_, String>(0))?;
+        let Some(id) = rows.next().transpose()? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(rows.next().is_none(), "ambiguous branch {branch}");
+        self.single_change(&id)?;
+        self.get_build_by_slug(&id)
     }
 
     pub fn list_active_children_for_branch(
@@ -2568,8 +3067,8 @@ impl Board {
         exclude_build_id: &str,
     ) -> Result<Vec<Build>> {
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM builds
-             WHERE target_branch = ?1
+            "SELECT * FROM build_compat
+             WHERE id IN (SELECT build_id FROM changes WHERE target_branch=?1 AND landing_state IN ('active','queued') AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2))
                AND id != ?2
                AND status NOT IN ('merged', 'aborted')
              ORDER BY slug ASC",
@@ -2591,7 +3090,7 @@ impl Board {
         let tx = self.write_tx()?;
         let update = Self::record_integration_child_merged_tx(
             &tx,
-            parent_build_id,
+            &super::require_single_change_tx(&tx, parent_build_id)?.id,
             Some(new_head_sha),
             &now,
         )?;
@@ -2605,63 +3104,36 @@ impl Board {
     /// nothing proves which SHA its worktree now has).
     pub(crate) fn record_integration_child_merged_tx(
         tx: &Transaction<'_>,
-        parent_build_id: &str,
+        parent_change_id: &str,
         new_head: Option<&str>,
         now: &str,
     ) -> Result<IntegrationLandingUpdate> {
+        let change = super::changes::by_id(tx, parent_change_id)?;
+        let parent_build_id = &change.build_id;
         let parent = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![parent_build_id],
                 row_to_build,
             )
             .optional()?
             .with_context(|| format!("parent build not found: {parent_build_id}"))?;
 
-        let previous_verify_status = parent.verify_status.clone();
-        let verify_invalidated = parent.verify_status != "none"
-            && new_head.is_none_or(|h| parent.verify_sha.as_deref() != Some(h));
-        let head_changed = new_head.is_none_or(|h| parent.head_sha.as_deref() != Some(h));
-        let next_status =
-            if parent.status == "ready_to_merge" && (verify_invalidated || head_changed) {
-                "active"
-            } else {
-                parent.status.as_str()
-            };
-
-        if verify_invalidated {
-            tx.execute(
-                "UPDATE builds
-                 SET head_sha = COALESCE(?2, head_sha),
-                     verify_status = 'none',
-                     verify_sha = NULL,
-                     verify_receipt_id = NULL,
-                     status = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1",
-                params![parent.id, new_head, next_status, now],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE builds
-                 SET head_sha = COALESCE(?2, head_sha),
-                     status = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1",
-                params![parent.id, new_head, next_status, now],
-            )?;
-        }
-
+        super::forge::invalidate_queued_marker_tx(tx, &change.id)?;
+        let previous_verify_status = change.verify_status;
+        let verify_invalidated = previous_verify_status != "none"
+            && new_head.is_none_or(|h| change.verify_sha.as_deref() != Some(h));
+        let head_changed = new_head.is_none_or(|h| change.head_sha.as_deref() != Some(h));
+        tx.execute("UPDATE changes SET head_sha=coalesce(?2,head_sha),verify_status=CASE WHEN ?3 THEN 'none' ELSE verify_status END,
+        verify_sha=CASE WHEN ?3 THEN NULL ELSE verify_sha END,verify_receipt_id=CASE WHEN ?3 THEN NULL ELSE verify_receipt_id END WHERE id=?1",params![change.id,new_head,verify_invalidated])?;
+        tx.execute("UPDATE builds SET status=CASE WHEN status='ready_to_merge' AND ? THEN 'active' ELSE status END,updated_at=? WHERE id=?",params![head_changed||verify_invalidated,now,parent.id])?;
         let mut stmt = tx.prepare(
-            "SELECT slug, status FROM builds
-             WHERE target_branch = ?1
-               AND id != ?2
-               AND status != 'aborted'
-             ORDER BY slug ASC",
+            "SELECT CASE WHEN b.change_count=1 THEN b.slug ELSE b.slug||'/'||c.name END,c.landing_state
+             FROM changes c JOIN build_compat b ON b.id=c.build_id WHERE c.target_branch=? AND c.id<>? AND c.repository_id=? AND c.landing_state!='aborted' AND b.status!='aborted' ORDER BY b.slug,c.name")?;
+        let child_rows = stmt.query_map(
+            params![change.branch, change.id, change.repository_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let child_rows = stmt.query_map(params![parent.branch, parent.id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
 
         let mut total_children = 0usize;
         let mut landed_children = 0usize;
@@ -2679,7 +3151,7 @@ impl Board {
 
         let updated_parent = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1",
                 params![parent.id],
                 row_to_build,
             )
@@ -2735,8 +3207,28 @@ impl Board {
         &mut self,
         channels: &std::collections::BTreeMap<String, crate::config::ChannelConfig>,
     ) -> Result<()> {
+        let enabled: Vec<_> = channels
+            .iter()
+            .filter(|(_, c)| c.enabled)
+            .map(|(name, _)| name)
+            .collect();
+        if enabled.is_empty()
+            || self.conn().query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM json_each(?1) e
+             LEFT JOIN channels c ON c.id=e.value WHERE c.kind IS NOT 'custom')",
+                [serde_json::to_string(&enabled)?],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
         let tx = self.write_tx()?;
-        for (name, _) in channels.iter().filter(|(_, c)| c.enabled) {
+        for name in enabled {
+            let conflict=tx.prepare("SELECT 1 FROM builds WHERE slug=?1 AND NOT EXISTS(SELECT 1 FROM channels WHERE id=?1)
+ UNION ALL SELECT 1 FROM leases WHERE resource='attempt:'||?1 AND expires_at>?2")?.exists(params![name,now_rfc3339()])?;
+            if conflict {
+                bail!("custom channel [channels.{name}] conflicts with build alias")
+            }
             tx.execute("INSERT INTO channels (id, kind, created_at) VALUES (?1, 'custom', ?2) ON CONFLICT(id) DO NOTHING", params![name, now_rfc3339()])?;
             let kind: String =
                 tx.query_row("SELECT kind FROM channels WHERE id = ?1", [name], |r| {
@@ -2764,10 +3256,22 @@ impl Board {
     /// Creates the DM channel with `peer` if it does not exist yet and returns its id
     /// (`dm-<peer>`, ADR 025). Idempotent. Fails loudly when the id is already taken by a
     /// non-DM channel or by a DM with a different peer (an id collision such as a role
-    /// `lead-x` versus `lead:x`). Peer validity is the caller's job (`Service::dm_open`).
+    /// `lead-x` versus `lead:x`).
     pub fn ensure_dm_channel(&mut self, peer: &str) -> Result<String> {
-        let id = super::dm_channel_id(peer);
         let tx = self.write_tx()?;
+        let peer = &super::instances::delivery(&tx, peer)?;
+        let peer = peer.as_str();
+        if let Some(dm) = tx
+            .query_row(
+                "SELECT id FROM channels WHERE kind='dm' AND peer_instance_id=?",
+                [peer],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(dm);
+        }
+        let id = super::dm_channel_id(peer);
         tx.execute(
             "INSERT INTO channels (id, kind, peer, created_at) VALUES (?1, 'dm', ?2, ?3)
              ON CONFLICT(id) DO NOTHING",
@@ -2795,7 +3299,7 @@ impl Board {
     pub fn dm_channel_for_peer(&self, peer: &str) -> Result<Option<Channel>> {
         self.conn()
             .query_row(
-                "SELECT * FROM channels WHERE kind = 'dm' AND peer = ?1",
+                "SELECT * FROM channels WHERE kind = 'dm' AND coalesce(peer_instance_id,peer) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![peer],
                 row_to_channel,
             )
@@ -2832,16 +3336,16 @@ impl Board {
     }
 
     pub fn unread_count_for_channel(&self, actor: &str, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT COUNT(*)
                  FROM messages m
                  LEFT JOIN actor_cursors ac
-                     ON ac.actor = ?1 AND ac.channel_id = m.channel_id
+                     ON coalesce(ac.actor_instance_id,ac.actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND ac.channel_id = m.channel_id
                  WHERE m.channel_id = ?2
                    AND m.id > COALESCE(ac.last_read_message_id, 0)
-                   AND m.author != ?1",
+                   AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -2858,7 +3362,7 @@ impl Board {
                          CASE
                              WHEN m.id IS NOT NULL
                                   AND m.id > COALESCE(ac.last_read_message_id, 0)
-                                  AND m.author != ?1
+                                  AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                              THEN 1
                              ELSE 0
                          END
@@ -2870,7 +3374,7 @@ impl Board {
                          CASE
                              WHEN m.id IS NOT NULL
                                   AND m.id > COALESCE(ac.last_read_message_id, 0)
-                                  AND m.author != ?1
+                                  AND coalesce(m.author_instance_id,m.author) != coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                                   AND EXISTS (
                                       SELECT 1
                                       FROM json_each(m.mentions_json) je
@@ -2885,7 +3389,7 @@ impl Board {
                  COALESCE(MAX(m.id), 0) AS latest_message_id
              FROM channels c
              LEFT JOIN actor_cursors ac
-                 ON ac.actor = ?1 AND ac.channel_id = c.id
+                 ON coalesce(ac.actor_instance_id,ac.actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND ac.channel_id = c.id
              LEFT JOIN messages m
                  ON m.channel_id = c.id
              GROUP BY c.id, c.kind
@@ -2907,7 +3411,7 @@ impl Board {
     }
 
     fn set_pinned_summary_opt(&mut self, channel_id: &str, summary: Option<&str>) -> Result<()> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let tx = self.write_tx()?;
         let changed = tx.execute(
             "UPDATE channels SET pinned_summary = ?2 WHERE id = ?1",
@@ -3027,33 +3531,88 @@ impl Board {
         options: PostOptions<'_>,
         now: &str,
     ) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(tx, channel_id)?;
         let channel = Self::get_channel_tx(tx, &cid)?
             .with_context(|| format!("channel not found: #{cid}"))?;
+        let job = super::instances::running_job(tx, author, options.author_turn)?;
+        let owner = super::instances::lookup(tx, author)?;
+        let bound = job
+            .as_ref()
+            .map(|j| j.instance.as_str())
+            .or_else(|| owner.as_ref().map(|i| i.id.as_str()));
+        let author_key = bound.unwrap_or(author);
+        if let Some(turn) = options.author_turn {
+            let live: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id
+                 WHERE t.id=?1 AND t.actor=?2 AND t.ended_at IS NULL
+                 AND t.instance_id=?3 AND i.lifecycle='active')",
+                params![turn, author, bound],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(live, "stale or mismatched managed turn");
+            super::assignments::check_home(tx, author_key)?;
+        }
         // ADR 025 §4: a DM is one-to-one. Only `user` and the peer may post; refuse anyone
         // else before any row is written, so a refused post leaves no message or event.
         // `system` may also post (ADR 027 §3: chat-agent failure and breaker notices); it wakes
         // nobody, because DM routing wakes only on `user`.
         let dm_peer = if channel.kind == "dm" {
+            anyhow::ensure!(channel.archived_at.is_none(), "archived DM is read-only");
             let peer = channel
                 .peer
                 .clone()
                 .with_context(|| format!("DM channel #{cid} has no peer"))?;
-            if author != "user" && author != "system" && author != peer {
+            let peer = super::instances::canonical(tx, &peer)?;
+            if author != "user" && author != "system" && author_key != peer {
                 anyhow::bail!("permission denied: only `user` and `{peer}` may post in #{cid}");
+            }
+            if author == "user" {
+                anyhow::ensure!(!super::assignments::closing(tx, &peer)?, "inactive peer");
             }
             Some(peer)
         } else {
             None
         };
         // ADR 028: a build channel resolves to its build through the stored link, never its name.
-        let build_slug: Option<String> = if channel.kind == "build" {
+        let build_lead: Option<String> = if channel.kind == "build" {
             match channel.build_id.as_deref() {
                 Some(build_id) => tx
-                    .prepare_cached("SELECT slug FROM builds WHERE id = ?1")?
+                    .prepare_cached("SELECT lead_instance_id FROM builds WHERE id = ?1")?
                     .query_row(params![build_id], |r| r.get(0))
                     .optional()?,
                 None => None,
+            }
+        } else {
+            None
+        };
+        let destination: Option<String> = if channel.kind == "repo" {
+            let build = options
+                .build_id
+                .or_else(|| job.as_ref().map(|j| j.build_id.as_str()))
+                .or_else(|| owner.as_ref()?.build_id.as_deref());
+            if let Some(id) = options.recipient {
+                Some(super::instances::canonical(tx, id)?)
+            } else if let Some(root) = thread_id {
+                tx.query_row(
+                    "SELECT destination_instance_id FROM messages WHERE id=? AND channel_id=?
+                     AND (SELECT explicit OR intake IS NOT NULL FROM board_routing)",
+                    params![root, cid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+            } else if let Some(id) = build {
+                tx.query_row(
+                    "SELECT project_lead_instance_id FROM builds WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )?
+            } else if matches!(cid.as_str(), "merges" | "escalations")
+                && owner.as_ref().is_some_and(|i| i.kind == "director")
+            {
+                Some(author_key.to_owned())
+            } else {
+                tx.query_row("SELECT intake FROM board_routing", [], |r| r.get(0))?
             }
         } else {
             None
@@ -3066,14 +3625,30 @@ impl Board {
         let mentions_json = serde_json::to_string(&mentions)?;
         let attachments_json = serde_json::to_string(attachments)?;
 
-        tx.prepare_cached("INSERT INTO messages (channel_id, thread_id, author, body, mentions_json, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?.execute(params![cid, thread_id, author, body, mentions_json, attachments_json, now],
-        )?;
+        let author_turn = options
+            .author_turn
+            .or_else(|| job.as_ref()?.turn.as_deref());
+        tx.prepare_cached(
+            "INSERT INTO messages (channel_id, thread_id, author, body, mentions_json,
+             attachments_json, created_at, author_instance_id, author_turn_id,destination_instance_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,?10)",
+        )?
+        .execute(params![
+            cid,
+            thread_id,
+            author,
+            body,
+            mentions_json,
+            attachments_json,
+            now,
+            bound,
+            author_turn,destination
+        ])?;
         let msg_id = tx.last_insert_rowid();
 
         // Schedule authors never consume an inbox or hold an actor cursor.
         if author != "system" && !author.starts_with("schedule:") {
-            Self::advance_cursor_past_own_messages_tx(tx, author, &cid)?;
+            Self::advance_cursor_past_own_messages_tx(tx, author_key, &cid)?;
         }
 
         // Determine wake targets triggered by this message.
@@ -3085,26 +3660,54 @@ impl Board {
             if author == "user" {
                 wake_targets.push((peer, "user_message".to_string()));
             }
-            Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+            Self::insert_message_wakes_tx(tx, wake_targets, author_key, &cid, msg_id, now)?;
             return Ok(msg_id);
         }
 
         for m in &mentions {
-            if m == "director" && author != "director" {
-                wake_targets.push(("director".to_string(), "mention".to_string()));
-            } else if m == "lead" {
-                if let Some(slug) = build_slug.as_deref() {
-                    let target = format!("lead:{slug}");
-                    if target != author {
-                        wake_targets.push((target, "mention".to_string()));
+            let name = if m == "lead" {
+                let Some(lead) = &build_lead else { continue };
+                lead.clone()
+            } else {
+                m.clone()
+            };
+            if let Some(i) = super::instances::lookup(tx, &name)? {
+                if i.kind == "chat"
+                    || i.kind == "specialist"
+                    || (i.kind == "director"
+                        && i.lifecycle != "active"
+                        && !tx.query_row("SELECT explicit FROM board_routing", [], |r| {
+                            r.get::<_, bool>(0)
+                        })?)
+                {
+                    continue;
+                }
+                if i.lifecycle == "retired" {
+                    if i.kind == "lead" {
+                        continue;
                     }
+                    anyhow::bail!("retired instance {name}");
                 }
-            } else if m.starts_with("lead:") && m != author {
-                wake_targets.push((m.clone(), "mention".to_string()));
-            } else if m != author && options.enabled_custom_reactive_roles.contains(m) {
-                if !wake_targets.iter().any(|(t, _)| t == m) {
-                    wake_targets.push((m.clone(), "mention".to_string()));
+                if i.kind == "reactive" && options.enabled_custom_reactive_roles.contains(&i.role) {
+                    super::instances::delivery(tx, &name)?;
                 }
+                if i.kind != "reactive"
+                    || (i.lifecycle == "active"
+                        && options.enabled_custom_reactive_roles.contains(&i.role))
+                {
+                    wake_targets.push((i.id, "mention".into()));
+                }
+            } else if options.enabled_custom_reactive_roles.contains(m) {
+                anyhow::bail!("no default instance for {m}");
+            } else if let Some((role, _)) = m.split_once(':')
+                && (matches!(role, "lead" | "director")
+                    || options
+                        .enabled_custom_reactive_roles
+                        .iter()
+                        .any(|r| r == role)
+                    || super::instances::lookup(tx, role)?.is_some())
+            {
+                anyhow::bail!("unknown instance {m}");
             } else if let Some(target) = super::external_mention_target(m) {
                 // ADR 019 §1: wake the mentioned external agent (never dispatched; it acks via
                 // `ab wait --ack`). Case-insensitive self check: an `AB_ACTOR` author is verbatim.
@@ -3134,62 +3737,45 @@ impl Board {
                 cid.as_str(),
                 "general" | "intake" | "merges" | "escalations"
             )
-            && author != "director"
-            && !wake_targets.iter().any(|(t, _)| t == "director")
+            && let Some(dest) = destination.as_ref()
+            && author_key != dest
+            && !wake_targets.iter().any(|(t, _)| t == dest)
         {
             let reason = options.director_wake_reason.unwrap_or(default_reason);
-            wake_targets.push(("director".to_string(), reason.to_string()));
+            wake_targets.push((dest.clone(), reason.to_string()));
         }
 
         if channel.kind == "custom"
             && let Some(responder) = options.custom_responder
             && author != responder
+            && !super::assignments::closing(tx, responder)?
             && !wake_targets.iter().any(|(t, _)| t == responder)
         {
             wake_targets.push((responder.to_string(), default_reason.to_string()));
         }
         if options.suppress_director_wake {
-            wake_targets.retain(|(t, _)| t != "director");
+            wake_targets.retain(|(t, _)| {
+                Some(t) != destination.as_ref()
+                    && t != "director"
+                    && options.custom_responder != Some(t)
+            });
         }
 
-        if let Some(slug) = build_slug.as_deref() {
-            let lead_actor = format!("lead:{slug}");
+        if let Some(lead_actor) = build_lead {
             if author != lead_actor && !wake_targets.iter().any(|(t, _)| t == &lead_actor) {
                 wake_targets.push((lead_actor.clone(), default_reason.to_string()));
             }
 
-            let suppress_lead = if options.suppress_lead_wake {
-                true
-            } else if author == "user"
-                || author == "director"
-                || super::is_external_agent_actor(author)
-            {
-                // Human, Director and external agent posts always reach the Lead immediately.
-                false
-            } else if let Some((role, author_slug)) = author.split_once(':')
-                && author_slug == slug
-                && let Some(build_id) = channel.build_id.as_deref()
-            {
-                let running: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM specialist_jobs
-                         WHERE build_id = ?1 AND role = ?2 AND status = 'running'
-                         LIMIT 1",
-                        params![build_id, role],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                running.is_some()
-            } else {
-                false
-            };
-
+            let suppress_lead = options.suppress_lead_wake
+                || job
+                    .as_ref()
+                    .is_some_and(|j| j.build_id == channel.build_id.as_deref().unwrap_or_default());
             if suppress_lead {
                 wake_targets.retain(|(t, _)| t != &lead_actor);
             }
         }
 
-        Self::insert_message_wakes_tx(tx, wake_targets, author, &cid, msg_id, now)?;
+        Self::insert_message_wakes_tx(tx, wake_targets, author_key, &cid, msg_id, now)?;
         Ok(msg_id)
     }
 
@@ -3198,8 +3784,7 @@ impl Board {
     /// Suppresses wakes for finished (`merged` or `aborted`) builds so audit posts or later
     /// comments do not enqueue zombie lead wakes. Note: this covers `post_message` routing only;
     /// an already-running specialist finishing after abort may still call `enqueue_wake`
-    /// (`specialist_done`), which `Supervisor::dispatch_reactive_lead` drains without launching
-    /// a turn.
+    /// (`specialist_done`), recorded as already done for the exact finished Build.
     fn insert_message_wakes_tx(
         tx: &Transaction<'_>,
         wake_targets: Vec<(String, String)>,
@@ -3208,24 +3793,33 @@ impl Board {
         msg_id: i64,
         now: &str,
     ) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
         for (target, reason) in wake_targets {
+            let target = match super::instances::lookup(tx, &target)? {
+                Some(i) if i.kind == "lead" && i.lifecycle == "retired" => continue,
+                Some(i) => {
+                    // A disabled Project Lead still owns its Builds. Dispatch waits
+                    // for reactivation, but the post and its wake must commit together.
+                    anyhow::ensure!(
+                        i.lifecycle == "active"
+                            || (i.kind == "director" && i.lifecycle == "disabled"),
+                        "inactive target {target}"
+                    );
+                    i.id
+                }
+                None if target.contains(':') && !super::is_external_agent_actor(&target) => {
+                    bail!("unknown instance {target}")
+                }
+                None => target,
+            };
+            if target == author || !seen.insert(target.clone()) {
+                continue;
+            }
             let reason = if author.starts_with("schedule:") {
                 "schedule".to_string()
             } else {
                 reason
             };
-            if let Some(slug) = target.strip_prefix("lead:") {
-                let build_status: Option<String> = tx
-                    .query_row(
-                        "SELECT status FROM builds WHERE slug = ?1",
-                        params![slug],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if matches!(build_status.as_deref(), Some("merged" | "aborted")) {
-                    continue;
-                }
-            }
             tx.prepare_cached(
                 "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
                  VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
@@ -3246,6 +3840,47 @@ impl Board {
             .map_err(Into::into)
     }
 
+    /// Read one responder page and count only overflow visible to that instance.
+    /// Legacy checkouts retain the historical raw-page cursor contract.
+    pub fn delivery_page(
+        &self,
+        actor: &str,
+        channel: &str,
+        since: i64,
+        limit: i64,
+    ) -> Result<(Vec<Message>, usize)> {
+        let responder = if super::REPO_CHANNELS.contains(&channel)
+            && self.conn().query_row(
+                "SELECT explicit OR (intake IS NULL AND ?1='intake') FROM board_routing",
+                [channel],
+                |r| r.get::<_, bool>(0),
+            )? {
+            self.instance(actor)?
+        } else {
+            None
+        };
+        let Some(instance) = responder else {
+            let page = self.read_messages(Some(channel), None, Some(since), limit)?;
+            let more = self
+                .count_messages_since(channel, since)?
+                .saturating_sub(page.len());
+            return Ok((page, more));
+        };
+        let mut stmt=self.conn().prepare("SELECT m.*,count(*) OVER() AS total FROM messages m
+          WHERE m.channel_id=?1 AND m.id>?2 AND coalesce(m.author_instance_id,m.author)<>?3
+          AND (m.destination_instance_id=?3 OR EXISTS(SELECT 1 FROM wakes w WHERE w.message_id=m.id AND w.target_instance_id=?3))
+          ORDER BY m.id LIMIT ?4")?;
+        let mut total = 0usize;
+        let page = stmt
+            .query_map(params![channel, since, instance.id, limit], |r| {
+                total = r.get("total")?;
+                row_to_message(r)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = total.saturating_sub(page.len());
+        Ok((page, more))
+    }
+
     /// Reads forward from `since_id` (exclusive; `None` = from the start): the *oldest* `limit`
     /// matching messages, ascending. This is cursor pagination; for a bounded display window
     /// (the newest `limit` messages) use [`Self::read_recent_messages`].
@@ -3258,7 +3893,12 @@ impl Board {
     ) -> Result<Vec<Message>> {
         let mut out = Vec::new();
         let since = since_id.unwrap_or(0);
-        match (channel_id.map(normalize_channel_id), thread_id) {
+        match (
+            channel_id
+                .map(|c| super::coordination::channel_id(self.conn(), c))
+                .transpose()?,
+            thread_id,
+        ) {
             (Some(cid), Some(tid)) => {
                 let mut stmt = self.conn().prepare(
                     "SELECT * FROM messages
@@ -3310,7 +3950,12 @@ impl Board {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        match (channel_id.map(normalize_channel_id), thread_id) {
+        match (
+            channel_id
+                .map(|c| super::coordination::channel_id(self.conn(), c))
+                .transpose()?,
+            thread_id,
+        ) {
             (Some(cid), Some(tid)) => {
                 let mut stmt = self.conn().prepare(
                     "SELECT * FROM messages
@@ -3349,7 +3994,7 @@ impl Board {
 
     /// Counts a channel's messages strictly after `since_id` (the "N more unread" notice).
     pub fn count_messages_since(&self, channel_id: &str, since_id: i64) -> Result<usize> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND id > ?2",
             params![cid, since_id],
@@ -3369,7 +4014,7 @@ impl Board {
         let Some(tid) = thread_id else {
             return self.count_messages_since(channel_id, since_id);
         };
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let n: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND (id = ?2 OR thread_id = ?2) AND id > ?3",
             params![cid, tid, since_id],
@@ -3379,7 +4024,7 @@ impl Board {
     }
 
     pub fn latest_message_id(&self, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?1",
@@ -3398,7 +4043,7 @@ impl Board {
         author: &str,
         since_id: i64,
     ) -> Result<Option<i64>> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         self.conn()
             .query_row(
                 "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND author = ?2 AND id > ?3",
@@ -3409,11 +4054,11 @@ impl Board {
     }
 
     pub fn get_cursor(&self, actor: &str, channel_id: &str) -> Result<i64> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         Ok(self
             .conn()
             .query_row(
-                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                "SELECT last_read_message_id FROM actor_cursors WHERE coalesce(actor_instance_id,actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND channel_id = ?2",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -3430,19 +4075,18 @@ impl Board {
 
     /// Moves `actor`'s read cursor on `channel_id` forward to `last_id`; never backwards, so a
     /// stale snapshot cannot regress a cursor that was advanced concurrently.
-    fn set_cursor_tx(
+    pub(super) fn set_cursor_tx(
         tx: &rusqlite::Transaction<'_>,
         actor: &str,
         channel_id: &str,
         last_id: i64,
     ) -> Result<()> {
-        let cid = normalize_channel_id(channel_id);
-        tx.execute(
-            "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
-            params![actor, cid, last_id],
-        )?;
+        let cid = super::coordination::channel_id(tx, channel_id)?;
+        let id = super::instances::lookup(tx, actor)?.map(|i| i.id);
+        let key = id.as_deref().unwrap_or(actor);
+        tx.execute("INSERT INTO actor_cursors(actor,channel_id,last_read_message_id,actor_instance_id) VALUES(?1,?2,?3,?4)
+ ON CONFLICT(actor_instance_id,channel_id) WHERE actor_instance_id IS NOT NULL DO UPDATE SET last_read_message_id=max(last_read_message_id,excluded.last_read_message_id)
+ ON CONFLICT(actor,channel_id) WHERE actor_instance_id IS NULL DO UPDATE SET last_read_message_id=max(last_read_message_id,excluded.last_read_message_id)",params![key,cid,last_id,id])?;
         Ok(())
     }
 
@@ -3460,9 +4104,29 @@ impl Board {
         }
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        Self::complete_wakes_tx(&tx, wake_ids, &now)?;
+        let owner = super::instances::canonical(&tx, actor)?;
+        for id in wake_ids {
+            anyhow::ensure!(
+                tx.query_row(
+                    "SELECT coalesce(target_instance_id,target)=?1 FROM wakes WHERE id=?2",
+                    params![owner, id],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "wake belongs to another actor"
+            );
+        }
+        // A supervisor may have claimed a wake while the CLI was printing.
+        // Only pending rows are still ours to acknowledge.
+        for id in wake_ids {
+            tx.execute(
+                "UPDATE wakes SET status='done',processed_at=?2 WHERE id=?1 AND status='pending'
+                 AND NOT EXISTS (SELECT 1 FROM assignments WHERE initial_wake=?1 AND completed_at IS NULL)",
+                params![id, now],
+            )?;
+        }
         for (channel_id, last_id) in cursors {
             Self::set_cursor_tx(&tx, actor, channel_id, *last_id)?;
+            Self::advance_cursor_past_own_messages_tx(&tx, actor, channel_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -3476,9 +4140,11 @@ impl Board {
         if actor == "system" {
             return Ok(0);
         }
+        let actor = super::instances::canonical(tx, actor)?;
+        let actor = actor.as_str();
         let cursor: i64 = tx
             .query_row(
-                "SELECT last_read_message_id FROM actor_cursors WHERE actor = ?1 AND channel_id = ?2",
+                "SELECT last_read_message_id FROM actor_cursors WHERE coalesce(actor_instance_id,actor) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) AND channel_id = ?2",
                 params![actor, cid],
                 |r| r.get(0),
             )
@@ -3486,20 +4152,20 @@ impl Board {
             .unwrap_or(0);
 
         let first_other: Option<i64> = tx.query_row(
-            "SELECT MIN(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author != ?3",
+            "SELECT MIN(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND coalesce(author_instance_id,author) != ?3",
             params![cid, cursor, actor],
             |r| r.get(0),
         )?;
 
         let next_id: Option<i64> = if let Some(bound) = first_other {
             tx.query_row(
-                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND id < ?3 AND author = ?4",
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND id < ?3 AND coalesce(author_instance_id,author) = ?4",
                 params![cid, cursor, bound, actor],
                 |r| r.get(0),
             )?
         } else {
             tx.query_row(
-                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND author = ?3",
+                "SELECT MAX(id) FROM messages WHERE channel_id = ?1 AND id > ?2 AND coalesce(author_instance_id,author) = ?3",
                 params![cid, cursor, actor],
                 |r| r.get(0),
             )?
@@ -3507,12 +4173,7 @@ impl Board {
 
         let target_id = next_id.unwrap_or(cursor);
         if target_id > cursor {
-            tx.execute(
-                "INSERT INTO actor_cursors (actor, channel_id, last_read_message_id)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(actor, channel_id) DO UPDATE SET last_read_message_id = MAX(last_read_message_id, excluded.last_read_message_id)",
-                params![actor, cid, target_id],
-            )?;
+            Self::set_cursor_tx(tx, actor, cid, target_id)?;
             Ok(target_id)
         } else {
             Ok(cursor)
@@ -3527,7 +4188,7 @@ impl Board {
         if actor == "system" {
             return Ok(0);
         }
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let tx = self.write_tx()?;
         let advanced = Self::advance_cursor_past_own_messages_tx(&tx, actor, &cid)?;
         tx.commit()?;
@@ -3548,6 +4209,41 @@ impl Board {
         commands: &[CommandResultRecord],
         log_path: &str,
     ) -> Result<VerifyReceipt> {
+        let c = self.single_change(build_id)?;
+        self.record_change_receipt(
+            &c, receipt_id, commit_sha, tree_sha, clean, passed, commands, log_path, None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_change_receipt(
+        &mut self,
+        c: &super::Change,
+        receipt_id: &str,
+        commit_sha: &str,
+        tree_sha: &str,
+        mut clean: bool,
+        passed: bool,
+        commands: &[CommandResultRecord],
+        log_path: &str,
+        stable: Option<bool>,
+    ) -> Result<VerifyReceipt> {
+        let build_id = &c.build_id;
+        let tx = self.write_tx()?;
+        let promote = if let Some(stable) = stable {
+            c.check_live(&tx)?;
+            let path = std::path::Path::new(&c.worktree_path);
+            let current = stable
+                && crate::git::head_sha(path)? == commit_sha
+                && crate::git::head_tree_sha(path)? == tree_sha;
+            clean &= current && crate::git::is_clean(path)?;
+            current
+        } else {
+            anyhow::ensure!(
+                super::require_single_change_tx(&tx, build_id)?.id == c.id,
+                "change ownership changed"
+            );
+            true
+        };
         let commands_json = serde_json::to_string(commands)?;
         let now = now_rfc3339();
         let verify_status = if !clean {
@@ -3558,27 +4254,15 @@ impl Board {
             "failed"
         };
 
-        let tx = self.write_tx()?;
+        tx.execute("INSERT INTO verify_receipts(id,build_id,change_id,repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![receipt_id,build_id,c.id,c.repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,now])?;
+        super::evidence::seal(&tx, "receipt", receipt_id, None)?;
+        if promote {
+            tx.execute("UPDATE changes SET head_sha=?2,verify_receipt_id=?3,verify_sha=?2,verify_status=?4 WHERE id=?1 AND verify_receipt_id IS ?5",params![c.id,commit_sha,receipt_id,verify_status,c.verify_receipt_id])?;
+        }
         tx.execute(
-            "INSERT INTO verify_receipts (id, build_id, commit_sha, tree_sha, clean, passed, commands_json, log_path, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                receipt_id,
-                build_id,
-                commit_sha,
-                tree_sha,
-                if clean { 1 } else { 0 },
-                if passed { 1 } else { 0 },
-                commands_json,
-                log_path,
-                now
-            ],
-        )?;
-        tx.execute(
-            "UPDATE builds
-             SET head_sha = ?2, verify_receipt_id = ?3, verify_sha = ?2, verify_status = ?4, updated_at = ?5
-             WHERE id = ?1",
-            params![build_id, commit_sha, receipt_id, verify_status, now],
+            "UPDATE builds SET updated_at=? WHERE id=?",
+            params![now, build_id],
         )?;
         tx.commit()?;
         self.get_receipt(receipt_id)?
@@ -3586,14 +4270,16 @@ impl Board {
     }
 
     pub fn get_verify_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM verify_receipts WHERE id = ?1",
-                params![id],
-                row_to_receipt,
-            )
-            .optional()
-            .map_err(Into::into)
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT * FROM verify_receipts WHERE id=?")?;
+        let mut rows = stmt.query([id])?;
+        rows.next()?
+            .map(|r| {
+                super::evidence::check(self.conn(), "receipt", id)?;
+                Ok(row_to_receipt(r)?)
+            })
+            .transpose()
     }
 
     pub fn get_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
@@ -3611,7 +4297,9 @@ impl Board {
         let rows = stmt.query_map(params![build_id, limit], row_to_receipt)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let receipt = r?;
+            super::evidence::check(self.conn(), "receipt", &receipt.id)?;
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -3622,16 +4310,29 @@ impl Board {
         commit_sha: &str,
         tree_sha: &str,
     ) -> Result<Option<VerifyReceipt>> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM verify_receipts
-                 WHERE build_id = ?1 AND commit_sha = ?2 AND tree_sha = ?3 AND clean = 1 AND passed = 1
-                 ORDER BY created_at DESC LIMIT 1",
-                params![build_id, commit_sha, tree_sha],
-                row_to_receipt,
-            )
-            .optional()
-            .map_err(Into::into)
+        self.latest_clean_passing_for(&self.single_change(build_id)?, commit_sha, tree_sha)
+    }
+    pub fn latest_clean_passing_for(
+        &self,
+        c: &super::Change,
+        commit_sha: &str,
+        tree_sha: &str,
+    ) -> Result<Option<VerifyReceipt>> {
+        let mut stmt=self.conn().prepare("SELECT * FROM verify_receipts WHERE build_id=? AND change_id=? AND repository_id=? AND commit_sha=? AND tree_sha=? AND clean=1 AND passed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1")?;
+        let mut rows = stmt.query(params![
+            c.build_id,
+            c.id,
+            c.repository_id,
+            commit_sha,
+            tree_sha
+        ])?;
+        rows.next()?
+            .map(|row| {
+                let receipt = row_to_receipt(row)?;
+                super::evidence::check(self.conn(), "receipt", &receipt.id)?;
+                Ok(receipt)
+            })
+            .transpose()
     }
 
     // --- Wakes & Timers ---
@@ -3643,13 +4344,34 @@ impl Board {
         channel_id: Option<&str>,
         message_id: Option<i64>,
     ) -> Result<Wake> {
-        let cid = channel_id.map(normalize_channel_id);
+        let cid = channel_id
+            .map(|c| super::coordination::channel_id(self.conn(), c))
+            .transpose()?;
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let late = reason == "specialist_done"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM builds b JOIN channels c ON b.id=c.build_id
+             WHERE b.lead_instance_id=?1 AND c.id=?2 AND b.status IN ('merged','aborted'))",
+                params![target, cid],
+                |r| r.get::<_, bool>(0),
+            )?;
+        let target = if late {
+            target.into()
+        } else {
+            super::instances::delivery(&tx, target)?
+        };
         tx.execute(
             "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![target, reason, cid, message_id, now],
+             VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
+            params![
+                target,
+                reason,
+                cid,
+                message_id,
+                now,
+                if late { "done" } else { "pending" }
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -3666,7 +4388,7 @@ impl Board {
         let mut out = Vec::new();
         if let Some(t) = target {
             let mut stmt = self.conn().prepare(
-                "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+                "SELECT * FROM wakes WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![t], row_to_wake)?;
             for r in rows {
@@ -3686,7 +4408,7 @@ impl Board {
 
     pub fn list_active_wakes(&self, target: &str) -> Result<Vec<Wake>> {
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM wakes WHERE status IN ('pending', 'running') AND target = ?1 ORDER BY id ASC",
+            "SELECT * FROM wakes WHERE status IN ('pending', 'running') AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![target], row_to_wake)?;
         let mut out = Vec::new();
@@ -3699,7 +4421,7 @@ impl Board {
     pub fn claim_wakes_for_target(&mut self, target: &str) -> Result<Vec<Wake>> {
         let tx = self.write_tx()?;
         let mut stmt = tx.prepare(
-            "SELECT * FROM wakes WHERE status = 'pending' AND target = ?1 ORDER BY id ASC",
+            "SELECT * FROM wakes WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1) ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![target], row_to_wake)?;
         let mut claimed = Vec::new();
@@ -3709,7 +4431,7 @@ impl Board {
         drop(stmt);
         if !claimed.is_empty() {
             tx.execute(
-                "UPDATE wakes SET status = 'running' WHERE status = 'pending' AND target = ?1",
+                "UPDATE wakes SET status = 'running' WHERE status = 'pending' AND coalesce(target_instance_id,target) = coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)",
                 params![target],
             )?;
         }
@@ -3751,10 +4473,11 @@ impl Board {
             msg_ids.insert(mid);
         }
 
+        let identity = super::instances::canonical(self.conn(), actor)?;
         let mut out = Vec::new();
         for mid in msg_ids {
             if let Some(msg) = self.get_message(mid)?
-                && msg.author != actor
+                && !msg.authored_by(&identity)
                 && !covered.contains(&normalize_channel_id(&msg.channel_id))
             {
                 out.push(msg);
@@ -3770,12 +4493,13 @@ impl Board {
         note: &str,
         delay_seconds: i64,
     ) -> Result<Timer> {
-        let cid = normalize_channel_id(channel_id);
+        let cid = super::coordination::channel_id(self.conn(), channel_id)?;
         let now = Utc::now();
         let fire_at = (now + ChronoDuration::seconds(delay_seconds)).to_rfc3339();
         let created_at = now.to_rfc3339();
         let tx = self.write_tx()?;
-        let id = Self::set_timer_tx(&tx, target, &cid, note, &fire_at, &created_at)?;
+        let target = super::instances::delivery(&tx, target)?;
+        let id = Self::set_timer_tx(&tx, &target, &cid, note, &fire_at, &created_at)?;
         tx.commit()?;
         self.conn()
             .query_row(
@@ -3826,17 +4550,21 @@ impl Board {
         target: Option<&str>,
     ) -> Result<Vec<TimerEntry>> {
         let now = now_rfc3339();
-        let holder = Self::active_fallback_hold_holder(self.conn(), &now)?;
-        let hold_timer_id = holder.as_deref().and_then(|h| h.strip_prefix("timer:"));
+        let mut holds=self.conn().prepare("SELECT 1 FROM leases WHERE resource LIKE '%:fallback-hold' AND expires_at>? AND holder='timer:'||?")?;
         let mut stmt = self.conn().prepare(
-            "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR target = ?2)
+            "SELECT * FROM timers WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR coalesce(target_instance_id,target)=coalesce((SELECT instance_id FROM instance_names WHERE name=?2),?2))
              ORDER BY fire_at ASC, created_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![status, target], row_to_timer)?;
         let mut out = Vec::new();
         for r in rows {
             let timer = r?;
-            let kind = timer_kind(&timer, hold_timer_id);
+            let cooldown = timer.note == super::failover::DIRECTOR_COOLDOWN_TIMER_NOTE
+                && self
+                    .instance(&timer.target)?
+                    .is_some_and(|i| i.kind == "director");
+            let active = holds.exists(params![now, timer.id])?;
+            let kind = timer_kind(&timer, (active || cooldown).then_some(timer.id.as_str()));
             out.push(TimerEntry { timer, kind });
         }
         Ok(out)
@@ -3848,8 +4576,7 @@ impl Board {
     pub fn cancel_timer_checked(&mut self, id: &str) -> Result<TimerCancel> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
-        let holder = Self::active_fallback_hold_holder(&tx, &now)?;
-        if holder.as_deref().and_then(|h| h.strip_prefix("timer:")) == Some(id) {
+        if tx.prepare("SELECT 1 FROM leases WHERE resource LIKE '%:fallback-hold' AND expires_at>? AND holder='timer:'||?")?.exists(params![now,id])?{
             return Ok(TimerCancel::FallbackHold);
         }
         let changed = tx.execute(
@@ -3868,7 +4595,7 @@ impl Board {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         let mut stmt = tx.prepare(
-            "SELECT * FROM timers WHERE status = 'pending' AND fire_at <= ?1 ORDER BY fire_at ASC",
+            "SELECT * FROM timers WHERE status = 'pending' AND fire_at <= ?1 AND NOT EXISTS (SELECT 1 FROM instances WHERE id=target_instance_id AND lifecycle='retired') ORDER BY fire_at ASC",
         )?;
         let rows = stmt.query_map(params![now], row_to_timer)?;
         let mut due = Vec::new();
@@ -3890,9 +4617,8 @@ impl Board {
             )?;
             let msg_id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-                 VALUES (?1, 'timer', ?2, ?3, 'pending', ?4)",
-                params![t.target, t.channel_id, msg_id, now],
+                "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at,target_instance_id) SELECT ?1,'timer',?2,?3,'pending',?4,target_instance_id FROM timers WHERE id=?5",
+                params![t.target, t.channel_id, msg_id, now,t.id],
             )?;
         }
         tx.commit()?;
@@ -4297,39 +5023,34 @@ impl Board {
         )?;
 
         let mut builds_h = Fnv1a128::new();
-        {
-            let mut stmt = self.conn().prepare(
-                "SELECT id, slug, ticket_id, target_branch, branch, worktree_path,
-                        status, stage, summary, head_sha, verify_receipt_id, verify_sha,
-                        verify_status, blocked_reason, turns_used, turns_budget,
-                        merge_approved_by, merge_approved_sha, merge_approved_at,
-                        created_at, updated_at
-                 FROM builds
-                 ORDER BY id ASC",
-            )?;
+        for sql in [
+            "SELECT * FROM builds ORDER BY id",
+            "SELECT * FROM changes ORDER BY id",
+            "SELECT * FROM instances ORDER BY rowid",
+            "SELECT * FROM instance_names ORDER BY rowid",
+            "SELECT * FROM instance_home_pins ORDER BY rowid",
+            "SELECT * FROM assignments ORDER BY rowid",
+            "SELECT * FROM build_terminals ORDER BY rowid",
+            "SELECT * FROM terminal_cleanup ORDER BY rowid",
+            "SELECT * FROM role_circuit_breakers ORDER BY rowid",
+            "SELECT * FROM verify_receipts ORDER BY rowid",
+            "SELECT kind,subject,version,tree_sha,hex(tag) FROM evidence ORDER BY rowid",
+            "SELECT id,instance_id,change_id,status,result_summary FROM specialist_jobs ORDER BY rowid",
+            "SELECT id,instance_id,reconcile_hold,outcome FROM turn_runs ORDER BY rowid",
+            "SELECT * FROM build_finalizations ORDER BY rowid",
+        ] {
+            let mut stmt = self.conn().prepare(sql)?;
+            let columns = stmt.column_count();
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                builds_h.hash_str(&row.get::<_, String>(0)?);
-                builds_h.hash_str(&row.get::<_, String>(1)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(2)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(3)?);
-                builds_h.hash_str(&row.get::<_, String>(4)?);
-                builds_h.hash_str(&row.get::<_, String>(5)?);
-                builds_h.hash_str(&row.get::<_, String>(6)?);
-                builds_h.hash_str(&row.get::<_, String>(7)?);
-                builds_h.hash_str(&row.get::<_, String>(8)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(9)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(10)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(11)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(12)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(13)?.as_deref());
-                builds_h.hash_i64(row.get(14)?);
-                builds_h.hash_i64(row.get(15)?);
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(16)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(17)?.as_deref());
-                builds_h.hash_opt_str(row.get::<_, Option<String>>(18)?.as_deref());
-                builds_h.hash_str(&row.get::<_, String>(19)?);
-                builds_h.hash_str(&row.get::<_, String>(20)?);
+                for i in 0..columns {
+                    use rusqlite::types::ValueRef;
+                    match row.get_ref(i)? {
+                        ValueRef::Integer(n) => builds_h.hash_i64(n),
+                        ValueRef::Null => builds_h.hash_opt_str(None),
+                        v => builds_h.hash_opt_str(Some(v.as_str()?)),
+                    }
+                }
             }
         }
 
@@ -4340,7 +5061,7 @@ impl Board {
                         labels_json, priority, assignees_json, blocked_by_json,
                         blockers_resolved, unresolved_blockers_json,
                         kind, parent_id, external_url, source,
-                        created_at, updated_at
+                        created_at, updated_at,source_id,canonical_id
                  FROM tickets
                  ORDER BY id ASC",
             )?;
@@ -4363,6 +5084,9 @@ impl Board {
                 tickets_h.hash_str(&row.get::<_, String>(14)?);
                 tickets_h.hash_str(&row.get::<_, String>(15)?);
                 tickets_h.hash_str(&row.get::<_, String>(16)?);
+                for col in [17, 18] {
+                    tickets_h.hash_opt_str(row.get::<_, Option<String>>(col)?.as_deref());
+                }
             }
         }
 
@@ -4495,7 +5219,7 @@ impl Board {
             let mut stmt = self.conn().prepare(
                 "SELECT channel_id, last_read_message_id
                  FROM actor_cursors
-                 WHERE actor = ?1
+                 WHERE coalesce(actor_instance_id,actor)=coalesce((SELECT instance_id FROM instance_names WHERE name=?1),?1)
                  ORDER BY channel_id ASC",
             )?;
             let mut rows = stmt.query(params![actor])?;
@@ -5999,6 +6723,7 @@ Unquoted prose @lead:recovered\r\n";
             status: "running".to_string(),
             created_at: now_rfc3339(),
             processed_at: None,
+            specialist_job_id: None,
             claimed_by_turn_id: None,
         };
 
@@ -6383,7 +7108,7 @@ Unquoted prose @lead:recovered\r\n";
         board
             .conn()
             .execute(
-                "UPDATE builds SET head_sha = 'sha2', updated_at = ?1 WHERE id = ?2",
+                "UPDATE changes SET head_sha = 'sha2' WHERE build_id = (SELECT id FROM builds WHERE updated_at=?1 AND id=?2)",
                 params![fixed_ts, build.id],
             )
             .unwrap();
@@ -6394,7 +7119,7 @@ Unquoted prose @lead:recovered\r\n";
         board
             .conn()
             .execute(
-                "UPDATE builds SET merge_approved_by = 'director', updated_at = ?1 WHERE id = ?2",
+                "UPDATE changes SET merge_approved_by = 'director' WHERE build_id = (SELECT id FROM builds WHERE updated_at=?1 AND id=?2)",
                 params![fixed_ts, build.id],
             )
             .unwrap();
@@ -6555,7 +7280,7 @@ Unquoted prose @lead:recovered\r\n";
             .record_integration_child_merged(&parent.id, "sha_p0")
             .unwrap();
         assert!(!noop_update.verify_invalidated);
-        assert_eq!(noop_update.parent.verify_status, "passed");
+        assert_eq!(noop_update.parent.verify_status.as_deref(), Some("passed"));
         assert_eq!(noop_update.parent.status, "ready_to_merge");
 
         // Mark child-a merged and advance parent HEAD -> invalidates passed receipt, resets ready_to_merge -> active,
@@ -6569,7 +7294,7 @@ Unquoted prose @lead:recovered\r\n";
         assert!(landing1.verify_invalidated);
         assert_eq!(landing1.previous_verify_status, "passed");
         assert_eq!(landing1.parent.head_sha.as_deref(), Some("sha_p1"));
-        assert_eq!(landing1.parent.verify_status, "none");
+        assert_eq!(landing1.parent.verify_status.as_deref(), Some("none"));
         assert_eq!(landing1.parent.verify_sha, None);
         assert_eq!(landing1.parent.verify_receipt_id, None);
         assert_eq!(landing1.parent.status, "active");
@@ -6598,7 +7323,7 @@ Unquoted prose @lead:recovered\r\n";
             .unwrap();
         assert!(landing2.verify_invalidated);
         assert_eq!(landing2.previous_verify_status, "failed");
-        assert_eq!(landing2.parent.verify_status, "none");
+        assert_eq!(landing2.parent.verify_status.as_deref(), Some("none"));
         assert_eq!(landing2.parent.verify_sha, None);
         assert_eq!(landing2.landed_children, 2);
         assert_eq!(landing2.total_children, 2);
@@ -6811,7 +7536,8 @@ Unquoted prose @lead:recovered\r\n";
         let db = dir.path().join("board.db");
         seed_legacy_pre_t23_db(&db);
 
-        let mut board = Board::open_and_init(&db).expect("migrate legacy db");
+        let mut board = Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()])
+            .expect("migrate legacy db");
 
         // PRAGMA foreign_keys must be restored to ON after migration.
         let fk_on: i64 = board
@@ -6864,7 +7590,8 @@ Unquoted prose @lead:recovered\r\n";
 
         // Repeated opens are idempotent.
         drop(board);
-        let board2 = Board::open_and_init(&db).expect("idempotent reopen");
+        let board2 = Board::open_with_checkouts(&db, false, &[crate::board::changes::fixture()])
+            .expect("idempotent reopen");
         assert_eq!(board2.list_tickets(None).unwrap().len(), 3);
     }
 
@@ -6875,8 +7602,12 @@ Unquoted prose @lead:recovered\r\n";
         let legacy_db = dir.path().join("legacy.db");
         seed_legacy_pre_t23_db(&legacy_db);
 
-        let fresh = Board::open_and_init(&fresh_db).unwrap();
-        let migrated = Board::open_and_init(&legacy_db).unwrap();
+        let fresh =
+            Board::open_with_checkouts(&fresh_db, false, &[crate::board::changes::fixture()])
+                .unwrap();
+        let migrated =
+            Board::open_with_checkouts(&legacy_db, false, &[crate::board::changes::fixture()])
+                .unwrap();
 
         let table_info = |b: &Board| -> Vec<(String, String, i64, Option<String>, i64)> {
             let mut stmt = b.conn().prepare("PRAGMA table_info(tickets)").unwrap();
@@ -6975,7 +7706,12 @@ Unquoted prose @lead:recovered\r\n";
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 b.wait();
-                let board = Board::open_and_init(&db_path).expect("concurrent open_and_init");
+                let board = Board::open_with_checkouts(
+                    &db_path,
+                    false,
+                    &[crate::board::changes::fixture()],
+                )
+                .expect("concurrent open_and_init");
                 assert_eq!(board.list_tickets(None).unwrap().len(), 2);
                 assert!(board.get_build_by_slug("legacy-build").unwrap().is_some());
             }));
@@ -7447,6 +8183,43 @@ Unquoted prose @lead:recovered\r\n";
             created_at: "2026-12-01T00:00:00Z".to_string(),
             updated_at: updated_at.to_string(),
         }
+    }
+
+    #[test]
+    fn snapshot_removal_and_stale_events_are_scoped_to_the_tracker() -> Result<()> {
+        let dir = TempDir::new()?;
+        let mut b = Board::open_and_init(&dir.path().join("board.db"))?;
+        let cfg = |name: &str| TicketsConfig {
+            source: "github".into(),
+            github: crate::config::GitHubTicketsConfig {
+                repo: Some(format!("org/{name}")),
+                ..Default::default()
+            },
+            project_lead: Some("director".into()),
+            ..Default::default()
+        };
+        let shop = cfg("shop");
+        let docs = cfg("docs");
+        let ticket = sample_mirrored_ticket("#25", "ready", "2026-12-02T00:00:00Z");
+        for c in [&shop, &docs] {
+            b.bind_tracker(c, true)?;
+            let first = b.reconcile_mirrored_snapshot(std::slice::from_ref(&ticket), &[], c)?;
+            assert_eq!(first.announced_ids.len(), 1);
+            let again = b.apply_mirrored_ticket_upsert(&ticket, c, "system")?;
+            assert!(!again.intake_announced);
+            let stale = sample_mirrored_ticket("#25", "closed", "2026-12-01T00:00:00Z");
+            assert!(
+                b.apply_mirrored_ticket_upsert(&stale, c, "system")?
+                    .skipped_stale
+            );
+        }
+        assert_eq!(b.reconcile_mirrored_snapshot(&[], &[], &docs)?.pruned, 1);
+        assert!(b.list_tickets(None)?.is_empty());
+        b.bind_tracker(&shop, true)?;
+        assert_eq!(b.list_tickets(Some("ready"))?.len(), 1);
+        b.apply_mirrored_ticket_removed("#25")?;
+        assert!(b.list_tickets(None)?.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -8342,6 +9115,10 @@ mod dm_channel_tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+        board
+            .create_build("t-1-x", None, "main", "ab/t-1-x", "/tmp/x", None, 10)
+            .unwrap();
+        board.seed_reactive("lead-t-1-x");
         let id = board.ensure_dm_channel("lead:t-1-x").unwrap();
         assert_eq!(id, "dm-lead-t-1-x");
         let ch = board.get_channel(&id).unwrap().unwrap();
@@ -8388,6 +9165,7 @@ mod dm_channel_tests {
             .create_build("x", None, "main", "ab/x", "/tmp/x", None, 10)
             .unwrap();
         board.ensure_dm_channel("director").unwrap();
+        board.seed_reactive("feedback");
         board.ensure_dm_channel("feedback").unwrap();
         clear_wakes(&mut board);
 
@@ -8437,6 +9215,7 @@ mod dm_channel_tests {
     #[test]
     fn only_user_and_the_peer_may_post_and_refusals_write_nothing() {
         let (_dir, mut board) = temp_board();
+        board.seed_reactive("feedback");
         board.ensure_dm_channel("feedback").unwrap();
         let before = board.change_snapshot("user").unwrap();
         let events_before: i64 = board
@@ -8808,7 +9587,8 @@ mod build_channel_tests {
             let (_dir, mut board) = temp_board();
             let build = new_build(&mut board, "tick");
             let ch = channel_in_form(&mut board, &build, legacy);
-            board.set_timer("tester:tick", &ch, "check", 60).unwrap();
+            // An existing legacy specialist timer must drain even though new delivery is job-only.
+            board.conn().execute("INSERT INTO timers VALUES('legacy','tester:tick',?,'check','2099','pending','a',NULL)",[&ch]).unwrap();
             board.set_timer("director", "general", "other", 60).unwrap();
             let tx = board.write_tx().unwrap();
             let drained =
@@ -9098,7 +9878,7 @@ mod channel_turn_tests {
         wake(&mut board, "director", Some("intake"), "pending", None);
         wake(&mut board, "director", Some("merges"), "running", None);
         wake(&mut board, "director", Some("escalations"), "done", None);
-        wake(&mut board, "lead:x", Some("general"), "pending", None);
+        wake(&mut board, "lead:alpha", Some("general"), "pending", None);
         wake(&mut board, "external:bot", Some("general"), "pending", None);
         wake(&mut board, "external", Some("general"), "pending", None);
         wake(&mut board, "director", Some("alpha"), "pending", None);

@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::board::restart::LiveRestartRows;
 use crate::board::{
@@ -66,6 +66,7 @@ pub enum ChannelReplyState {
 
 #[derive(Debug, Clone)]
 pub struct TuiDataSnapshot {
+    pub inspection: super::inspect::Rows,
     pub builds: Vec<Build>,
     /// Chronologically ascending `turn_runs` keyed by `build.id`, driving the Gantt chart.
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
@@ -77,16 +78,20 @@ pub struct TuiDataSnapshot {
     /// Non-build channels with a pending non-Lead wake (`QUEUED` on the Agents pane).
     pub queued_channels: BTreeSet<String>,
     pub tickets: Vec<Ticket>,
+    pub ticket_links: BTreeMap<String, Option<String>>,
     pub channels: Vec<TuiChannelSummary>,
     pub active_turn_runs: Vec<TurnRun>,
     /// Enabled reactive custom roles `(name, description)` the user can DM (ADR 025 §2).
+    pub project_leads: Vec<crate::service::ProjectLeadStatus>,
+    pub explicit_roster: bool,
     pub dm_reactive_roles: Vec<(String, String)>,
     /// Chat harnesses the user can start a chat agent on (ADR 027 §2).
     pub dm_harnesses: Vec<DmHarness>,
     /// Every chat agent `peer -> (runner, model)`, archived or not (ADR 027).
     pub chat_agents: BTreeMap<String, (String, Option<String>)>,
 
-    /// When the Director last posted or worked, for `#general`'s `Pinned · HH:MM` header.
+    pub intake: Option<ReplyResponder>,
+    /// Last intake activity for the Pinned header in general.
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -151,6 +156,8 @@ pub enum TuiPollUpdate {
 ///
 /// Read operations never advance `user` read cursors or acknowledge wakes.
 pub struct TuiDataLoader {
+    pub(super) profile: Option<super::Profile>,
+    pub(super) read_only: bool,
     repo_root: PathBuf,
     db_path: PathBuf,
     channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
@@ -186,6 +193,8 @@ impl TuiDataLoader {
     pub fn new(repo_root: PathBuf) -> Self {
         let db_path = board_db_path(&repo_root);
         Self {
+            profile: None,
+            read_only: false,
             repo_root,
             db_path,
             channel_config: Default::default(),
@@ -295,6 +304,14 @@ impl TuiDataLoader {
         if trimmed.is_empty() && pending.is_empty() {
             bail!("message cannot be empty");
         }
+        if let Some(ctx) = &self.profile {
+            let _gate = ctx.writer()?;
+            let mut board = ctx.open_existing()?;
+            let (atts, written) = attachments::persist_in(&ctx.identity.state, pending, true)?;
+            return board
+                .profile_post(ctx.current(), channel_id, None, "user", trimmed, &atts)
+                .inspect_err(|_| attachments::remove_written(&written));
+        }
         let svc = Service::for_repo(self.repo_root.clone(), "user".to_string(), None)?;
         let (atts, written) = attachments::persist_attachments(&self.repo_root, pending)?;
         match svc.msg_post(channel_id, trimmed, None, &atts) {
@@ -331,14 +348,48 @@ impl TuiDataLoader {
     }
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
-        let config = crate::config::Config::load(&self.repo_root)?;
-        let mut board = Board::open_and_init(&self.db_path)?;
-        board.ensure_custom_channels(&config.channels)?;
+        let (board, config) = if let Some(ctx) = &self.profile {
+            self.db_path = ctx.identity.db();
+            (
+                ctx.open_existing()?,
+                Service::for_profile_spawn(ctx, "user".into()).config,
+            )
+        } else {
+            let config = crate::board::director_migration::load(&self.repo_root)?;
+            if !self.read_only {
+                let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
+                let mut board =
+                    Board::open_for_root(&self.db_path, config.explicit_seed(), &self.repo_root)?;
+                board.sync_instances(&config, &self.repo_root)?;
+                board.ensure_custom_channels(&config.channels)?;
+            }
+            anyhow::ensure!(self.db_path.exists(), "missing Board");
+            (Board::open(&self.db_path)?, config)
+        };
+        let inspection = super::inspect::Rows::load(&board, self.profile.is_some())?;
         self.channel_config = active_channel_config(&config);
-        self.dm_reactive_roles = dm_reactive_roles(&config);
-        self.dm_harnesses = dm_harnesses(&config, &self.harness_probe);
-        drop(board);
-        let board = Board::open(&self.db_path)?;
+        if let Some(ctx) = &self.profile {
+            self.dm_reactive_roles = inspection
+                .agents
+                .iter()
+                .filter(|a| {
+                    matches!(a["kind"].as_str(), Some("director" | "reactive"))
+                        && board
+                            .profile_target(ctx.current(), a["address"].as_str().unwrap())
+                            .is_ok()
+                })
+                .map(|a| {
+                    (
+                        a["address"].as_str().unwrap().into(),
+                        a["home"].as_str().unwrap().into(),
+                    )
+                })
+                .collect();
+            self.dm_harnesses.clear();
+        } else {
+            self.dm_reactive_roles = dm_reactive_roles(&config);
+            self.dm_harnesses = dm_harnesses(&config, &self.harness_probe);
+        }
         let snapshot_token = board.change_snapshot("user")?;
 
         let all_builds = board.list_builds(true)?;
@@ -359,10 +410,15 @@ impl TuiDataLoader {
         let recent_turns = board.list_turn_runs(None, MAX_GANTT_TURN_RUNS)?;
         // Channel rows share the Gantt's turn horizon: the oldest of the recent turns.
         let channel_turns_since = recent_turns.last().map(|t| t.started_at.clone());
+        let intake = board.intake_instance()?.map(|i| ReplyResponder {
+            actor: i.id,
+            label: i.address,
+        });
+        let intake_id = intake.as_ref().map(|r| r.actor.as_str());
         let mut latest_director_turn_at: Option<String> = None;
         let mut build_turn_runs: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
         for turn in recent_turns.into_iter().rev() {
-            if turn.actor == "director" {
+            if Some(turn.actor.as_str()) == intake_id {
                 let ts = turn.ended_at.as_ref().unwrap_or(&turn.started_at);
                 if latest_director_turn_at
                     .as_deref()
@@ -380,8 +436,32 @@ impl TuiDataLoader {
         }
 
         let tickets = board.list_tickets(None)?;
+        let mut ticket_links = BTreeMap::new();
+        let mut stmt = board
+            .conn()
+            .prepare("SELECT id,source_id,canonical_id FROM tickets WHERE source_id IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            use crate::tickets::identity::{SourceId, TicketKey};
+            let key = TicketKey(SourceId(row.get(1)?), row.get(2)?);
+            let id: String = row.get(0)?;
+            ticket_links.insert(key.link(), Some(id.clone()));
+            ticket_links
+                .entry(key.1)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(id));
+        }
 
         let mut raw_channels = board.list_channels()?;
+        // Resolve immutable peer bindings before projecting the UI. Keep the
+        // historical peer and channel ID intact in the Board.
+        let mut peers=board.conn().prepare("SELECT i.address FROM channels c JOIN instances i ON i.id=c.peer_instance_id WHERE c.id=?")?;
+        for ch in raw_channels.iter_mut().filter(|c| c.kind == "dm") {
+            use rusqlite::OptionalExtension;
+            if let Some(address) = peers.query_row([&ch.id], |r| r.get(0)).optional()? {
+                ch.peer = Some(address)
+            }
+        }
         raw_channels.retain(|c| {
             c.kind != "custom" || self.channel_config.get(&c.id).is_some_and(|c| c.enabled)
         });
@@ -405,6 +485,7 @@ impl TuiDataLoader {
 
         let channel_turns = match channel_turns_since.as_deref() {
             Some(since) => attribute_channel_turns(
+                intake_id,
                 board.list_channel_turns(since, MAX_GANTT_TURN_RUNS)?,
                 &channels,
                 &self.channel_config,
@@ -437,10 +518,13 @@ impl TuiDataLoader {
             supervisor_runtime,
             restart_request,
         } = restart_rows.clone();
-        let director_fallback_hold = board
-            .director_fallback_hold()?
-            .as_ref()
-            .map(DirectorFallbackHold::from_lease);
+        let director_fallback_hold = if config.roster.is_some() {
+            None
+        } else {
+            board.director_fallback_hold()?
+        }
+        .as_ref()
+        .map(DirectorFallbackHold::from_lease);
 
         let mut queued_build_ids: HashSet<String> = HashSet::new();
         for job in board.list_specialist_jobs(None, Some("queued"))? {
@@ -459,11 +543,10 @@ impl TuiDataLoader {
             }
         }
 
-        let director_wakes = board.list_active_wakes("director")?;
-        // Board-backed lookup so the derivation stays correct beyond the display window.
-        let latest_director_msg_id =
-            board.latest_message_id_by_author_since("general", "director", 0)?;
-        // Board-backed too: the Director's last post may be older than the display window.
+        let latest_director_msg_id = match intake_id {
+            Some(id) => board.latest_message_id_by_author_since("general", id, 0)?,
+            None => None,
+        };
         let latest_director_msg_at = latest_director_msg_id
             .map(|id| board.get_message(id))
             .transpose()?
@@ -499,33 +582,33 @@ impl TuiDataLoader {
                             },
                             _ => None,
                         };
-                        loaded_channel_reply_state = if ch.id == "general" {
-                            compute_channel_reply_state(
-                                "general",
-                                "director",
-                                &director_wakes,
-                                &active_turn_runs,
-                                latest_director_msg_id,
-                            )
-                        } else if let Some(r) = reply_responder_for_channel(
+                        loaded_channel_reply_state = if let Some(r) = reply_responder_for_channel(
+                            intake.as_ref(),
                             &ch.id,
                             ch.peer.as_deref(),
                             resolved_build.as_ref().map(|b| b.slug.as_str()),
                             &self.channel_config,
                         ) {
-                            let owned_wakes;
-                            let wakes = if r.actor == "director" {
-                                &director_wakes
+                            let actor_id = resolved_build
+                                .as_ref()
+                                .and_then(|b| inspection.build(&b.id))
+                                .and_then(|v| v["lead_instance_id"].as_str())
+                                .map(str::to_owned)
+                                .unwrap_or(crate::board::instances::canonical(
+                                    board.conn(),
+                                    &r.actor,
+                                )?);
+                            let actor = actor_id.as_str();
+                            let wakes = board.list_active_wakes(actor)?;
+                            let latest = if ch.id == "general" {
+                                latest_director_msg_id
                             } else {
-                                owned_wakes = board.list_active_wakes(&r.actor)?;
-                                &owned_wakes
+                                board.latest_message_id_by_author_since(&ch.id, actor, 0)?
                             };
-                            let latest =
-                                board.latest_message_id_by_author_since(&ch.id, &r.actor, 0)?;
                             compute_channel_reply_state(
                                 &ch.id,
-                                &r.actor,
-                                wakes,
+                                actor,
+                                &wakes,
                                 &active_turn_runs,
                                 latest,
                             )
@@ -533,21 +616,44 @@ impl TuiDataLoader {
                             ChannelReplyState::Idle
                         };
 
-                        if let Some(build) = resolved_build {
-                            let receipt = if let Some(rid) = build.verify_receipt_id.as_deref() {
-                                match board.get_verify_receipt(rid)? {
-                                    Some(r) => Some(r),
-                                    None => {
-                                        board.list_verify_receipts(&build.id, 1)?.into_iter().next()
+                        if let Some(mut build) = resolved_build {
+                            let changes = board.list_changes(&build.id)?;
+                            let mut receipt = None;
+                            let mut labels = Vec::new();
+                            for c in &changes {
+                                let e = board.inspect_evidence(c, false);
+                                let status = match e["integrity"].as_str() {
+                                    Some("valid") if e["clean"] == false => "dirty",
+                                    Some("valid") if e["passed"] == true => "passed",
+                                    Some("valid") => "failed",
+                                    Some("invalid") => "invalid",
+                                    _ => "none",
+                                };
+                                let label = if e["stale"] == true {
+                                    format!("{status} (stale)")
+                                } else {
+                                    status.into()
+                                };
+                                if changes.len() == 1 {
+                                    build.verify_status = Some(label);
+                                    if e["integrity"] == "valid"
+                                        && let Some(id) = &c.verify_receipt_id
+                                    {
+                                        receipt = board.get_receipt(id).ok().flatten();
                                     }
+                                } else {
+                                    labels.push(format!("{} {label}", c.name));
                                 }
-                            } else {
-                                board.list_verify_receipts(&build.id, 1)?.into_iter().next()
-                            };
-
+                            }
+                            if !labels.is_empty() {
+                                build.verify_status = Some(labels.join(", "));
+                            }
                             if let Some(receipt) = receipt {
                                 let (log_lines, log_truncated, log_error) =
-                                    read_receipt_log_excerpt(&self.repo_root, &receipt.log_path);
+                                    read_receipt_log_excerpt(
+                                        board.path().parent().unwrap(),
+                                        &receipt.log_path,
+                                    );
                                 loaded_channel_receipt = Some(LoadedVerifyReceipt {
                                     receipt,
                                     log_lines,
@@ -580,14 +686,17 @@ impl TuiDataLoader {
         self.last_mechanical_prs.clone_from(&mechanical_prs);
 
         Ok(TuiDataSnapshot {
+            inspection,
             builds,
             build_turn_runs,
             queued_build_ids,
             channel_turns,
             queued_channels,
             tickets,
+            ticket_links,
             channels,
             active_turn_runs,
+            intake,
             director_last_seen_at,
             runner_overrides,
             build_runner_overrides,
@@ -604,6 +713,8 @@ impl TuiDataLoader {
             loaded_channel_receipt,
             loaded_channel_reply_state,
             channel_config: self.channel_config.clone(),
+            project_leads: crate::service::project_lead_status(&board, &config)?,
+            explicit_roster: config.roster.is_some(),
             dm_reactive_roles: self.dm_reactive_roles.clone(),
             dm_harnesses: self.dm_harnesses.clone(),
             chat_agents,
@@ -618,13 +729,19 @@ impl TuiDataLoader {
     }
 
     pub fn poll_updates(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiPollUpdate> {
-        let board = Board::open(&self.db_path)?;
+        let (board, config_changed) = if let Some(ctx) = &self.profile {
+            (ctx.open_existing()?, false)
+        } else {
+            let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
+            let config = crate::board::director_migration::load(&self.repo_root)?;
+            (
+                Board::open(&self.db_path)?,
+                active_channel_config(&config) != self.channel_config
+                    || dm_reactive_roles(&config) != self.dm_reactive_roles
+                    || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses,
+            )
+        };
         let curr_snapshot = board.change_snapshot("user")?;
-
-        let config = crate::config::Config::load(&self.repo_root)?;
-        let config_changed = active_channel_config(&config) != self.channel_config
-            || dm_reactive_roles(&config) != self.dm_reactive_roles
-            || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses;
         let target_changed = self.last_feed_target.as_ref() != feed_target || config_changed;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
         // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
@@ -679,7 +796,9 @@ impl TuiDataLoader {
         let Some(rel_path) = turn.transcript_path.as_deref() else {
             return false;
         };
-        let Ok(full_path) = resolve_artifact_path(&self.repo_root, rel_path) else {
+        let Ok(full_path) =
+            crate::board::resolve_state_artifact(self.db_path.parent().unwrap(), rel_path)
+        else {
             return false;
         };
         let Ok(meta) = fs::metadata(&full_path) else {
@@ -742,75 +861,46 @@ fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {
     }
 }
 
-/// Validates and resolves an artifact-relative path strictly inside `<repo_root>/.autobuild/artifacts/`.
-fn resolve_artifact_path(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
-    if rel_path.is_empty()
-        || rel_path.contains('\0')
-        || rel_path.contains('\\')
-        || rel_path.starts_with('/')
-    {
-        bail!("artifact path must be a safe relative path");
-    }
-
-    let mut normal_parts = Vec::new();
-    for comp in Path::new(rel_path).components() {
-        match comp {
-            Component::Normal(seg) => normal_parts.push(seg),
-            _ => bail!("artifact path contains forbidden components"),
-        }
-    }
-    if normal_parts.is_empty() {
-        bail!("artifact path must not be empty");
-    }
-
-    let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo_root")?;
-    let artifacts_root = canon_repo.join(".autobuild").join("artifacts");
-    let canon_artifacts = match fs::canonicalize(&artifacts_root) {
-        Ok(c) => {
-            if !c.starts_with(&canon_repo) {
-                bail!(".autobuild/artifacts escapes repository root");
-            }
-            c
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut target = artifacts_root;
-            for part in normal_parts {
-                target.push(part);
-            }
-            return Ok(target);
-        }
-        Err(err) => return Err(err).context("failed to resolve .autobuild/artifacts"),
-    };
-
-    let mut cur = canon_artifacts.clone();
-    for part in normal_parts {
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => {
-                let canon_cur =
-                    fs::canonicalize(&cur).context("cannot verify artifact path containment")?;
-                if !canon_cur.starts_with(&canon_artifacts) {
-                    bail!("artifact path escapes .autobuild/artifacts");
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => break,
-            Err(err) => return Err(err).context("failed to stat artifact path"),
-        }
-    }
-
-    Ok(cur)
-}
-
 /// The actor whose reply a channel's inline indicator tracks, mirroring post wake routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReplyResponder {
+pub struct ReplyResponder {
     /// Wake target / turn actor / message author (`director` or `lead:<slug>`).
     pub actor: String,
     /// Short label shown in the indicator (`director`, `lead`, or the custom role name).
     pub label: String,
 }
 
+impl ReplyResponder {
+    pub(crate) fn legacy() -> Self {
+        Self {
+            actor: "director".into(),
+            label: "director".into(),
+        }
+    }
+}
+
 /// `Service::dm_open` as `user` for the repository at `repo_root`; returns the DM channel id.
+pub(super) fn profile_dm(
+    ctx: &crate::context::RuntimeContext,
+    op: &super::dm::DmOp,
+) -> Result<(String, String)> {
+    let _guard = ctx.writer()?;
+    let mut board = ctx.open_existing()?;
+    match op {
+        super::dm::DmOp::Open(peer) => {
+            let id = board.profile_target(ctx.current(), peer)?;
+            let ch = board.ensure_dm_channel(&id)?;
+            board.unarchive_dm(&id)?;
+            Ok((peer.clone(), ch))
+        }
+        super::dm::DmOp::Archive { peer, .. } => {
+            let id = crate::board::instances::recipient(board.conn(), peer)?;
+            Ok((peer.clone(), board.archive_dm(&id)?.channel.id))
+        }
+        super::dm::DmOp::New { .. } => bail!("Use dm new --dir PATH on a profile Board"),
+    }
+}
+
 pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
     let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
     Ok(svc.dm_open(peer)?.id)
@@ -864,22 +954,39 @@ pub(crate) fn dm_harnesses(config: &crate::config::Config, probe: &HarnessProbe)
             uses.push((runner.to_string(), m.to_string(), at));
         }
     };
-    add(
-        &config.director.runner,
-        config.director.model.as_ref(),
-        "director".into(),
-    );
-    if let Some(f) = &config.director.fallback {
-        add(&f.runner, f.model.as_ref(), "director.fallback".into());
-    }
-    let default_runner = config
-        .roles
-        .get("default")
-        .and_then(|r| r.runner.clone())
-        .unwrap_or_else(|| "claude".into());
-    for (name, role) in &config.roles {
-        let runner = role.runner.as_deref().unwrap_or(&default_runner);
-        add(runner, role.model.as_ref(), format!("roles.{name}"));
+    if let Some(roles) = &config.roster {
+        for (name, role) in roles.iter() {
+            add(
+                &role.launch.runner,
+                role.launch.model.as_ref(),
+                format!("roles.{name}"),
+            );
+            if let Some(f) = role.project_lead.as_ref().and_then(|p| p.fallback.as_ref()) {
+                add(
+                    &f.runner,
+                    f.model.as_ref(),
+                    format!("roles.{name}.fallback"),
+                );
+            }
+        }
+    } else {
+        add(
+            &config.director.runner,
+            config.director.model.as_ref(),
+            "director".into(),
+        );
+        if let Some(f) = &config.director.fallback {
+            add(&f.runner, f.model.as_ref(), "director.fallback".into());
+        }
+        let default_runner = config
+            .roles
+            .get("default")
+            .and_then(|r| r.runner.clone())
+            .unwrap_or_else(|| "claude".into());
+        for (name, role) in &config.roles {
+            let runner = role.runner.as_deref().unwrap_or(&default_runner);
+            add(runner, role.model.as_ref(), format!("roles.{name}"));
+        }
     }
     crate::board::chat_agents::CHAT_HARNESSES
         .iter()
@@ -953,6 +1060,7 @@ pub(crate) fn active_channel_config(
 /// a DM (`peer` = its `channels.peer`, ADR 025) → the peer (`lead` label for `lead:<slug>`);
 /// anything else → `None`. `configured` holds [`active_channel_config`] responders.
 pub(crate) fn reply_responder_for_channel(
+    intake: Option<&ReplyResponder>,
     channel_id: &str,
     peer: Option<&str>,
     lead_slug: Option<&str>,
@@ -975,10 +1083,7 @@ pub(crate) fn reply_responder_for_channel(
         });
     }
     if REPO_CHANNELS.contains(&channel_id) {
-        return Some(ReplyResponder {
-            actor: "director".to_string(),
-            label: "director".to_string(),
-        });
+        return intake.cloned();
     }
     if let Some(responder) = configured
         .get(channel_id)
@@ -1000,6 +1105,7 @@ pub(crate) fn reply_responder_for_channel(
 /// actor. Anything else is dropped. Unknown or archived channel ids are kept; the renderer only
 /// draws rows for channels it lists.
 pub(crate) fn attribute_channel_turns(
+    intake: Option<&str>,
     turns: Vec<crate::board::ChannelTurn>,
     channels: &[TuiChannelSummary],
     configured: &BTreeMap<String, crate::config::ChannelConfig>,
@@ -1008,7 +1114,7 @@ pub(crate) fn attribute_channel_turns(
     for ct in turns {
         let homes: Vec<String> = if !ct.claimed_channels.is_empty() {
             ct.claimed_channels
-        } else if ct.turn.actor == "director" {
+        } else if Some(ct.turn.actor.as_str()) == intake {
             vec!["general".to_string()]
         } else {
             let responder_channels: Vec<String> = configured
@@ -1104,16 +1210,23 @@ pub(crate) fn compute_channel_reply_state(
 }
 
 /// Loads a bounded, sanitized tail of a Verify Receipt log file strictly inside
-/// `<repo_root>/.autobuild/artifacts/`.
+/// `<board_state>/artifacts/`.
 ///
 /// Always checks `metadata.is_file()` before opening so FIFOs/directories cannot hang
 /// or error the UI thread, and reports missing/invalid logs via `log_error`.
-pub(crate) fn read_receipt_log_excerpt(
-    repo_root: &Path,
+pub fn read_receipt_log_excerpt(
+    board_state: &Path,
     log_path: &str,
 ) -> (Vec<String>, bool, Option<String>) {
-    let full_path = match resolve_artifact_path(repo_root, log_path) {
+    let full_path = match crate::board::resolve_state_artifact(board_state, log_path) {
         Ok(p) => p,
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return (Vec::new(), false, Some(format!("log unavailable: {err}")));
+        }
         Err(err) => return (Vec::new(), false, Some(format!("invalid log path: {err}"))),
     };
 
@@ -1331,7 +1444,11 @@ mod tests {
             .create_build("capped", None, "main", "ab/capped", "/tmp/c", None, 10)
             .unwrap();
         board
-            .update_build_fields("capped", Some("merged"), None, None, None, None)
+            .conn()
+            .execute(
+                "UPDATE builds SET status='merged',updated_at=? WHERE slug=?",
+                rusqlite::params![crate::board::now_rfc3339(), "capped"],
+            )
             .unwrap();
         for i in 0..50 {
             let slug = format!("done-{i}");
@@ -1339,7 +1456,11 @@ mod tests {
                 .create_build(&slug, None, "main", "ab/x", "/tmp/x", None, 10)
                 .unwrap();
             board
-                .update_build_fields(&slug, Some("merged"), None, None, None, None)
+                .conn()
+                .execute(
+                    "UPDATE builds SET status='merged',updated_at=? WHERE slug=?",
+                    rusqlite::params![crate::board::now_rfc3339(), &slug],
+                )
                 .unwrap();
         }
         drop(board);
@@ -1381,6 +1502,30 @@ mod tests {
         fs::create_dir_all(art.join("verify")).unwrap();
         let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
         (dir, board)
+    }
+
+    #[test]
+    fn poll_refreshes_inspection_for_holds_and_pauses() -> anyhow::Result<()> {
+        let (dir, mut board) = setup_board();
+        let mut loader = TuiDataLoader::new(dir.path().into());
+        let turn = board.start_turn_run(None, "director", None, "sh:true", None, None)?;
+        loader.load_full(None)?;
+        board.conn().execute(
+            "UPDATE turn_runs SET reconcile_hold='orphaned' WHERE id=?",
+            [&turn.id],
+        )?;
+        let TuiPollUpdate::Full(snapshot) = loader.poll_updates(None)? else {
+            panic!("missing hold")
+        };
+        let director = &snapshot.inspection.agents[0];
+        assert_eq!(director["held_turns"][0]["id"], turn.id);
+        assert_eq!(director["recent_turns"][0]["status"], "held");
+        board.conn().execute("INSERT INTO role_circuit_breakers(role,paused,reason,updated_at) VALUES('director',1,'test pause','now')",[])?;
+        let TuiPollUpdate::Full(snapshot) = loader.poll_updates(None)? else {
+            panic!("missing pause")
+        };
+        assert_eq!(snapshot.inspection.agents[0]["role_pause"], "test pause");
+        Ok(())
     }
 
     /// Raw-only transcript changes (a partial line growing, raw rollover past the cap, a
@@ -1880,6 +2025,19 @@ mod tests {
         assert!(loaded.log_error.is_none());
         assert_eq!(loaded.log_lines.len(), 3);
         assert_eq!(loaded.log_lines[0], "==> $ cargo test");
+
+        // An existing receipt still belongs to its change after a second is added.
+        let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
+        board.conn().execute(
+            "INSERT INTO changes(id,build_id,name,repository_id,checkout_path,worktree_path,owns_worktree,branch,target_branch)
+             VALUES ('second',?,'second','/other/.git','/other','/other',0,'topic','main')",
+            [&b_with.id],
+        ).unwrap();
+        let multi = loader
+            .load_full(Some(&FeedLoadTarget::Channel(b_with.slug)))
+            .unwrap();
+        assert!(multi.loaded_channel_build.unwrap().branch.is_none());
+        assert!(multi.loaded_channel_receipt.is_none());
     }
 
     #[test]
@@ -1971,7 +2129,12 @@ mod tests {
     #[test]
     fn attribute_channel_turns_falls_back_to_general_for_the_director() {
         let (channels, config) = attribution_fixture();
-        let map = attribute_channel_turns(vec![ch_turn("d", "director", &[])], &channels, &config);
+        let map = attribute_channel_turns(
+            Some("director"),
+            vec![ch_turn("d", "director", &[])],
+            &channels,
+            &config,
+        );
         // Not the Director's chat, and not a custom channel it responds to.
         assert_eq!(
             attributed_ids(&map),
@@ -1982,7 +2145,12 @@ mod tests {
     #[test]
     fn attribute_channel_turns_falls_back_to_responder_channels_for_a_reactive_role() {
         let (channels, config) = attribution_fixture();
-        let map = attribute_channel_turns(vec![ch_turn("f", "feedback", &[])], &channels, &config);
+        let map = attribute_channel_turns(
+            Some("director"),
+            vec![ch_turn("f", "feedback", &[])],
+            &channels,
+            &config,
+        );
         assert_eq!(
             attributed_ids(&map),
             BTreeMap::from([("user-feedback", vec!["f"])])
@@ -1993,6 +2161,7 @@ mod tests {
     fn attribute_channel_turns_falls_back_to_the_chat_for_a_chat_agent() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("c", "claude-1", &[]),
                 ch_turn("nobody", "ghost", &[]),
@@ -2011,6 +2180,7 @@ mod tests {
     fn attribute_channel_turns_claimed_channels_beat_the_fallback() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("d", "director", &["intake"]),
                 ch_turn("dm", "director", &["dm-director"]),
@@ -2028,6 +2198,7 @@ mod tests {
     fn attribute_channel_turns_multi_channel_turn_appears_on_each() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("a", "director", &["general", "merges"]),
                 ch_turn("bb", "director", &["general"]),
@@ -2113,20 +2284,23 @@ mod tests {
         let art = artifacts_dir(dir.path());
 
         // 1. Missing file
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/missing.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/missing.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("log unavailable"));
 
         // 2. Path traversal rejected
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "../outside.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "../outside.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("invalid log path"));
 
         // 3. Directory rejected before open
         fs::create_dir_all(art.join("verify/a_dir")).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/a_dir");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/a_dir");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("not a regular file"));
@@ -2134,7 +2308,10 @@ mod tests {
         // 4. Line-cap truncation (small file < 64 KiB, > 120 lines) sets log_truncated = true
         let many_lines: String = (0..180).map(|i| format!("line-{i:03}\n")).collect();
         fs::write(art.join("verify/many_lines.log"), &many_lines).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/many_lines.log");
+        let (lines, trunc, err) = read_receipt_log_excerpt(
+            &crate::config::state_dir(dir.path()),
+            "verify/many_lines.log",
+        );
         assert!(err.is_none());
         assert!(trunc, "line-capped log must set log_truncated = true");
         assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
@@ -2150,7 +2327,10 @@ mod tests {
         }
         assert!(huge.len() as u64 > MAX_RECEIPT_LOG_BYTES);
         fs::write(art.join("verify/huge_utf8.log"), &huge).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/huge_utf8.log");
+        let (lines, trunc, err) = read_receipt_log_excerpt(
+            &crate::config::state_dir(dir.path()),
+            "verify/huge_utf8.log",
+        );
         assert!(err.is_none());
         assert!(trunc);
         assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
@@ -2168,7 +2348,8 @@ mod tests {
             .expect("invoke mkfifo");
         assert!(status.success(), "mkfifo failed");
 
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/pipe.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/pipe.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(
@@ -2384,6 +2565,7 @@ mod tests {
             status: status.to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             processed_at: None,
+            specialist_job_id: None,
             claimed_by_turn_id: turn.map(str::to_string),
         }
     }
@@ -2399,10 +2581,34 @@ mod tests {
     }
 
     #[test]
+    fn repo_channels_require_an_intake_instance() {
+        let reactive = ReplyResponder {
+            actor: "triage".into(),
+            label: "triage".into(),
+        };
+        for ch in REPO_CHANNELS {
+            assert_eq!(
+                reply_responder_for_channel(None, ch, None, None, &Default::default()),
+                None
+            );
+            assert_eq!(
+                reply_responder_for_channel(Some(&reactive), ch, None, None, &Default::default()),
+                Some(reactive.clone())
+            );
+        }
+    }
+
+    #[test]
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch, None, None, &Default::default()),
+                reply_responder_for_channel(
+                    Some(&ReplyResponder::legacy()),
+                    ch,
+                    None,
+                    None,
+                    &Default::default()
+                ),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director".to_string(),
@@ -2413,7 +2619,13 @@ mod tests {
         // A build channel maps through its linked build's slug under any name (ADR 028).
         for ch in ["foo", "build-foo"] {
             assert_eq!(
-                reply_responder_for_channel(ch, None, Some("foo"), &Default::default()),
+                reply_responder_for_channel(
+                    Some(&ReplyResponder::legacy()),
+                    ch,
+                    None,
+                    Some("foo"),
+                    &Default::default()
+                ),
                 Some(ReplyResponder {
                     actor: "lead:foo".to_string(),
                     label: "lead".to_string(),
@@ -2423,15 +2635,33 @@ mod tests {
         }
         // A `build-` name with no linked build is not a build channel.
         assert_eq!(
-            reply_responder_for_channel("build-foo", None, None, &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "build-foo",
+                None,
+                None,
+                &Default::default()
+            ),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("build-", None, Some(""), &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "build-",
+                None,
+                Some(""),
+                &Default::default()
+            ),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("random", None, None, &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "random",
+                None,
+                None,
+                &Default::default()
+            ),
             None
         );
     }
@@ -2460,18 +2690,39 @@ mod tests {
         }
         let active = active_channel_config(&config);
         assert_eq!(
-            reply_responder_for_channel("user-feedback", None, None, &active),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "user-feedback",
+                None,
+                None,
+                &active
+            ),
             Some(ReplyResponder {
                 actor: "feedback".into(),
                 label: "feedback".into(),
             })
         );
         assert_eq!(
-            reply_responder_for_channel("quiet", None, None, &active),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "quiet",
+                None,
+                None,
+                &active
+            ),
             None
         );
         // A raw (unnormalized) map would wrongly attribute the disabled role.
-        assert!(reply_responder_for_channel("quiet", None, None, &config.channels).is_some());
+        assert!(
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "quiet",
+                None,
+                None,
+                &config.channels
+            )
+            .is_some()
+        );
     }
 
     #[test]

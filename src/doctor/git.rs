@@ -111,12 +111,14 @@ fn read_active_builds(root: &Path) -> ActiveBuilds {
     }
     let result = (|| -> rusqlite::Result<ActiveBuilds> {
         let conn = crate::board::open_read_only(&db)?;
-        let mut stmt = conn.prepare(
-            "SELECT branch, worktree_path FROM builds WHERE status NOT IN ('merged', 'aborted')",
-        )?;
+        let migrated = conn
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='changes'")?
+            .exists([])?;
+        let mut stmt=conn.prepare(if migrated{"SELECT branch,worktree_path FROM changes c JOIN builds b ON c.build_id=b.id WHERE b.status NOT IN ('merged','aborted') AND c.repository_id=?1"}else{"SELECT branch,worktree_path FROM builds WHERE status NOT IN ('merged','aborted') AND ?1 IS NOT NULL"})?;
+        let repo = crate::git::common_dir(root).unwrap_or_else(|_| root.join(".git"));
         let mut worktrees = BTreeSet::new();
         let mut branches = BTreeSet::new();
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([repo.to_string_lossy()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in rows {

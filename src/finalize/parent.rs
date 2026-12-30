@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Transaction;
 
 use super::{FinalizePoint, ParentResult, Run, RunStatus, fire, short};
@@ -111,10 +111,16 @@ impl SkipReason {
             Self::Dirty => "the parent worktree has local changes".to_string(),
             Self::Diverged => format!(
                 "the parent worktree HEAD is not an ancestor of `origin/{}`",
-                parent.branch
+                parent.branch.as_deref().unwrap_or("—")
             ),
-            Self::FetchFailed(e) => format!("fetching `origin/{}` failed: {e}", parent.branch),
-            Self::MissingRemote => format!("`origin` has no `{}` branch", parent.branch),
+            Self::FetchFailed(e) => format!(
+                "fetching `origin/{}` failed: {e}",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
+            Self::MissingRemote => format!(
+                "`origin` has no `{}` branch",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
             Self::GitFailed(e) => format!("`git merge --ff-only` failed: {e}"),
             Self::Unsupported => {
                 "parent worktree sync is not supported on this platform".to_string()
@@ -127,6 +133,7 @@ impl SkipReason {
 enum ParentSync {
     Synced {
         new_head: String,
+        lock: Option<WorktreeLock>,
     },
     Skipped {
         reason: SkipReason,
@@ -237,9 +244,23 @@ pub(super) fn sync_parent(
     if run.ctx.stopped() {
         return Ok(ParentSyncStep::Stop(RunStatus::Interrupted));
     }
-    let resource = parent_lease_resource(&parent.slug);
+    let change = crate::board::changes::by_id(
+        run.board.conn(),
+        j.parent_change_id
+            .as_deref()
+            .context("missing parent change")?,
+    )?;
+    let pin = crate::board::assignments::Pin::resolve(Path::new(&change.worktree_path))?;
+    let compat = parent.change_count == 1
+        && !crate::board::read_identity(run.board.conn())?
+            .is_some_and(|i| i.profile.is_some() || i.checkouts.len() > 1);
+    let resource = if compat {
+        parent_lease_resource(&parent.slug)
+    } else {
+        pin.resource()
+    };
     let holder = parent_lease_holder(&run.claim.token);
-    let result = parent_sync(run, parent, &resource, &holder)?;
+    let result = parent_sync(run, parent, &change, &pin, compat, &resource, &holder)?;
     // A stop observed after the probes/fast-forward (e.g. raised just as a child exited) must
     // not settle the step: drop any lock, release our own lease (holder-checked, so a foreign
     // `Busy` lease is untouched) and leave it pending. The re-run is idempotent: it re-fetches,
@@ -268,11 +289,11 @@ pub(super) fn sync_parent(
             backoff_secs: super::PARENT_LOCK_BACKOFF_SECS,
             note: lock_held_note(&parent.slug, diag.as_ref()),
         },
-        ParentSync::Synced { new_head } => ParentSyncStep::Publish(ParentPublish {
+        ParentSync::Synced { new_head, lock } => ParentSyncStep::Publish(ParentPublish {
             headline: Some(format!(
                 "@lead:{} Child build `{child}`{pr} merged into `{}` at `{}` (parent worktree fast-forwarded).",
                 parent.slug,
-                parent.branch,
+                parent.branch.as_deref().unwrap_or("—"),
                 short(&new_head)
             )),
             new_head: Some(new_head),
@@ -280,7 +301,7 @@ pub(super) fn sync_parent(
             sync: Some("synced".to_string()),
             held_lease: Some((resource, holder)),
             instruction: None,
-            lock: None,
+            lock,
         }),
         ParentSync::Skipped { reason, lock } => {
             let held = reason.is_held();
@@ -292,12 +313,12 @@ pub(super) fn sync_parent(
                 headline: Some(format!(
                     "@lead:{} Child `{child}`{pr} merged into `{}` on the forge ({remote_sha}); the local parent worktree was **not** updated ({}).",
                     parent.slug,
-                    parent.branch,
+                    parent.branch.as_deref().unwrap_or("—"),
                     reason.describe(parent)
                 )),
                 instruction: Some(format!(
                     "Run `git pull --ff-only origin {}` in the parent worktree, then re-run `ab verify`.",
-                    parent.branch
+                    parent.branch.as_deref().unwrap_or("—")
                 )),
                 lock,
             })
@@ -308,6 +329,9 @@ pub(super) fn sync_parent(
 fn parent_sync(
     run: &mut Run<'_, '_>,
     parent: &Build,
+    change: &crate::board::Change,
+    pin: &crate::board::assignments::Pin,
+    compat: bool,
     resource: &str,
     holder: &str,
 ) -> Result<ParentSync> {
@@ -323,7 +347,7 @@ fn parent_sync(
     let opts = BoundedGit::new(PARENT_FETCH_TIMEOUT).with_stop(stop.as_deref());
 
     // 1. Fetch (only touches `refs/remotes`, serialized by Git's ref locks).
-    match git::fetch_origin_branch(&repo_root, &parent.branch, opts) {
+    match git::fetch_origin_branch(&repo_root, &change.branch, opts) {
         FetchOutcome::Fetched => {}
         FetchOutcome::Stopped => return Ok(ParentSync::Stopped),
         FetchOutcome::MissingRemoteBranch => {
@@ -365,14 +389,14 @@ fn parent_sync(
     }
 
     // 3. The worktree lock: a live Git child of an earlier executor still holds it ⇒ retry.
-    let lock = match WorktreeLock::try_acquire(&repo_root, &parent.slug) {
+    let legacy = compat.then_some((repo_root.as_path(), parent.slug.as_str()));
+    let lock = match WorktreeLock::parent(run.board, pin, legacy, holder) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             release_parent_lease(run.board, resource, holder);
-            maybe_escalate_stale_lock(run.board, &repo_root, &parent.slug, run.ctx.guard());
-            return Ok(ParentSync::LockHeld {
-                diag: WorktreeLock::read_diag(&repo_root, &parent.slug),
-            });
+            let diag = WorktreeLock::parent_diag(run.board, &pin.resource(), legacy);
+            escalate_lock(run.board, &parent.slug, run.ctx.guard(), diag.clone());
+            return Ok(ParentSync::LockHeld { diag });
         }
         Err(e) => {
             release_parent_lease(run.board, resource, holder);
@@ -382,7 +406,13 @@ fn parent_sync(
 
     // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip. Every probe is
     //    bounded and stop-aware; a stop releases our lease (and lock) and leaves the step pending.
-    let wt = PathBuf::from(&parent.worktree_path);
+    let wt = PathBuf::from(&change.worktree_path);
+    if let Err(e) = change.check_live(run.board.conn()) {
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::GitFailed(e.to_string()),
+            lock: Some(lock),
+        });
+    }
     let local = BoundedGit::new(git::LOCAL_GIT_TIMEOUT).with_stop(stop.as_deref());
     let stopped = |run: &mut Run<'_, '_>, lock: WorktreeLock| {
         drop(lock);
@@ -394,7 +424,10 @@ fn parent_sync(
         &[
             "rev-parse",
             "--verify",
-            &format!("refs/remotes/origin/{}^{{commit}}", parent.branch),
+            &format!(
+                "refs/remotes/origin/{}^{{commit}}",
+                parent.branch.as_deref().unwrap_or("—")
+            ),
         ],
         local,
     ) {
@@ -484,6 +517,9 @@ fn parent_sync(
     }
     let cmd = parent_git_command(&wt, &tip, stop.as_deref());
     let git_opts = BoundedGit::new(PARENT_GIT_TIMEOUT).with_stop(stop.as_deref());
+    let retained = (parent.change_count > 1)
+        .then(|| lock.duplicate())
+        .transpose()?;
     let out = git::run_bounded(
         cmd,
         git_opts,
@@ -530,7 +566,10 @@ fn parent_sync(
             lock: None,
         });
     }
-    Ok(ParentSync::Synced { new_head: head })
+    Ok(ParentSync::Synced {
+        new_head: head,
+        lock: retained,
+    })
 }
 
 /// The parent fast-forward command. Debug builds honour `AB_TEST_PARENT_GIT_CMD=<script>` (a
@@ -557,7 +596,16 @@ pub fn maybe_escalate_stale_lock(
     slug: &str,
     guard: Option<&str>,
 ) {
-    let Some(diag) = WorktreeLock::read_diag(repo_root, slug) else {
+    escalate_lock(board, slug, guard, WorktreeLock::read_diag(repo_root, slug))
+}
+
+pub(crate) fn escalate_lock(
+    board: &mut Board,
+    slug: &str,
+    guard: Option<&str>,
+    diag: Option<LockDiag>,
+) {
+    let Some(diag) = diag else {
         return;
     };
     let Ok(started) = chrono::DateTime::parse_from_rfc3339(&diag.started_at) else {
@@ -567,8 +615,14 @@ pub fn maybe_escalate_stale_lock(
     if age.num_seconds() < lock_escalate_secs() {
         return;
     }
+    let mention = board
+        .intake_instance()
+        .ok()
+        .flatten()
+        .map(|i| format!("@{} ", i.address))
+        .unwrap_or_default();
     let body = format!(
-        "@director The worktree lock for `{slug}` has been held for over {}s by pid {} (pgid {}, `{}`, since {}). Autobuild never signals it: inspect that process and kill its process group if it is stuck (`kill -TERM -{}`). Parent writers for `{slug}` stay refused until it exits.",
+        "{mention}The worktree lock for `{slug}` has been held for over {}s by pid {} (pgid {}, `{}`, since {}). Autobuild never signals it: inspect that process and kill its process group if it is stuck (`kill -TERM -{}`). Parent writers for `{slug}` stay refused until it exits.",
         lock_escalate_secs(),
         diag.pid,
         diag.pgid,
@@ -576,7 +630,13 @@ pub fn maybe_escalate_stale_lock(
         diag.started_at,
         diag.pgid
     );
-    let _ = board.post_guarded_dedup(guard, "escalations", &body);
+    let build = board.get_build_by_slug(slug).ok().flatten();
+    let _ = board.post_guarded_dedup(
+        guard,
+        "escalations",
+        &body,
+        build.as_ref().map(|b| b.id.as_str()),
+    );
 }
 
 /// The parent publish tx: landing bookkeeping + the wake post + the `parent_state` CAS, in the
@@ -607,10 +667,15 @@ pub(super) fn publish_parent_tx(
         sync: plan.sync.clone(),
         ..ParentResult::default()
     };
+    let parent_change: String = tx.query_row(
+        "SELECT parent_change_id FROM build_finalizations WHERE build_id=?",
+        [build_id],
+        |r| r.get(0),
+    )?;
     let status: Option<String> = tx
         .query_row(
-            "SELECT status FROM builds WHERE id = ?1",
-            rusqlite::params![parent.id],
+            "SELECT b.status FROM builds b JOIN changes c ON c.build_id=b.id WHERE b.id=? AND c.id=? AND c.landing_state IN ('active','queued')",
+            rusqlite::params![parent.id,parent_change],
             |r| r.get(0),
         )
         .ok();
@@ -624,7 +689,7 @@ pub(super) fn publish_parent_tx(
     } else {
         let landing = Board::record_integration_child_merged_tx(
             tx,
-            &parent.id,
+            &parent_change,
             plan.new_head.as_deref(),
             now,
         )?;
@@ -636,7 +701,10 @@ pub(super) fn publish_parent_tx(
             ),
             None => format!(
                 "@lead:{} Child build `{child_slug}` merged into `{}` at `{sha_text}` ({}/{} child builds landed).",
-                parent.slug, parent.branch, landing.landed_children, landing.total_children
+                parent.slug,
+                parent.branch.as_deref().unwrap_or("—"),
+                landing.landed_children,
+                landing.total_children
             ),
         }];
         if let Some(i) = &plan.instruction {
@@ -733,7 +801,7 @@ fn finish_parent_tx(
     now: &str,
 ) -> Result<Option<ParentResult>> {
     if let Some(err) = &result.error {
-        let child_target = parent.branch.as_str();
+        let child_target = parent.branch.as_deref().unwrap_or("—");
         posts.push(StepPost {
             channel: "merges".to_string(),
             author: "system".to_string(),
@@ -749,10 +817,10 @@ fn finish_parent_tx(
         return Ok(Some(result));
     }
     tx.execute(
-        "UPDATE build_finalizations SET parent_result = ?2 WHERE build_id = ?1",
+        "UPDATE build_finalizations SET parent_result = ?2 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         rusqlite::params![build_id, serde_json::to_string(&result)?],
     )?;
-    post_all_tx(tx, &posts, now)?;
+    post_all_tx(tx, &parent.id, &posts, now)?;
     complete_if_settled_tx(tx, build_id, now)?;
     Ok(Some(result))
 }

@@ -2,12 +2,22 @@
 
 # Autobuild 2.0 System Reference
 
+Mission Control shows one delivery per ticket across repositories. Run `ab --profile PATH ui` separately from the supervisor. From navigation use `I` to inspect delivery, left and right to switch tickets, or `A` and Enter to inspect an agent and its history. Esc goes back. Start new profile chats with `dm new RUNNER --dir PATH`.
+
+## Checkout role migration
+
+The migrated Project Lead is still the original Director instance. Both addresses share one DM, inbox, session and override scope. Pending work stays with that instance. Restart after draining live turns to activate or reverse the change.
+
 Autobuild takes groomed tickets through planning, implementation, review, verification, acceptance testing and merge.
 Agents in fixed roles coordinate over a durable local message board.
 Narrow deterministic guardrails (leases, budgets, Verify Receipts, merge gates) bound what they can do.
 Everything else is judgment written down in skills.
 
 ## Roles and Authority
+
+A new checkout uses `project-lead` for intake and Build ownership. The address `director` in legacy examples applies to unversioned checkouts or a migrated alias. On explicit rosters use each Build’s assigned Project Lead and check its grants. A profile resolves the skill from the declaring source and runs each instance in its own launch directory.
+
+These handles describe unversioned checkouts. In an [explicit roster](config.md#explicit-roster), a Build records its Project Lead separately from its Build Lead. A peer or intake agent cannot acquire budget or merge authority by mentioning the owner or setting a Build slug.
 
 | Role | Handle | Scope and duty |
 |---|---|---|
@@ -24,7 +34,7 @@ Everything else is judgment written down in skills.
 | Custom role | `<name>` (reactive) / `<name>:<slug>` (specialist) | Declared under `[roles.<name>]` (`config.md`). Reactive roles answer their responder channels, `@<name>` mentions and their own timers; specialists are spawned by a Lead. |
 
 - The Director and the Lead are coordinators; the other six are specialists that a Lead queues with `ab spawn <role>`.
-- Reactive custom roles run like small coordinators: one turn at a time per role, in the main checkout, never waiting for a specialist slot. A `max_turns_per_hour` circuit breaker pauses a runaway role until `ab role resume <name>`; a held orphaned turn reconciles with `ab build reconcile --role <name> --assume-dead --reason "..."`.
+- Reactive custom roles run like small coordinators: one turn at a time per instance, in its assigned home, never waiting for a specialist slot. A `max_turns_per_hour` circuit breaker pauses a runaway role until `ab role resume <name>`; a held orphaned turn reconciles with `ab build reconcile --role <name> --assume-dead --reason "..."`.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
 - A Lead never merges on its own: it posts a merge request to `#merges`.
 - A specialist never certifies its own work: review and acceptance testing are separate turns.
@@ -32,6 +42,8 @@ Everything else is judgment written down in skills.
 - Every agent prompt names the layout and the absolute primary config, local overrides, skills and guide paths under `## Autobuild Setup`.
 
 ## Board and Channels
+
+Address an existing assignment with `@role:qualifier`. The bare role selects its default. `@lead` in a Build channel selects its recorded lead. Unknown or retired assignments cannot be contacted. Finished Build Lead mentions in historical discussion wake nobody on that Build. Archived chats retain their history. A DM wakes only its peer on a user post.
 
 The Board is a SQLite database at `.autobuild/board.db`.
 It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
@@ -44,7 +56,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 | `#intake` | Ticket notices (a ticket became `ready`) and system notices such as skill upgrades. |
 | `#merges` | Merge requests from Leads and the Director's landing decisions. |
 | `#escalations` | Problems a Lead cannot resolve inside its build. |
-| `#<slug>` | One channel per build, named by its slug: plans, reports, reviews and status. Builds started before this naming keep `#build-<slug>`; `ab build show <slug>` prints the channel. |
+| `#<slug>` | One channel per ticket for plans, reports, reviews and status. Use the returned `channel_id` as retries keep that channel across slugs. Builds started before this naming keep `#build-<slug>`; `ab build show <slug>` prints the channel. |
 | `#<name>` | A declarative custom channel (`[channels.<name>]`), answered by its `responder` (`director` or a reactive custom role) when one is set. |
 
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
@@ -85,17 +97,27 @@ ab msg post general "@director Thanks, I'll wait for build 42."
 ab wait --ack --timeout 0
 ```
 
+## Builds and Git changes
+
+A Build coordinates work through its Lead and channel. It can hold zero or more named Git changes. Each change owns its repository, worktree, branches, verification history, PR and landing state. A receipt for the same commit in another change cannot authorize a merge.
+
 ## Build Lifecycle
 
+For an automatic single-change checkout Build, follow this sequence.
+
 1. The Director runs `ab build start <ticket>`.
-   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens the build channel `#<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens or reuses the ticket channel, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
-   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.
+   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the Build, change, repository, commit and tree. Keep the Board’s private `evidence.key` with its database when backing up. Missing keys or invalid signatures prevent trust in the evidence.
 4. The Lead spawns `code-reviewer`, then `tester`, routing findings back to `coder` as needed.
 5. The Lead posts a merge request in `#merges` with the `HEAD` SHA, the Verify Receipt and the review and acceptance results.
 6. The Director lands it with `ab merge approve <slug>`, which refuses unless the receipt is clean and matches `HEAD`.
    With a forge, the PR merges through the forge; under `merge_policy = "human"` a human merges it and Autobuild finalizes.
+
+Use [named worktrees](cli.md#named-worktrees) to add repositories after intake. Each change keeps separate evidence under the same ticket channel. Inspect pending attempts before launching a writer or requesting landing. Registration leaves cleanup with the external owner unless ownership transfers at registration.
+
+For planning or independent child tickets use `ab build start <id> --plan-first`. This creates one claim, channel and Lead without a branch. A profile always plans first. The Lead launches in the assigned Project Lead’s home or the existing directory given by `--lead-dir`. Children inherit ownership and select targets independently. Explicit completion persists as changes are added. Retry interrupted starts with the same arguments. If setup or cleanup is uncertain, inspect the reported resources before continuing. A new attempt reuses the ticket channel and summary.
 
 `ab verify` exports these variables to every verify command:
 
@@ -114,7 +136,7 @@ ab wait --ack --timeout 0
 
 ## Integration Branches
 
-An integration branch is a parent build whose branch other builds target.
+A node may coordinate without Git. Choose an integration branch only for consumers in the same repository. Other siblings may target base. The following checkout example assumes all children consume the same branch.
 Use one when several tickets must integrate and verify together before they touch the base branch.
 
 1. File the parent as `ab ticket create "<title>" --kind node` and each child with `--parent <node-id>`.
@@ -152,8 +174,9 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 | `command` | Your own forge adapter executable (`[forge].command`). |
 
 - `merge_policy = "director"` (default) lets the Director merge PRs through the forge with `ab merge approve`.
-- `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild finalizes the build when the PR merges.
-- `ab merge complete <slug>` finalizes a build whose PR merged while `ab up` was offline.
+- `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild records the change landing when the PR merges.
+- `ab merge complete <slug> --change <name>` records an upstream landing. Only automatic single-change Builds finish on landing.
+- After joint acceptance the user or assigned Project Lead with the builds grant runs `ab build complete <slug> --summary "<outcome>"` for planned or multi-change Builds. Abort preserves landed evidence. Both commands resume pending effects under `ab up`.
 
 ## Skills and Upgrades
 
@@ -294,7 +317,7 @@ Promotion never overwrites a team's shared files.
 ## Runners
 
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants) that wraps any other agent CLI (see `custom-runners.md`).
-- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
+- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; only unversioned checkouts configure a separate `[director]` in the primary.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner> --ttl <duration>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Repo-wide overrides always expire (`--ttl` is required); permanent changes go in `autobuild.toml` or `.autobuild/local.toml`. Reactive Director prompts list active overrides and any fallback hold under `## Active Runner Overrides`.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
@@ -327,3 +350,19 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 - The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
 - A personal `ab init` needs Git; in a non-Git scratch directory use `ab init --shared`.
 - Stop any `ab up` you start there by the PID you recorded, never by a name pattern.
+
+## Profiles and existing Boards
+
+Use the [offline profile preview](cookbook.md#preview-shop-and-private-docs-together) to combine settings before planning a handoff. A checkout import preserves local restrictions and active runner overrides within that setup. A repo selection alone enables no automation. The preview keeps Boards separate and leaves live supervision, dispatch and ownership unchanged.
+
+## Board ownership
+
+One supervisor owns each Board and selected Git common directory. A linked worktree shares its checkout claim. Recover a crashed owner using the same setup. For deliberate transfer, resolve active work and holds, stop the owner and follow the [handoff recipe](cookbook.md#run-a-board-outside-git). Each Board retains its messages. Never remove locks or owner records to force takeover.
+
+## Landing named changes
+
+Only an automatic singleton completes on landing. The assigned Project Lead sequences named changes. Each successful landing survives a failure in another checkout. Leave the ticket open and use neutral PR references. Integration guards follow actual repository and target, independent of ticket ancestry.
+
+In a [private multi-team Board](cookbook.md#private-multi-team-board) the tracker's ready recipient and the assigned Project Lead can differ. Independent intake selects an owner, with same-source children inheriting by default. Managed Lead posts in escalations and merges route to the recorded owner. Keep the returned ticket channel on retry and address the new `@lead:<slug>` outside it. Calling `@role` or an existing `@role:qualifier` preserves the recipient's launch home and grants no right to create instances. That home controls local instruction discovery, while change selection controls Git operations. Agent access is not sandboxed by the home.
+
+[Shared Shop](cookbook.md#shared-shop) shows joint acceptance and recovery. Each landing settles independently. Only an automatic single-change Build closes on landing. Planned work at any size and automatic work extended to multiple changes require one explicit completion after settlement. Aborting leaves landed work intact.

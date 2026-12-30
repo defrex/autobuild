@@ -58,7 +58,7 @@ fn row_to_chat_agent(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatAgent> {
 pub(crate) fn chat_agent_on(conn: &Connection, peer: &str) -> Result<Option<ChatAgent>> {
     conn.query_row(
         "SELECT * FROM chat_agents WHERE peer = ?1",
-        [peer],
+        [super::instances::canonical(conn, peer)?],
         row_to_chat_agent,
     )
     .optional()
@@ -70,9 +70,9 @@ pub(crate) fn chat_agent_on(conn: &Connection, peer: &str) -> Result<Option<Chat
 pub(crate) fn chat_is_archived_on(conn: &Connection, actor: &str) -> Result<bool> {
     let archived: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_agents a JOIN channels c
-             ON c.kind = 'dm' AND c.peer = a.peer
+             ON c.kind = 'dm' AND c.peer_instance_id = a.peer
              WHERE a.peer = ?1 AND c.archived_at IS NOT NULL)",
-        [actor],
+        [super::instances::canonical(conn, actor)?],
         |r| r.get(0),
     )?;
     Ok(archived)
@@ -86,6 +86,14 @@ impl Board {
         &mut self,
         runner: &str,
         model: Option<&str>,
+    ) -> Result<(ChatAgent, Channel)> {
+        self.create_chat_at(runner, model, None)
+    }
+    pub fn create_chat_at(
+        &mut self,
+        runner: &str,
+        model: Option<&str>,
+        path: Option<&std::path::Path>,
     ) -> Result<(ChatAgent, Channel)> {
         if chat_harness_label(runner).is_none() {
             anyhow::bail!("unknown chat harness `{runner}`");
@@ -108,13 +116,14 @@ impl Board {
                 params![id, format!("{runner}-{n}")],
                 |r| r.get(0),
             )?;
-            if !taken {
+            if !taken && super::instances::lookup(&tx, &format!("{runner}-{n}"))?.is_none() {
                 break;
             }
             n += 1;
         }
         let peer = format!("{runner}-{n}");
         let id = dm_channel_id(&peer);
+        super::assignments::chat(&tx, &peer, path)?;
         tx.execute(
             "INSERT INTO chat_agents (peer, runner, model, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![peer, runner, model, now],
@@ -161,9 +170,11 @@ impl Board {
     pub fn archive_dm(&mut self, peer: &str) -> Result<ArchiveOutcome> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let key = super::instances::canonical(&tx, peer)?;
+        let peer = key.as_str();
         let id: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT id, archived_at FROM channels WHERE kind = 'dm' AND peer = ?1",
+                "SELECT id, archived_at FROM channels WHERE kind = 'dm' AND coalesce(peer_instance_id,peer) = ?1",
                 [peer],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -182,18 +193,18 @@ impl Board {
         let (wakes_dropped, timers_cancelled) = if is_chat_agent {
             let wakes = tx.execute(
                 "UPDATE wakes SET status = 'done', processed_at = ?2
-                 WHERE target = ?1 AND status = 'pending'",
+                 WHERE coalesce(target_instance_id,target) = ?1 AND status = 'pending'",
                 params![peer, now],
             )?;
             let timers = tx.execute(
-                "UPDATE timers SET status = 'cancelled' WHERE target = ?1 AND status = 'pending'",
+                "UPDATE timers SET status = 'cancelled' WHERE coalesce(target_instance_id,target) = ?1 AND status = 'pending'",
                 [peer],
             )?;
             (wakes, timers)
         } else {
             let wakes = tx.execute(
                 "UPDATE wakes SET status = 'done', processed_at = ?3
-                 WHERE target = ?1 AND channel_id = ?2 AND status = 'pending'",
+                 WHERE coalesce(target_instance_id,target) = ?1 AND channel_id = ?2 AND status = 'pending'",
                 params![peer, id, now],
             )?;
             (wakes, 0)
@@ -213,9 +224,10 @@ impl Board {
     /// Clears `archived_at` on the DM with `peer`. Returns whether it was archived. Callers
     /// refuse chat agents first: their archive is final (ADR 027 §4).
     pub fn unarchive_dm(&mut self, peer: &str) -> Result<bool> {
+        let peer = super::instances::canonical(self.conn(), peer)?;
         let n = self.conn().execute(
             "UPDATE channels SET archived_at = NULL
-             WHERE kind = 'dm' AND peer = ?1 AND archived_at IS NOT NULL",
+             WHERE kind = 'dm' AND coalesce(peer_instance_id,peer) = ?1 AND archived_at IS NOT NULL",
             [peer],
         )?;
         Ok(n > 0)
@@ -225,8 +237,8 @@ impl Board {
     pub fn open_turns_in_archived_chats(&self) -> Result<Vec<TurnRun>> {
         let mut stmt = self.conn().prepare(
             "SELECT t.* FROM turn_runs t
-             JOIN chat_agents a ON a.peer = t.actor
-             JOIN channels c ON c.kind = 'dm' AND c.peer = t.actor
+             JOIN chat_agents a ON a.peer = t.instance_id
+             JOIN channels c ON c.kind = 'dm' AND c.peer_instance_id = t.instance_id
              WHERE t.ended_at IS NULL AND c.archived_at IS NOT NULL
              ORDER BY t.started_at ASC",
         )?;
@@ -240,8 +252,11 @@ impl Board {
     pub fn drop_pending_wakes_for_target(&mut self, target: &str) -> Result<usize> {
         let n = self.conn().execute(
             "UPDATE wakes SET status = 'done', processed_at = ?2
-             WHERE target = ?1 AND status = 'pending'",
-            params![target, now_rfc3339()],
+             WHERE coalesce(target_instance_id,target) = ?1 AND status = 'pending'",
+            params![
+                super::instances::canonical(self.conn(), target)?,
+                now_rfc3339()
+            ],
         )?;
         Ok(n)
     }
@@ -317,6 +332,7 @@ mod tests {
             "claude-11"
         );
         // A legacy role DM that predates the reservation occupies `dm-codex-1`.
+        board.seed_reactive("codex-1");
         board.ensure_dm_channel("codex-1").unwrap();
         assert_eq!(
             board.create_chat_agent("codex", None).unwrap().0.peer,
@@ -337,6 +353,15 @@ mod tests {
             .unwrap();
         board
             .enqueue_wake("director", "mention", Some("general"), None)
+            .unwrap();
+        board
+            .conn()
+            .execute_batch(
+                "INSERT INTO instance_names VALUES('old-chat','claude-1');
+            UPDATE channels SET peer='old-chat' WHERE peer_instance_id='claude-1';
+            UPDATE timers SET target='old-chat' WHERE target_instance_id='claude-1';
+            UPDATE wakes SET target='old-chat' WHERE target_instance_id='claude-1';",
+            )
             .unwrap();
         let out = board.archive_dm("claude-1").unwrap();
         assert!(!out.already_archived);

@@ -119,7 +119,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
 
 fn commit_and_verify_build(svc: &Service, slug: &str) {
     let detail = svc.build_show(Some(slug)).unwrap();
-    let wt = PathBuf::from(&detail.build.worktree_path);
+    let wt = PathBuf::from(detail.build.worktree_path.as_deref().unwrap());
     fs::write(wt.join(format!("{slug}.txt")), "feature change\n").unwrap();
     run_git(&wt, &["add", "."]);
     run_git(&wt, &["commit", "-m", "implement feature"]);
@@ -1225,7 +1225,7 @@ intake_wake = true
     let director_wakes = |board: &autobuild::board::Board| -> Vec<(String, Option<i64>)> {
         board
             .conn()
-            .prepare("SELECT reason, message_id FROM wakes WHERE target = 'director' ORDER BY id")
+            .prepare("SELECT reason, message_id FROM wakes WHERE coalesce(target_instance_id, target) = 'director' ORDER BY id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
@@ -2850,4 +2850,184 @@ fn upgrade_ticket_filing_holds_lock_across_external_create() {
         .filter(|v| v["title"].as_str().is_some_and(is_upgrade))
         .count();
     assert_eq!(upstream, 1);
+}
+
+#[test]
+fn normalized_claim_race_and_rebound_abort() {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let trace = root.join("calls");
+    let config = |ns: &str| {
+        let args = adapter_cmd_args(
+            &root.join(format!("{ns}.json")),
+            &["--trace-file", trace.to_str().unwrap()],
+        );
+        write_config(
+            root,
+            &format!(
+                "base_branch='main'\n[tickets]\nsource='command'\nnamespace='{ns}'\ncommand={}\n",
+                toml_string_array(&args)
+            ),
+        );
+    };
+    config("shop");
+    let service = || support::service_for_repo(root.into(), "director".into(), None).unwrap();
+    service()
+        .ticket_create("First", "body", "ready", None)
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let winners = thread::scope(|scope| {
+        let threads = ["gh#01", "1"].map(|id| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let svc = service();
+                barrier.wait();
+                svc.build_start(id, None, None)
+            })
+        });
+        threads
+            .into_iter()
+            .filter_map(|h| h.join().unwrap().ok())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    let updates = || {
+        trace_lines(&trace)
+            .into_iter()
+            .filter(|m| m == "ticket.update")
+            .count()
+    };
+    assert_eq!(updates(), 1);
+    config("docs");
+    service()
+        .ticket_create("Second", "body", "ready", None)
+        .unwrap();
+    let abort = service().build_abort(&winners[0].slug, None).unwrap();
+    assert!(
+        abort
+            .warnings
+            .iter()
+            .any(|w| w.contains("different or unresolved tracker"))
+    );
+    assert_eq!(updates(), 1);
+    let board = service().open_board().unwrap();
+    assert_eq!(board.list_tickets(None).unwrap().len(), 1);
+    assert_eq!(board.list_tickets(None).unwrap()[0].title, "Second");
+}
+
+#[test]
+fn abort_skips_external_reset_after_lease_or_attempt_loss() {
+    for (change, warning) in [
+        (
+            "UPDATE channels SET build_id=NULL WHERE build_id=NEW.id",
+            "superseded ticket attempt",
+        ),
+        (
+            "UPDATE leases SET holder='replacement' WHERE resource='reset:'||NEW.ticket_id",
+            "lost ticket reset lease",
+        ),
+    ] {
+        let tmp = init_temp_repo("main");
+        let root = tmp.path();
+        let trace = root.join("trace");
+        let args = adapter_cmd_args(
+            &root.join("state.json"),
+            &["--trace-file", trace.to_str().unwrap()],
+        );
+        write_config(
+            root,
+            &format!(
+                "base_branch='main'\n[tickets]\nsource='command'\ncommand={}\n",
+                toml_string_array(&args)
+            ),
+        );
+        let svc = support::service_for_repo(root.into(), "director".into(), None).unwrap();
+        let t = svc
+            .ticket_create("External", "body", "ready", None)
+            .unwrap();
+        let build = svc.build_start(&t.id, None, None).unwrap();
+        let b = svc.open_board().unwrap();
+        b.conn().execute_batch(&format!("CREATE TRIGGER supersede AFTER UPDATE OF status ON builds WHEN NEW.status='aborted' BEGIN {change}; END;")).unwrap();
+        let abort = svc.build_abort(&build.slug, None).unwrap();
+        assert!(
+            abort.warnings.iter().any(|w| w.contains(warning)),
+            "{:?}",
+            abort.warnings
+        );
+        assert_eq!(
+            trace_lines(&trace)
+                .iter()
+                .filter(|m| *m == "ticket.update")
+                .count(),
+            1
+        );
+        assert_eq!(
+            b.get_active_lease(&format!("reset:{}", t.id))
+                .unwrap()
+                .is_some(),
+            change.contains("replacement")
+        );
+    }
+}
+
+#[test]
+fn watch_cannot_commit_after_fencing_while_waiting_for_writer() {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    let events = root.join("events");
+    let cursor = root.join("cursor");
+    let trace = root.join("trace");
+    let args = adapter_cmd_args(
+        &root.join("state.json"),
+        &[
+            "--events-file",
+            events.to_str().unwrap(),
+            "--events-cursor-file",
+            cursor.to_str().unwrap(),
+            "--trace-file",
+            trace.to_str().unwrap(),
+        ],
+    );
+    write_config(
+        root,
+        &format!(
+            "base_branch='main-v2'\n[tickets]\nsource='command'\ncommand={}\n",
+            toml_string_array(&args)
+        ),
+    );
+    let svc = support::service_for_repo(root.into(), "director".into(), None).unwrap();
+    svc.init(false).unwrap();
+    let mut sup = Supervisor::new(root.into(), svc.config.clone());
+    sup.tick_once().unwrap();
+    let send = |id| {
+        append_jsonl(
+            &events,
+            &json!({"method":"event.ticket_upserted","params":{"ticket":me_ticket(id,"alice","2026-12-01T00:01:00Z")}}),
+        )
+    };
+    let mut b = svc.open_board().unwrap();
+    send("#1");
+    assert!(wait_until(Duration::from_secs(5), || b
+        .get_ticket("#1")
+        .unwrap()
+        .is_some()));
+    let first = fs::read(&cursor).unwrap();
+    let tx = b.write_tx().unwrap();
+    send("#2");
+    assert!(wait_until(Duration::from_secs(5), || fs::read(&cursor)
+        .is_ok_and(|v| v != first)));
+    sup.fenced_flag_for_tests()
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tx.commit().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || trace_lines(&trace)
+        .contains(&"watch.stop".into())));
+    sup.tick_once().unwrap();
+    assert!(b.get_ticket("#2").unwrap().is_none());
+    assert_eq!(
+        trace_lines(&trace)
+            .iter()
+            .filter(|m| *m == "watch.start")
+            .count(),
+        1
+    );
 }

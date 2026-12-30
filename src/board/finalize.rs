@@ -141,7 +141,7 @@ impl ShaKind {
         })
     }
 
-    /// Whether the SHA is the landing commit itself (and may overwrite `builds.head_sha`).
+    /// Whether the SHA is the landing commit itself (and may overwrite `changes.head_sha`).
     pub fn is_landing_commit(self) -> bool {
         matches!(self, Self::LocalMergeCommit | Self::ForgeMergeCommit)
     }
@@ -212,7 +212,7 @@ pub struct FinalizeCommit {
     pub summary: String,
     pub merged_sha: Option<String>,
     pub sha_kind: ShaKind,
-    /// `merge_approved_sha` when none is recorded yet (COALESCE keeps a queued approval).
+    /// Source revision, independent of the landing commit.
     pub approved_sha: Option<String>,
     /// The landing went through a PR: the only case that sets `pr_state = 'merged'` (even
     /// without linkage). A local landing keeps the cached forge state; the journal's
@@ -252,6 +252,10 @@ impl FinalizeCommit {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuildFinalization {
+    #[serde(skip)]
+    pub change_id: String,
+    #[serde(skip)]
+    pub parent_change_id: Option<String>,
     pub build_id: String,
     pub source: String,
     pub actor: String,
@@ -323,6 +327,8 @@ fn row_to_finalization(row: &Row<'_>) -> rusqlite::Result<BuildFinalization> {
     let approval_json: String = row.get("approval_context_json")?;
     let owed_json: String = row.get("owed_intake_json")?;
     Ok(BuildFinalization {
+        change_id: row.get("change_id")?,
+        parent_change_id: row.get("parent_change_id")?,
         build_id: row.get("build_id")?,
         source: row.get("source")?,
         actor: row.get("actor")?,
@@ -481,6 +487,14 @@ impl Board {
         guard: Option<&str>,
         commit: &FinalizeCommit,
     ) -> Result<Guarded<CommitOutcome>> {
+        self.commit_change(guard, commit, None)
+    }
+    pub(crate) fn commit_change(
+        &mut self,
+        guard: Option<&str>,
+        commit: &FinalizeCommit,
+        selected: Option<&super::Change>,
+    ) -> Result<Guarded<CommitOutcome>> {
         let tx = self.write_tx()?;
         // Stamped under the write lock so `created_at` orders after every launch that
         // committed first (a pre-lock stamp can predate a launch that won the lock race).
@@ -490,12 +504,61 @@ impl Board {
         }
         let build = tx
             .query_row(
-                "SELECT * FROM builds WHERE id = ?1 OR slug = ?1",
+                "SELECT * FROM build_compat WHERE id = ?1 OR slug = ?1",
                 params![commit.build_id],
                 row_to_build,
             )
             .optional()?
             .with_context(|| format!("build not found: {}", commit.build_id))?;
+        super::coordination::no_pending(&tx, &build.id)?;
+        let change = match selected {
+            Some(c) => super::changes::by_id(&tx, &c.id)?,
+            None => super::require_single_change_tx(&tx, &build.id)?,
+        };
+        anyhow::ensure!(
+            change.build_id == build.id && change.landing_state != "aborted",
+            "foreign or aborted change"
+        );
+        if change.landing_state == "merged" {
+            return Ok(Guarded::Done(CommitOutcome::AlreadyMerged {
+                build: change.project(build),
+                journal: Self::journal_for(&tx, &change.id)?,
+            }));
+        }
+        if let Some(c) = selected {
+            let external = matches!(
+                commit.source,
+                FinalizeSource::MergeComplete | FinalizeSource::ForgeEvent
+            );
+            // A watch may invalidate a queue while reporting a newer external landing.
+            anyhow::ensure!(
+                c.same_binding(&change)
+                    && (c.landing_state == change.landing_state
+                        || (external
+                            && c.landing_state == "queued"
+                            && change.landing_state == "active")),
+                "change binding or landing state changed"
+            );
+            if commit.pr_backed {
+                let identity = |row: &super::Change| super::forge::PrIdentity {
+                    number: row.pr_number,
+                    url: row.pr_url.clone(),
+                };
+                let requested = identity(c);
+                let current = identity(&change);
+                // Legacy branch discovery can have no link at either snapshot.
+                anyhow::ensure!(
+                    (requested == current || requested.still_names(&current))
+                        && !matches!((commit.pr_number, current.number), (Some(a), Some(b)) if a != b)
+                        && (external
+                            || c.pr_head_sha == change.pr_head_sha
+                            || change.pr_head_sha == commit.approved_sha),
+                    "change or PR binding changed"
+                );
+            }
+            change.check_destination(&tx, external)?;
+        }
+        let terminal = build.completion_mode == "automatic" && build.change_count == 1;
         match build.status.as_str() {
             "aborted" => bail!("cannot merge `{}`: build is aborted", build.slug),
             "merged" => {
@@ -508,75 +571,133 @@ impl Board {
             _ => {}
         }
 
-        Self::drain_build_work_tx(&tx, &build.id, &build.slug, "cancelled: build merged", &now)?;
+        let direct = commit.approval != ApprovalContext::default();
+        let queued = if !direct
+            && commit.pr_backed
+            && commit.sha_kind != ShaKind::Forced
+            && commit.approved_sha.is_some()
+            && commit.approved_sha == change.merge_approved_sha
+            && commit.pr_number == change.pr_number
+        {
+            super::forge::queued_for_change(&tx, &change)?
+        } else {
+            None
+        };
+        // A signed legacy queue can preserve a waiver without a recorded tree.
+        let authorized = direct || queued.is_some();
+        let (approval, tree, actor, at) = if let Some(a) = queued {
+            (
+                a,
+                super::evidence::check(&tx, "queue", &change.id)?,
+                change.merge_approved_by.as_deref(),
+                change.merge_approved_at.as_deref(),
+            )
+        } else if direct {
+            let tree = change.check_approval(
+                &tx,
+                &commit.approval,
+                &commit.actor,
+                commit.approved_sha.as_deref(),
+            )?;
+            (
+                commit.approval.clone(),
+                Some(tree),
+                Some(commit.actor.as_str()),
+                Some(now.as_str()),
+            )
+        } else {
+            // Preserve the external landing actor for display, without approval authority.
+            (
+                ApprovalContext::default(),
+                None,
+                commit
+                    .actor
+                    .starts_with("forge:")
+                    .then_some(commit.actor.as_str()),
+                None,
+            )
+        };
+        let approved = commit.approved_sha.as_deref().filter(|_| authorized);
+        if terminal {
+            Self::drain_build_work_tx(
+                &tx,
+                &build.id,
+                &build.slug,
+                "cancelled: build merged",
+                &now,
+            )?;
+        }
 
         let known_merged_sha = commit
             .sha_kind
             .is_landing_commit()
             .then_some(commit.merged_sha.as_deref())
             .flatten();
-        let changed = tx.execute(
-            "UPDATE builds
-             SET status = 'merged', stage = 'merged', summary = ?2,
-                 head_sha = COALESCE(?3, head_sha),
-                 merge_approved_by = COALESCE(merge_approved_by, ?4),
-                 merge_approved_sha = COALESCE(merge_approved_sha, ?5),
-                 merge_approved_at = COALESCE(merge_approved_at, ?6),
-                 pr_state = CASE WHEN ?7 THEN 'merged' ELSE pr_state END,
-                 blocked_reason = NULL, updated_at = ?6
-             WHERE id = ?1 AND status NOT IN ('merged', 'aborted')",
-            params![
-                build.id,
-                commit.summary,
-                known_merged_sha,
-                commit.actor,
-                commit.approved_sha,
-                now,
-                commit.pr_backed
-            ],
-        )?;
-        if changed != 1 {
-            bail!("build `{}` changed during finalization commit", build.slug);
-        }
-
-        // Board-only effects, atomic with the commit (moved verbatim from the pre-T-63 path).
-        let mut newly_unblocked = Vec::new();
-        if let Some(tid) = build.ticket_id.as_deref() {
-            tx.execute(
-                "UPDATE tickets
-                 SET status = 'done',
-                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
-                 WHERE id = ?1",
-                params![tid, now],
-            )?;
-            tx.execute(
-                "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
-                params![tid],
-            )?;
-            tx.execute(
-                "DELETE FROM leases WHERE resource = ?1",
-                params![format!("ticket:{tid}")],
-            )?;
-            newly_unblocked = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
-        }
         tx.execute(
-            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+            "UPDATE changes SET landing_state='merged',head_sha=coalesce(?,head_sha),
+          merge_approved_by=?,merge_approved_sha=?,merge_approved_at=?,merge_approval_json=NULL,
+          pr_state=CASE WHEN ? THEN 'merged' ELSE pr_state END,
+          pr_number=coalesce(pr_number,?),pr_head_sha=CASE WHEN ? THEN coalesce(?,pr_head_sha) ELSE pr_head_sha END
+          WHERE id=? AND landing_state IN ('active','queued')",
             params![
-                format!("merge:{}", build.target_branch),
-                format!("merge:{}", build.slug)
+                known_merged_sha,
+                actor,
+                approved,
+                at,
+                commit.pr_backed,commit.pr_number,commit.pr_backed,commit.approved_sha,
+                change.id
             ],
         )?;
+        tx.execute(
+            "DELETE FROM evidence WHERE kind='queue' AND subject=?",
+            [&change.id],
+        )?;
+        let mut newly_unblocked = Vec::new();
+        if terminal {
+            let changed=tx.execute("UPDATE builds SET status='merged',stage='merged',summary=?,blocked_reason=NULL,updated_at=?
+        WHERE id=? AND status NOT IN ('merged','aborted')",params![commit.summary,now,build.id])?;
+            if changed != 1 {
+                bail!("build `{}` changed during finalization commit", build.slug);
+            }
 
-        let parent_build_id: Option<String> = tx
+            // Board-only effects, atomic with the commit (moved verbatim from the pre-T-63 path).
+
+            if let Some(tid) = build.ticket_id.as_deref() {
+                newly_unblocked = super::terminal::finish_ticket(&tx, &build, tid, &now)?;
+            }
+            // Only the compatibility API owns the historical un-tokenized lease.
+            if selected.is_none() {
+                tx.execute(
+                    "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
+                    params![
+                        format!("merge:{}", change.target_branch),
+                        format!("merge:{}", build.slug)
+                    ],
+                )?;
+            }
+        }
+        let parent: Option<(String, bool)> = tx
             .query_row(
-                "SELECT id FROM builds
-                 WHERE branch = ?1 AND status NOT IN ('merged', 'aborted') AND id != ?2
-                 ORDER BY created_at DESC LIMIT 1",
-                params![build.target_branch, build.id],
-                |r| r.get(0),
+                "SELECT b.id, b.status NOT IN ('merged','aborted') AND c.landing_state IN ('active','queued')
+                 FROM changes c JOIN builds b ON b.id=c.build_id
+                 WHERE c.id=? AND c.repository_id=? AND c.branch=?",
+                params![
+                    change.integration_change_id,
+                    change.repository_id,
+                    change.target_branch
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let ticket_state = if commit.ticket_external && build.ticket_id.is_some() {
+        let parent_build_id = parent.as_ref().map(|(id, _)| id);
+        let parent_active = matches!(parent, Some((_, true)));
+        if let Some((parent, true)) = &parent {
+            super::coordination::no_pending(&tx, parent)?;
+        }
+        let ticket_state = if tx
+            .prepare("SELECT 1 FROM tickets WHERE id=? AND source!='local'")?
+            .exists([&build.ticket_id])?
+        {
             STEP_PENDING
         } else {
             STEP_NOT_APPLICABLE
@@ -587,18 +708,10 @@ impl Board {
             } else {
                 STEP_NOT_APPLICABLE
             };
-        let parent_state = if parent_build_id.is_some() {
+        let parent_state = if parent_active {
             STEP_PENDING
         } else {
             STEP_NOT_APPLICABLE
-        };
-        // A queued forge approval (auto-merge / merge queue) authorized this landing when the
-        // committing path (event / `merge complete`) carries no approval of its own: transfer
-        // it into the journal in this same transaction.
-        let approval = if commit.approval == ApprovalContext::default() {
-            super::forge::queued_merge_approval_conn(&tx, &build.id)?.unwrap_or_default()
-        } else {
-            commit.approval.clone()
         };
         let owed: Vec<&str> = newly_unblocked.iter().map(|t| t.id.as_str()).collect();
         let intake_state = if owed.is_empty() {
@@ -611,9 +724,9 @@ impl Board {
                 build_id, source, actor, merged_sha, sha_kind, pr_number, merged_by,
                 target_branch, parent_build_id, created_at, approval_context_json,
                 owed_intake_json, cleanup_state, ticket_state, refresh_state, parent_state,
-                intake_state, notices_state)
+                intake_state, notices_state,change_id,parent_change_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?14, ?15,
-                     ?16, 'pending')",
+                     ?16, 'pending',?17,?18)",
             params![
                 build.id,
                 commit.source.as_str(),
@@ -622,24 +735,117 @@ impl Board {
                 commit.sha_kind.as_str(),
                 commit.pr_number,
                 commit.merged_by,
-                build.target_branch,
+                change.target_branch,
                 parent_build_id,
                 now,
-                serde_json::to_string(&approval)?,
+                if authorized {
+                    serde_json::to_string(&approval)?
+                } else {
+                    "{}".to_owned()
+                },
                 serde_json::to_string(&owed)?,
                 ticket_state,
                 refresh_state,
                 parent_state,
-                intake_state
+                intake_state,
+                change.id,
+                change.integration_change_id
             ],
         )?;
-        let journal = Self::get_build_finalization_conn(&tx, &build.id)?
+        super::evidence::seal(&tx, "journal", &change.id, tree.as_deref())?;
+        if !terminal {
+            tx.execute(
+                "UPDATE build_finalizations SET cleanup_state='not_applicable',cleanup_result=?,
+                 ticket_state='not_applicable',refresh_state='not_applicable',parent_state=?,
+                 intake_state='not_applicable',notices_state='done',completed_at=? WHERE change_id=?",
+                params![(!change.owns_worktree).then_some("external"),
+                        if parent_active {STEP_DONE}else{STEP_NOT_APPLICABLE},now,change.id])?;
+            let body = format!(
+                "Landed {}/{} into {} at {}. Build remains open.{}",
+                build.slug,
+                crate::forge::ForgeText(&change.name),
+                crate::forge::ForgeText(&change.target_branch),
+                crate::forge::ForgeText(commit.merged_sha.as_deref().unwrap_or("unknown")),
+                crate::forge::neutralize_mentions(&crate::finalize::approval_notes(&approval))
+            );
+            let quiet = super::PostOptions {
+                build_id: Some(&build.id),
+                suppress_mentions: true,
+                suppress_lead_wake: true,
+                suppress_director_wake: true,
+                ..Default::default()
+            };
+            for channel in [
+                Some("merges".to_owned()),
+                super::queries::channel_for_build_conn(&tx, &build.id)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                Self::post_message_with_options_tx(
+                    &tx,
+                    &channel,
+                    None,
+                    &commit.actor,
+                    &body,
+                    &[],
+                    quiet,
+                    &now,
+                )?;
+            }
+            if let (Some((parent, true)), Some(id)) = (&parent, &change.integration_change_id) {
+                let head = if commit.source.is_remote() {
+                    None
+                } else {
+                    known_merged_sha
+                };
+                let update = Self::record_integration_child_merged_tx(&tx, id, head, &now)?;
+                let result = crate::finalize::ParentResult {
+                    slug: update.parent.slug.clone(),
+                    verify_invalidated: update.verify_invalidated,
+                    ..Default::default()
+                };
+                tx.execute(
+                    "UPDATE build_finalizations SET parent_result=? WHERE change_id=?",
+                    params![serde_json::to_string(&result)?, change.id],
+                )?;
+                if let Some(ch) = super::queries::channel_for_build_conn(&tx, parent)? {
+                    let instruction = if head.is_none() {
+                        "Run git pull --ff-only before verifying."
+                    } else {
+                        ""
+                    };
+                    let name =
+                        crate::forge::neutralize_mentions(&super::changes::by_id(&tx, id)?.name);
+                    let notice = format!(
+                        "@lead:{} {body} {instruction} Re-verify --change {name}. Remaining children: {}",
+                        update.parent.slug,
+                        crate::forge::neutralize_mentions(&update.active_children.join(", "))
+                    );
+                    Self::post_message_with_options_tx(
+                        &tx,
+                        &ch,
+                        None,
+                        "system",
+                        &notice,
+                        &[],
+                        super::PostOptions {
+                            build_id: Some(parent),
+                            ..Default::default()
+                        },
+                        &now,
+                    )?;
+                }
+            }
+        }
+        let journal = Self::journal_for(&tx, &change.id)?
             .context("finalization journal missing after insert")?;
         let build = tx.query_row(
-            "SELECT * FROM builds WHERE id = ?1",
+            "SELECT * FROM build_compat WHERE id = ?1",
             params![build.id],
             row_to_build,
         )?;
+        let build = super::changes::by_id(&tx, &change.id)?.project(build);
         tx.commit()?;
         Ok(Guarded::Done(CommitOutcome::Committed {
             build,
@@ -648,17 +854,43 @@ impl Board {
         }))
     }
 
+    pub(crate) fn journal_for(
+        db: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<Option<BuildFinalization>> {
+        let row = db
+            .query_row(
+                "SELECT * FROM build_finalizations WHERE change_id=?",
+                [id],
+                row_to_finalization,
+            )
+            .optional()?;
+        if let Some(j) = &row {
+            Self::validate_journal(db, j)?;
+        }
+        Ok(row)
+    }
     fn get_build_finalization_conn(
         conn: &rusqlite::Connection,
         build_id: &str,
     ) -> Result<Option<BuildFinalization>> {
-        conn.query_row(
-            "SELECT * FROM build_finalizations WHERE build_id = ?1",
-            params![build_id],
-            row_to_finalization,
-        )
-        .optional()
-        .map_err(Into::into)
+        let mut stmt = conn.prepare(
+            "SELECT * FROM build_finalizations
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
+        )?;
+        let mut rows = stmt.query([build_id])?;
+        let result = rows.next()?.map(row_to_finalization).transpose()?;
+        if let Some(row) = &result {
+            Self::validate_journal(conn, row)?;
+        }
+        Ok(result)
+    }
+    fn validate_journal(conn: &rusqlite::Connection, row: &BuildFinalization) -> Result<()> {
+        super::evidence::check(conn, "journal", &row.change_id)?;
+        if let Some(id) = row.approval.receipt_id.as_deref() {
+            super::evidence::check(conn, "receipt", id)?;
+        }
+        Ok(())
     }
 
     pub fn get_build_finalization(&self, build_id: &str) -> Result<Option<BuildFinalization>> {
@@ -668,7 +900,8 @@ impl Board {
     /// Incomplete journal rows. `due_only` skips rows whose `next_attempt_at` is in the future.
     pub fn list_incomplete_finalizations(&self, due_only: bool) -> Result<Vec<BuildFinalization>> {
         let now = now_rfc3339();
-        let mut stmt = self.conn().prepare(
+        let tx = self.conn().unchecked_transaction()?;
+        let mut stmt = tx.prepare(
             "SELECT * FROM build_finalizations
              WHERE completed_at IS NULL
                AND (?1 = 0 OR next_attempt_at IS NULL OR next_attempt_at <= ?2)
@@ -677,6 +910,9 @@ impl Board {
         let rows = stmt
             .query_map(params![due_only, now], row_to_finalization)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in &rows {
+            Self::validate_journal(self.conn(), row)?;
+        }
         Ok(rows)
     }
 
@@ -828,7 +1064,7 @@ pub(crate) fn cas_step_tx(
     to: &str,
 ) -> Result<bool> {
     let sql = format!(
-        "UPDATE build_finalizations SET {col} = ?3 WHERE build_id = ?1 AND {col} = ?2",
+        "UPDATE build_finalizations SET {col} = ?3 WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND {col} = ?2",
         col = step.column()
     );
     Ok(tx.execute(&sql, params![build_id, from, to])? == 1)
@@ -851,7 +1087,7 @@ pub(crate) fn complete_if_settled_tx(
     if all {
         tx.execute(
             "UPDATE build_finalizations SET completed_at = ?2, next_attempt_at = NULL
-             WHERE build_id = ?1 AND completed_at IS NULL",
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND completed_at IS NULL",
             params![build_id, now],
         )?;
     }
@@ -875,7 +1111,7 @@ pub(crate) fn append_last_error_tx(
         "UPDATE build_finalizations
          SET last_error = CASE WHEN last_error IS NULL OR last_error = '' THEN ?2
                                ELSE last_error || char(10) || ?2 END
-         WHERE build_id = ?1",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         params![build_id, warning],
     )?;
     Ok(())
@@ -887,7 +1123,7 @@ pub(crate) fn schedule_retry_tx(tx: &Transaction<'_>, build_id: &str, at: &str) 
         "UPDATE build_finalizations
          SET next_attempt_at = CASE WHEN next_attempt_at IS NULL OR next_attempt_at > ?2 THEN ?2
                                     ELSE next_attempt_at END
-         WHERE build_id = ?1",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
         params![build_id, at],
     )?;
     Ok(())
@@ -900,7 +1136,7 @@ pub(crate) fn record_cleanup_done_tx(
 ) -> Result<bool> {
     let n = tx.execute(
         "UPDATE build_finalizations SET cleanup_state = 'done', cleanup_result = ?2
-         WHERE build_id = ?1 AND cleanup_state = 'pending'",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND cleanup_state = 'pending'",
         params![build_id, result],
     )?;
     Ok(n == 1)
@@ -915,7 +1151,7 @@ pub(crate) fn record_ticket_failure_tx(
     now: &str,
 ) -> Result<TicketFailureOutcome> {
     let attempts: i64 = tx.query_row(
-        "SELECT ticket_attempts FROM build_finalizations WHERE build_id = ?1 AND ticket_state = 'pending'",
+        "SELECT ticket_attempts FROM build_finalizations WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
         params![build_id],
         |r| r.get(0),
     )?;
@@ -924,7 +1160,7 @@ pub(crate) fn record_ticket_failure_tx(
         tx.execute(
             "UPDATE build_finalizations
              SET ticket_attempts = ?2, ticket_state = 'failed', last_error = ?3
-             WHERE build_id = ?1 AND ticket_state = 'pending'",
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
             params![build_id, attempts, failure.error],
         )?;
         Board::post_message_with_options_tx(
@@ -934,7 +1170,10 @@ pub(crate) fn record_ticket_failure_tx(
             "system",
             failure.final_warning,
             &[],
-            super::PostOptions::default(),
+            super::PostOptions {
+                build_id: Some(build_id),
+                ..Default::default()
+            },
             now,
         )?;
         return Ok(TicketFailureOutcome::Failed { attempts });
@@ -942,7 +1181,7 @@ pub(crate) fn record_ticket_failure_tx(
     let backoff = failure.backoff_base_secs.max(0) * (1i64 << (attempts - 1).clamp(0, 16));
     tx.execute(
         "UPDATE build_finalizations SET ticket_attempts = ?2, last_error = ?3
-         WHERE build_id = ?1 AND ticket_state = 'pending'",
+         WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1) AND ticket_state = 'pending'",
         params![build_id, attempts, failure.error],
     )?;
     schedule_retry_tx(tx, build_id, &expiry_after(backoff))?;
@@ -950,7 +1189,12 @@ pub(crate) fn record_ticket_failure_tx(
 }
 
 /// Posts `posts` in the caller's tx (each step's posts commit with its CAS).
-pub(crate) fn post_all_tx(tx: &Transaction<'_>, posts: &[StepPost], now: &str) -> Result<()> {
+pub(crate) fn post_all_tx(
+    tx: &Transaction<'_>,
+    build_id: &str,
+    posts: &[StepPost],
+    now: &str,
+) -> Result<()> {
     for p in posts {
         Board::post_message_with_options_tx(
             tx,
@@ -959,7 +1203,10 @@ pub(crate) fn post_all_tx(tx: &Transaction<'_>, posts: &[StepPost], now: &str) -
             &p.author,
             &p.body,
             &p.attachments,
-            p.options,
+            super::PostOptions {
+                build_id: Some(build_id),
+                ..p.options
+            },
             now,
         )?;
     }
@@ -971,6 +1218,16 @@ pub(crate) fn post_all_tx(tx: &Transaction<'_>, posts: &[StepPost], now: &str) -
 pub(crate) fn run_intake_step_tx(
     tx: &Transaction<'_>,
     build_id: &str,
+    owed: &[String],
+    tickets_cfg: &TicketsConfig,
+    now: &str,
+) -> Result<Vec<String>> {
+    let announced = announce_tx(tx, owed, tickets_cfg, now)?;
+    cas_step_tx(tx, build_id, FinalizeStep::Intake, STEP_PENDING, STEP_DONE)?;
+    Ok(announced)
+}
+pub(crate) fn announce_tx(
+    tx: &Transaction<'_>,
     owed: &[String],
     tickets_cfg: &TicketsConfig,
     now: &str,
@@ -1000,6 +1257,5 @@ pub(crate) fn run_intake_step_tx(
             announced.push(ticket.id.clone());
         }
     }
-    cas_step_tx(tx, build_id, FinalizeStep::Intake, STEP_PENDING, STEP_DONE)?;
     Ok(announced)
 }

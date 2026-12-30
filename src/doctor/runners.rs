@@ -29,6 +29,16 @@ enum Need {
 /// Every (scope, runner) pair the config can launch: each role (including `director`) and the
 /// Director fallback.
 fn configured_runners(config: &Config) -> Vec<(String, String)> {
+    if let Some(rs) = &config.roster {
+        let mut out = Vec::new();
+        for (n, r) in rs.iter() {
+            out.push((n.to_owned(), r.launch.runner.clone()));
+            if let Some(f) = r.project_lead.as_ref().and_then(|d| d.fallback.as_ref()) {
+                out.push((format!("{n}.fallback"), f.runner.clone()))
+            }
+        }
+        return out;
+    }
     let mut out: Vec<(String, String)> = ALL_ROLES
         .iter()
         .map(|role| (role.to_string(), config.resolve_role(role).runner))

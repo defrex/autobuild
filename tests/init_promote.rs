@@ -365,6 +365,15 @@ fn json_promotion_is_one_document_and_restore_commands_work() {
 }
 
 #[test]
+fn promotion_seeds_from_the_validated_primary_without_prior_state() {
+    let env = Env::new();
+    fs::remove_file(env.root().join(".autobuild/board.db")).unwrap();
+    env.promote_json();
+    let board = autobuild::board::Board::open(&env.root().join(".autobuild/board.db")).unwrap();
+    assert!(board.instance("director").unwrap().is_none());
+}
+
+#[test]
 fn a_fresh_clone_uses_the_committed_shared_setup() {
     let env = Env::new();
     env.promote_json();
@@ -395,6 +404,13 @@ fn a_fresh_clone_uses_the_committed_shared_setup() {
     );
     let out = env.ab_at(&clone, &["init", "--no-agent"]);
     assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        autobuild::board::Board::open(&clone.join(".autobuild/board.db"))
+            .unwrap()
+            .instance("director")
+            .unwrap()
+            .is_none()
+    );
     assert!(status(&clone).is_empty(), "{:?}", status(&clone));
 }
 

@@ -22,6 +22,7 @@ use super::StopToken;
 pub const STRIPPED_ENV: &[&str] = &[
     "AB_ACTOR",
     "AB_ROLE",
+    "AB_INTERACTIVE_TOKEN",
     "AB_BUILD",
     "AB_BUILD_BRANCH",
     "AB_TARGET_BRANCH",
@@ -43,6 +44,7 @@ const LEADER_SLICE: Duration = Duration::from_millis(20);
 /// One command run.
 #[derive(Debug, Clone)]
 pub struct HookCommandSpec<'a> {
+    pub child: Option<&'a crate::context::Child>,
     pub hook: &'a str,
     pub command: &'a str,
     pub repo_root: &'a Path,
@@ -163,9 +165,13 @@ pub(crate) fn configure_env(cmd: &mut Command, spec: &HookCommandSpec<'_>) {
     for key in STRIPPED_ENV {
         cmd.env_remove(key);
     }
-    cmd.env("AB_HOOK", spec.hook)
-        .env("AB_REPO_ROOT", spec.repo_root)
-        .env("AB_EVENT", spec.event);
+    if let Some(child) = spec.child {
+        child.apply(cmd);
+    } else {
+        crate::context::scrub(cmd);
+        cmd.env("AB_REPO_ROOT", spec.repo_root);
+    }
+    cmd.env("AB_HOOK", spec.hook).env("AB_EVENT", spec.event);
 }
 
 /// Runs `sh -lc <command>` in the repo root in its own process group, writing `input` to its
@@ -213,7 +219,7 @@ pub fn run_hook_command(
     let mut cmd = Command::new("sh");
     cmd.arg("-lc")
         .arg(spec.command)
-        .current_dir(spec.repo_root)
+        .current_dir(spec.child.map_or(spec.repo_root, |c| &c.home))
         .stdin(Stdio::piped())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));

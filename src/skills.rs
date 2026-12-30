@@ -1176,7 +1176,9 @@ pub fn load_custom_skill(
     role: &crate::config::RoleConfig,
 ) -> Result<String> {
     let mut parts = Vec::new();
-    if let Some(path) = custom_skill_path(layout, name, role)?
+    if let Some(skill) = role.skill.as_deref().filter(|s| ALL_ROLES.contains(s)) {
+        parts.push(load_skill(layout, skill)?);
+    } else if let Some(path) = custom_skill_path(layout, name, role)?
         && let Ok(canonical) = path.canonicalize()
     {
         if !canonical.starts_with(layout.repo_root().canonicalize()?) {
@@ -1191,6 +1193,35 @@ pub fn load_custom_skill(
     }
     if parts.is_empty() {
         bail!("custom role {name} needs a readable skill or nonblank prompt");
+    }
+    Ok(parts.join("\n\n---\n\n"))
+}
+
+/// Read from the selected source, never from the assignment's working directory.
+pub fn profile_skill(
+    profile: &crate::config::profile::ResolvedProfile,
+    name: &str,
+) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(path) = profile.skills.get(name) {
+        let source = &profile.origins[&format!("roles.{name}.skill")].base;
+        if let Ok(file) = path.canonicalize() {
+            if !file.starts_with(source.canonicalize()?) {
+                bail!("skill escapes source: {}", path.display());
+            }
+            if let Ok(body) = fs::read_to_string(file) {
+                parts.push(format!("Skill source: {}\n{body}", path.display()));
+            }
+        } else if let Some(body) = default_skill_content(&profile.skill_keys[name]) {
+            parts.push(body.to_owned());
+        }
+    }
+    let role = profile.roster.get(name).context("missing reactive role")?;
+    if let Some(prompt) = role.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        parts.push(prompt.clone());
+    }
+    if parts.is_empty() {
+        bail!("role {name} needs a readable skill or nonblank prompt")
     }
     Ok(parts.join("\n\n---\n\n"))
 }
@@ -1401,6 +1432,9 @@ mod tests {
         "gh pr view <url> --comments",
         "verification evidence",
         "Closes #N",
+        "Never put closing keywords",
+        "Refs #N",
+        "ab build update --change <name> --pr <url>",
     ];
 
     /// Words that would tie a shipped SOP to this repository (or to one forge layout).
@@ -3074,6 +3108,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn guide_live_profile_commands_include_inspection_and_ui() {
+        let cli = guide_text("references/cli.md");
+        let (_, live) = cli.split_once("## Live profile commands").unwrap();
+        let live = live.split("\n## ").next().unwrap();
+        let (supported, rest) = live.split_once("Profiles exclude").unwrap();
+        let exclusions = rest.split('.').next().unwrap();
+        for command in ["build list", "build show", "agent list", "agent show"] {
+            assert!(supported.contains(command), "missing {command}");
+            assert!(!exclusions.contains(command), "{command} excluded");
+        }
+        assert!(supported.contains("ab --profile PATH ui"));
+        assert!(!exclusions.contains("`ui`"));
+    }
+
     /// Fenced code blocks in `text` as `(info string, body)`.
     fn fenced_blocks(text: &str) -> Vec<(String, String)> {
         let mut blocks = Vec::new();
@@ -3106,6 +3155,18 @@ mod tests {
     /// it byte for byte against the tested `examples/runners/pi-runner`.
     const GUIDE_FENCES: &[&str] = &[
         "toml",
+        "toml-roster",
+        "toml-checkout",
+        "toml-profile",
+        "toml-live",
+        "toml-assignments",
+        "sh-assignments",
+        "sh-inspection",
+        "sh-agents",
+        "toml-trackers",
+        "toml-shop",
+        "toml-shop-binding",
+        "toml-private",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3135,13 +3196,17 @@ mod tests {
     /// rejected or warned about.
     #[test]
     fn guide_toml_examples_are_valid() {
-        let path = Path::new("autobuild.toml");
+        let path = Path::new("./autobuild.toml");
+        let source = |body: &str| crate::config::ConfigSources {
+            base: Some(body.as_bytes().to_vec()),
+            ..Default::default()
+        };
         let valid = guide_blocks("toml");
         for (rel, body) in &valid {
-            if let Err(err) = Config::from_toml_bytes(body.as_bytes(), path) {
+            if let Err(err) = Config::from_sources_at(&source(body), path) {
                 panic!("{rel}: invalid 2.0 example: {err:#}\n{body}");
             }
-            let warnings = crate::config::config_warnings_from_bytes(body.as_bytes());
+            let warnings = crate::config::config_warnings_from_sources(&source(body));
             assert!(
                 warnings.is_empty(),
                 "{rel}: example warns {warnings:?}\n{body}"
@@ -3151,14 +3216,133 @@ mod tests {
 
         let legacy = guide_blocks("toml-1x");
         for (rel, body) in &legacy {
-            let rejected = Config::from_toml_bytes(body.as_bytes(), path).is_err();
-            let warned = !crate::config::config_warnings_from_bytes(body.as_bytes()).is_empty();
+            let rejected = Config::from_sources_at(&source(body), path).is_err();
+            let warned = !crate::config::config_warnings_from_sources(&source(body)).is_empty();
             assert!(
                 rejected || warned,
                 "{rel}: a toml-1x example must be rejected or warned by 2.0\n{body}"
             );
         }
         assert!(!legacy.is_empty());
+    }
+
+    #[test]
+    fn multi_directory_instructions_keep_ownership_and_change_selection_explicit() {
+        for role in ALL_ROLES {
+            let text = default_skill_content(role).unwrap();
+            for phrase in [
+                "AB_TURN_ID",
+                "AB_ACTOR",
+                "@lead:<slug>",
+                "ticket:<ticket_ref>",
+                "worktree list",
+            ] {
+                assert!(text.contains(phrase), "{role} missing {phrase}");
+            }
+        }
+        let director = default_skill_content("director").unwrap();
+        let lead = default_skill_content("lead").unwrap();
+        for text in [director, lead] {
+            for phrase in [
+                "--project-lead",
+                "channel_id",
+                "joint acceptance",
+                "automatic single-change",
+                "--change",
+                "--plan-first",
+            ] {
+                assert!(text.contains(phrase), "missing {phrase}");
+            }
+            assert!(!text.contains("finalizes the build automatically"));
+        }
+        assert!(!director.contains("Start each child build with"));
+        assert!(lead.contains("--take-ownership"));
+        let guide = guide_text("SKILL.md");
+        let cookbook = guide_text("references/cookbook.md");
+        for heading in [
+            "One checkout",
+            "Shared Shop",
+            "Private multi-team Board",
+            "Singleton sysadmin",
+            "Delegate work in plain folders",
+        ] {
+            assert!(cookbook.contains(&format!("## {heading}")));
+            assert!(guide.contains(&format!(
+                "cookbook.md#{}",
+                heading.to_lowercase().replace(' ', "-")
+            )));
+        }
+    }
+
+    /// tests/doctor_profile.rs exercises the offline preview and both live bindings.
+    #[test]
+    fn guide_profile_examples_are_covered_by_the_cookbook_fixture() {
+        for tag in ["toml-shop", "toml-shop-binding", "toml-private"] {
+            let blocks = guide_blocks(tag);
+            assert_eq!(blocks.len(), 1, "{tag}");
+            assert_eq!(blocks[0].0, "ab-guide/references/cookbook.md");
+            toml::from_str::<toml::Table>(&blocks[0].1).unwrap();
+        }
+        let assignments = guide_blocks("toml-assignments");
+        assert_eq!(assignments.len(), 1);
+        assert_eq!(assignments[0].0, "ab-guide/references/cookbook.md");
+        toml::from_str::<toml::Table>(&assignments[0].1).unwrap();
+        let trackers = guide_blocks("toml-trackers");
+        assert_eq!(trackers.len(), 1);
+        toml::from_str::<toml::Table>(&trackers[0].1).unwrap();
+        let live = guide_blocks("toml-live");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, "ab-guide/references/cookbook.md");
+        toml::from_str::<toml::Table>(&live[0].1).unwrap();
+        let blocks = guide_blocks("toml-profile");
+        assert_eq!(blocks.len(), 4);
+        for (rel, body) in blocks {
+            assert_eq!(rel, "ab-guide/references/cookbook.md");
+            toml::from_str::<toml::Table>(&body).unwrap();
+        }
+    }
+
+    #[test]
+    fn guide_live_checkout_examples_load() {
+        let blocks = guide_blocks("toml-checkout");
+        assert!(!blocks.is_empty());
+        for (_, body) in blocks {
+            let sources = crate::config::ConfigSources {
+                base: Some(body.as_bytes().to_vec()),
+                ..Default::default()
+            };
+            let cfg = Config::from_sources_at(&sources, Path::new("/shop/autobuild.toml")).unwrap();
+            assert_eq!(cfg.intake_responder.as_deref(), Some("intake"));
+            cfg.roster
+                .as_ref()
+                .unwrap()
+                .validate_for_build("shop-lead")
+                .unwrap();
+            assert!(crate::config::config_warnings_from_sources(&sources).is_empty());
+        }
+    }
+
+    #[test]
+    fn guide_roster_examples_resolve_offline() {
+        use crate::config::roster::RosterDocument;
+        let blocks = guide_blocks("toml-roster");
+        assert!(!blocks.is_empty());
+        for (rel, body) in blocks {
+            let doc: RosterDocument = toml::from_str(&body).unwrap();
+            let checkout = Path::new("/shop");
+            let roster = doc
+                .resolve(checkout)
+                .unwrap_or_else(|e| panic!("{rel}: {e:#}"));
+            roster.validate_for_build("shop-lead").unwrap();
+            let owner = roster.get("shop-lead").unwrap();
+            assert_eq!(owner.launch.runner, "codex");
+            assert!(owner.launch.args.is_empty());
+            assert_eq!(owner.home.as_deref(), Some(checkout));
+            let lead = roster.get("lead").unwrap();
+            assert_eq!(lead.launch.args, ["--verbose"]);
+            assert!(lead.assignment_only && lead.home.is_none());
+            assert_eq!(roster.iter().count(), 2);
+        }
     }
 
     /// Every ```toml-local example is a valid, warning-free `.autobuild/local.toml` on its own.
@@ -3286,7 +3470,18 @@ mod tests {
         use clap::error::ErrorKind as ClapErrorKind;
 
         let valid = guide_ab_invocations("sh");
-        for (rel, line, words) in &valid {
+        let assignment_commands = guide_ab_invocations("sh-assignments");
+        assert_eq!(assignment_commands.len(), 8);
+        let inspection = guide_ab_invocations("sh-inspection");
+        let agents = guide_ab_invocations("sh-agents");
+        assert_eq!(inspection.len(), 3);
+        assert_eq!(agents.len(), 2);
+        for (rel, line, words) in valid
+            .iter()
+            .chain(&assignment_commands)
+            .chain(&inspection)
+            .chain(&agents)
+        {
             if let Err(err) = crate::cli::Cli::try_parse_from(words) {
                 panic!("{rel}: `{line}` does not parse ({words:?}):\n{err}");
             }

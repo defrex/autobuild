@@ -93,6 +93,7 @@ pub struct Logged {
 
 #[derive(Clone, Debug)]
 pub struct Forced {
+    reset_after: Option<Duration>,
     pub op: String,
     pub status: u16,
     pub body: Value,
@@ -436,6 +437,7 @@ impl State {
     /// Forces the next request of `op` (or any op for `"*"`).
     pub fn force(&mut self, op: &str, status: u16, body: Value, headers: &[(&str, String)]) {
         self.forced.push_back(Forced {
+            reset_after: None,
             op: op.into(),
             status,
             body,
@@ -455,6 +457,18 @@ impl State {
             gql_error("RATELIMITED", "Rate limit exceeded"),
             &[("x-ratelimit-requests-reset", reset_ms.to_string())],
         );
+    }
+
+    /// For real-time watches the next full and delta requests can be many
+    /// polls apart. Each injected reset is relative to its own response.
+    pub fn force_live_rate_limit(&mut self, op: &str, delay: Duration) {
+        self.force(
+            op,
+            400,
+            gql_error("RATELIMITED", "Rate limit exceeded"),
+            &[],
+        );
+        self.forced.back_mut().unwrap().reset_after = Some(delay);
     }
 
     pub fn ops(&self) -> Vec<String> {
@@ -669,6 +683,16 @@ impl State {
             let f = self.forced.remove(pos).unwrap();
             if let Some(l) = self.log.last_mut() {
                 l.forced = true;
+            }
+            if let Some(delay) = f.reset_after {
+                let reset = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    + delay;
+                headers.push((
+                    "x-ratelimit-requests-reset".into(),
+                    reset.as_millis().to_string(),
+                ));
             }
             headers.extend(f.headers);
             return (f.status, f.body, headers);

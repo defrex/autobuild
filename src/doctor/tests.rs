@@ -1223,7 +1223,7 @@ fn channel_conflict_checks_report_each_configured_name_that_is_a_build_channel()
                     None,
                     "main",
                     &format!("ab/{slug}"),
-                    "/tmp/wt",
+                    &format!("/tmp/{slug}"),
                     None,
                     10,
                 )

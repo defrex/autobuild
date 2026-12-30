@@ -76,6 +76,7 @@ impl std::error::Error for TempMergeWorktreeError {}
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
+        .env_remove("AB_INTERACTIVE_TOKEN")
         .current_dir(dir)
         .args(args)
         .output()
@@ -89,7 +90,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Ok(output)
 }
 
-fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
     let out = run_git(dir, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -630,6 +631,7 @@ pub fn info_exclude_decides(dir: &Path, rel: &str, patterns: &[String]) -> bool 
 
     let run = || -> Option<Vec<u8>> {
         let mut child = Command::new("git")
+            .env_remove("AB_INTERACTIVE_TOKEN")
             .current_dir(dir)
             .args(["check-ignore", "-v", "-z", "--stdin", "--no-index"])
             .stdin(Stdio::piped())
@@ -1046,6 +1048,7 @@ impl<'a> LocalGit<'a> {
         let context = || format!("failed to run `git {what}` in {}", dir.display());
         let Some(lock) = self.lock else {
             let out = Command::new(self.program())
+                .env_remove("AB_INTERACTIVE_TOKEN")
                 .current_dir(dir)
                 .args(args)
                 .output()
@@ -1066,6 +1069,7 @@ impl<'a> LocalGit<'a> {
             });
         };
         let mut cmd = Command::new(self.program());
+        cmd.env_remove("AB_INTERACTIVE_TOKEN");
         cmd.current_dir(dir).args(LOCAL_MERGE_NO_AUTO).args(args);
         let mut opts = BoundedGit::new(timeout);
         opts.capture_limit = self.stdout_limit;
@@ -1455,6 +1459,45 @@ fn merge_branch_locally_with(
     commit_message: &str,
     temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
 ) -> Result<String> {
+    merge_revision(
+        git,
+        repo_root,
+        target_branch,
+        source_branch,
+        None,
+        commit_message,
+        temp_worktree_root,
+    )
+}
+
+pub(crate) fn merge_approved(
+    root: &Path,
+    target: &str,
+    source: &str,
+    oid: &str,
+    message: &str,
+    lock: Option<&crate::worktree_lock::WorktreeLock>,
+    temp: &dyn Fn() -> Result<PathBuf>,
+) -> Result<String> {
+    merge_revision(
+        LocalGit::new(lock),
+        root,
+        target,
+        source,
+        Some(oid),
+        message,
+        temp,
+    )
+}
+fn merge_revision(
+    git: LocalGit<'_>,
+    repo_root: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    expected: Option<&str>,
+    commit_message: &str,
+    temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
+) -> Result<String> {
     if target_branch == source_branch {
         bail!("cannot merge branch `{source_branch}` into itself");
     }
@@ -1465,6 +1508,23 @@ fn merge_branch_locally_with(
         bail!("source branch `{source_branch}` does not exist locally");
     }
 
+    let source_branch = if let Some(oid) = expected {
+        anyhow::ensure!(
+            git_stdout_with(
+                git,
+                repo_root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{source_branch}")
+                ]
+            )? == oid,
+            "source revision changed"
+        );
+        oid
+    } else {
+        source_branch
+    };
     // Case 1: target_branch is checked out directly in repo_root.
     if current_branch_opt_with(git, repo_root)?.as_deref() == Some(target_branch) {
         return merge_in_existing_worktree_with(
@@ -1541,6 +1601,13 @@ fn merge_branch_locally_with(
 
     let _ = remove_worktree_with(git, repo_root, &tmp_wt);
     merge_res
+}
+
+/// Linked worktrees share the same ownership resource.
+pub fn common_dir(root: &Path) -> Result<PathBuf> {
+    Ok(root
+        .join(git_stdout(root, &["rev-parse", "--git-common-dir"])?)
+        .canonicalize()?)
 }
 
 #[cfg(test)]
@@ -1888,6 +1955,25 @@ bare
         git_ok(root, &["commit", "-q", "-m", "feat"]);
         git_ok(root, &["checkout", "-q", "main-v2"]);
         tmp
+    }
+
+    #[test]
+    fn merge_approved_rejects_moved_source_before_mutating_target() {
+        let repo = init_repo();
+        let root = repo.path();
+        let approved = head_sha(root).unwrap();
+        git_ok(root, &["switch", "-c", "feature"]);
+        git_ok(root, &["commit", "--allow-empty", "-m", "move"]);
+        git_ok(root, &["switch", "main-v2"]);
+        let error = merge_approved(root, "main-v2", "feature", &approved, "land", None, &|| {
+            panic!("checked out target")
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("source revision changed"),
+            "{error}"
+        );
+        assert_eq!(head_sha(root).unwrap(), approved);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 mod adapters;
 mod config;
 mod git;
+pub mod profile;
 pub mod render;
 pub(crate) mod runners;
 mod skills;
@@ -298,6 +299,17 @@ pub fn run(root: &Path, env: &DoctorEnv) -> DoctorRun {
     };
     checks.extend(git::setup_checks(&ctx, config_has_other_1x));
     checks.extend(cfg.checks);
+    if crate::skill_upgrade::migration::incomplete(root).unwrap_or(true) {
+        checks.push(
+            Check::new(
+                Category::Config,
+                "config.role_migration",
+                Status::Error,
+                "Incomplete personal role migration",
+            )
+            .hint("Retry ab skills upgrade --migrate-roles or --rollback-roles"),
+        );
+    }
     checks.extend(config::channel_conflict_checks(&ctx));
     checks.extend(skills::checks(&ctx));
     checks.extend(runners::checks(&ctx));

@@ -110,8 +110,8 @@ commands = ["test -f hello.txt"]
         .build_start(&ticket.id, Some("add-hello"), None)
         .unwrap();
     assert_eq!(build.slug, "add-hello");
-    assert_eq!(build.target_branch, "main-v2");
-    assert!(Path::new(&build.worktree_path).exists());
+    assert_eq!(build.target_branch.as_deref().unwrap(), "main-v2");
+    assert!(Path::new(build.worktree_path.as_deref().unwrap()).exists());
 
     // Duplicate claim on the same ticket must fail due to lease.
     assert!(
@@ -133,7 +133,7 @@ commands = ["test -f hello.txt"]
     assert!(director.merge_approve("add-hello", None, false).is_err());
 
     // Write hello.txt WITHOUT committing -> verify passes command, but receipt is marked dirty.
-    let wt = Path::new(&build.worktree_path);
+    let wt = Path::new(build.worktree_path.as_deref().unwrap());
     fs::write(wt.join("hello.txt"), "hello world\n").unwrap();
     let dirty_receipt = lead.verify_build(None).unwrap();
     assert!(dirty_receipt.passed);
@@ -150,6 +150,21 @@ commands = ["test -f hello.txt"]
     assert!(clean_receipt.passed);
     assert!(clean_receipt.clean);
 
+    assert!(
+        director
+            .merge_approve("add-hello", Some("  "), false)
+            .is_err()
+    );
+    let board = director.open_board().unwrap();
+    let key = board.path().with_file_name("evidence.key");
+    let backup = key.with_extension("backup");
+    fs::rename(&key, &backup).unwrap();
+    let detail = director.build_show(Some("add-hello")).unwrap();
+    assert!(detail.latest_receipt.is_none());
+    assert_eq!(detail.evidence[0]["integrity"], "invalid");
+    assert!(director.merge_approve("add-hello", None, false).is_err());
+    assert!(!key.exists());
+    fs::rename(backup, key).unwrap();
     // Director approves and executes local merge into main-v2.
     let merged = director.merge_approve("add-hello", None, false).unwrap();
     assert_eq!(merged.build.status, "merged");
@@ -160,6 +175,14 @@ commands = ["test -f hello.txt"]
     assert!(root.join("hello.txt").exists());
     assert!(!wt.exists(), "worktree should be cleaned up after merge");
 
+    board
+        .conn()
+        .execute(
+            "UPDATE build_finalizations SET approval_context_json='{}' WHERE build_id=?",
+            [&build.id],
+        )
+        .unwrap();
+    assert!(board.get_build_finalization(&build.id).is_err());
     // Ticket transitions to done.
     let updated_ticket = director.ticket_show(&ticket.id).unwrap();
     assert_eq!(updated_ticket.status, "done");
@@ -244,7 +267,7 @@ runner = "cmd:{}"
     // Build Lead should have spawned coder, coder committed + verified, lead posted in #merges.
     let detail = director.build_show(Some(&build.slug)).unwrap();
     assert_eq!(detail.build.status, "ready_to_merge");
-    assert_eq!(detail.build.verify_status, "passed");
+    assert_eq!(detail.build.verify_status.as_deref().unwrap(), "passed");
     assert_eq!(detail.specialist_jobs.len(), 1);
     assert_eq!(detail.specialist_jobs[0].status, "completed");
 
@@ -356,7 +379,7 @@ commands = ["true"]
         .ticket_create("Add hello", "Create hello.txt", "ready", None)
         .unwrap();
     let b1 = director.build_start(&t1.id, Some("hello"), None).unwrap();
-    let wt1 = Path::new(&b1.worktree_path);
+    let wt1 = Path::new(b1.worktree_path.as_deref().unwrap());
     fs::write(wt1.join("hello.txt"), "hello\n").unwrap();
     run_git(wt1, &["add", "hello.txt"]);
     run_git(wt1, &["commit", "-m", "hello"]);
@@ -375,7 +398,7 @@ commands = ["true"]
         .ticket_create("Add second", "Create second.txt", "ready", None)
         .unwrap();
     let b2 = director.build_start(&t2.id, Some("second"), None).unwrap();
-    let wt2 = Path::new(&b2.worktree_path);
+    let wt2 = Path::new(b2.worktree_path.as_deref().unwrap());
     fs::write(wt2.join("second.txt"), "second\n").unwrap();
     run_git(wt2, &["add", "second.txt"]);
     run_git(wt2, &["commit", "-m", "second"]);
@@ -709,21 +732,33 @@ commands = ["true"]
 
     // Both builds modify line 1 of README.md differently.
     fs::write(
-        Path::new(&b1.worktree_path).join("README.md"),
+        Path::new(b1.worktree_path.as_deref().unwrap()).join("README.md"),
         "# Version A\n",
     )
     .unwrap();
-    run_git(Path::new(&b1.worktree_path), &["add", "README.md"]);
-    run_git(Path::new(&b1.worktree_path), &["commit", "-m", "version A"]);
+    run_git(
+        Path::new(b1.worktree_path.as_deref().unwrap()),
+        &["add", "README.md"],
+    );
+    run_git(
+        Path::new(b1.worktree_path.as_deref().unwrap()),
+        &["commit", "-m", "version A"],
+    );
     director.verify_build(Some("edit-a")).unwrap();
 
     fs::write(
-        Path::new(&b2.worktree_path).join("README.md"),
+        Path::new(b2.worktree_path.as_deref().unwrap()).join("README.md"),
         "# Version B\n",
     )
     .unwrap();
-    run_git(Path::new(&b2.worktree_path), &["add", "README.md"]);
-    run_git(Path::new(&b2.worktree_path), &["commit", "-m", "version B"]);
+    run_git(
+        Path::new(b2.worktree_path.as_deref().unwrap()),
+        &["add", "README.md"],
+    );
+    run_git(
+        Path::new(b2.worktree_path.as_deref().unwrap()),
+        &["commit", "-m", "version B"],
+    );
     director.verify_build(Some("edit-b")).unwrap();
 
     // Build A lands cleanly.
@@ -790,7 +825,7 @@ runner = "sh:cat >/dev/null"
         .unwrap();
 
     // Dirty the worktree AND create an unmerged commit on ab/abort-me.
-    let wt1 = Path::new(&b1.worktree_path);
+    let wt1 = Path::new(b1.worktree_path.as_deref().unwrap());
     fs::write(wt1.join("committed.txt"), "unmerged commit\n").unwrap();
     run_git(wt1, &["add", "committed.txt"]);
     run_git(wt1, &["commit", "-m", "wip commit"]);
@@ -908,9 +943,9 @@ runner = "sh:cat >/dev/null"
 
     // Git worktree and branch removed; unrelated build remains intact.
     assert!(!wt1.exists());
-    assert!(!git::branch_exists(&root, &b1.branch).unwrap());
-    assert!(Path::new(&b2.worktree_path).exists());
-    assert!(git::branch_exists(&root, &b2.branch).unwrap());
+    assert!(!git::branch_exists(&root, b1.branch.as_deref().unwrap()).unwrap());
+    assert!(Path::new(b2.worktree_path.as_deref().unwrap()).exists());
+    assert!(git::branch_exists(&root, b2.branch.as_deref().unwrap()).unwrap());
 
     // Audit posts exist in both #abort-me and #general with ticket attachment.
     let build_msgs = director.msg_read("abort-me", None, None, 50).unwrap();
@@ -1016,7 +1051,7 @@ commands = ["true"]
     );
 
     // Manually remove the worktree beforehand, then abort as `user` with `--json`.
-    fs::remove_dir_all(&b1.worktree_path).unwrap();
+    fs::remove_dir_all(b1.worktree_path.as_deref().unwrap()).unwrap();
     let ok = support::ab_command(Path::new(ab_bin), &root)
         .env("AB_ACTOR", "user")
         .args([
@@ -1114,7 +1149,10 @@ commands = ["true"]
     let b_lock = director
         .build_start(&t_lock.id, Some("locked-wt"), None)
         .unwrap();
-    run_git(&root, &["worktree", "lock", &b_lock.worktree_path]);
+    run_git(
+        &root,
+        &["worktree", "lock", b_lock.worktree_path.as_deref().unwrap()],
+    );
 
     let lock_res = director
         .build_abort("locked-wt", Some("locked test"))
@@ -1150,7 +1188,14 @@ commands = ["true"]
             .any(|m| m.body.contains("locked-wt"))
     );
     // Unlock so TempDir cleanup succeeds cleanly.
-    run_git(&root, &["worktree", "unlock", &b_lock.worktree_path]);
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "unlock",
+            b_lock.worktree_path.as_deref().unwrap(),
+        ],
+    );
 
     // 2. Lease held by a different build remains intact on abort.
     let t_foreign = director
@@ -1882,7 +1927,7 @@ runner = "cmd:{}"
     // Verify exact turn counts, single coalesced specialist_done wake, and single merge request.
     let detail = director.build_show(Some(&build.slug)).unwrap();
     assert_eq!(detail.build.status, "ready_to_merge");
-    assert_eq!(detail.build.verify_status, "passed");
+    assert_eq!(detail.build.verify_status.as_deref().unwrap(), "passed");
     assert_eq!(
         detail.build.turns_used, 3,
         "expected exactly 3 turns: lead -> coder -> lead"
@@ -3509,7 +3554,7 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("epic.txt"), "parent scaffold\n").unwrap();
     run_git(&parent_wt, &["add", "epic.txt"]);
     run_git(&parent_wt, &["commit", "-m", "parent scaffold"]);
@@ -3527,16 +3572,16 @@ commands = ["true"]
 
     // 2. Start 2 child builds targeting `ab/parent`.
     let t_c1 = director
-        .ticket_create("Child 1", "Add part 1", "ready", Some(&parent.branch))
+        .ticket_create("Child 1", "Add part 1", "ready", parent.branch.as_deref())
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child 2", "Add part 2", "ready", Some(&parent.branch))
+        .ticket_create("Child 2", "Add part 2", "ready", parent.branch.as_deref())
         .unwrap();
     let child1 = director
-        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_c1.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
     let child2 = director
-        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .build_start(&t_c2.id, Some("child-2"), parent.branch.as_deref())
         .unwrap();
 
     // Drain prior pending wakes for lead:parent so we assert specifically on the child-1 landing wake.
@@ -3550,7 +3595,7 @@ commands = ["true"]
     board.complete_wakes(&prior_wakes).unwrap();
 
     // 3. Commit + verify + merge child-1 into ab/parent while parent worktree exists.
-    let c1_wt = Path::new(&child1.worktree_path);
+    let c1_wt = Path::new(child1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("part1.txt"), "child 1 feature\n").unwrap();
     run_git(c1_wt, &["add", "part1.txt"]);
     run_git(c1_wt, &["commit", "-m", "add part1"]);
@@ -3583,7 +3628,7 @@ commands = ["true"]
         parent_after_c1.head_sha.as_deref(),
         c1_merge.merged_sha.as_deref()
     );
-    assert_eq!(parent_after_c1.verify_status, "none");
+    assert_eq!(parent_after_c1.verify_status.as_deref().unwrap(), "none");
     assert_eq!(parent_after_c1.verify_sha, None);
     assert_eq!(parent_after_c1.verify_receipt_id, None);
     assert_eq!(parent_after_c1.status, "active");
@@ -3632,7 +3677,7 @@ commands = ["true"]
     );
 
     // 5. Commit + verify + merge child-2 into ab/parent.
-    let c2_wt = Path::new(&child2.worktree_path);
+    let c2_wt = Path::new(child2.worktree_path.as_deref().unwrap());
     fs::write(c2_wt.join("part2.txt"), "child 2 feature\n").unwrap();
     run_git(c2_wt, &["add", "part2.txt"]);
     run_git(c2_wt, &["commit", "-m", "add part2"]);
@@ -3714,19 +3759,19 @@ commands = ["true"]
         .build_start(&t_p.id, Some("parent-a"), None)
         .unwrap();
     let t_c1 = director
-        .ticket_create("Child A1", "Part 1", "ready", Some(&parent_a.branch))
+        .ticket_create("Child A1", "Part 1", "ready", parent_a.branch.as_deref())
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child A2", "Part 2", "ready", Some(&parent_a.branch))
+        .ticket_create("Child A2", "Part 2", "ready", parent_a.branch.as_deref())
         .unwrap();
     let c1 = director
-        .build_start(&t_c1.id, Some("child-a1"), Some(&parent_a.branch))
+        .build_start(&t_c1.id, Some("child-a1"), parent_a.branch.as_deref())
         .unwrap();
     let _c2 = director
-        .build_start(&t_c2.id, Some("child-a2"), Some(&parent_a.branch))
+        .build_start(&t_c2.id, Some("child-a2"), parent_a.branch.as_deref())
         .unwrap();
 
-    let c1_wt = Path::new(&c1.worktree_path);
+    let c1_wt = Path::new(c1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("a1.txt"), "part a1\n").unwrap();
     run_git(c1_wt, &["add", "a1.txt"]);
     run_git(c1_wt, &["commit", "-m", "add a1"]);
@@ -3760,13 +3805,18 @@ commands = ["true"]
         .build_start(&t_pb.id, Some("parent-b"), None)
         .unwrap();
     let t_cb = director
-        .ticket_create("Child B1", "Still open", "ready", Some(&parent_b.branch))
+        .ticket_create(
+            "Child B1",
+            "Still open",
+            "ready",
+            parent_b.branch.as_deref(),
+        )
         .unwrap();
     let _cb = director
-        .build_start(&t_cb.id, Some("child-b1"), Some(&parent_b.branch))
+        .build_start(&t_cb.id, Some("child-b1"), parent_b.branch.as_deref())
         .unwrap();
 
-    let pb_wt = Path::new(&parent_b.worktree_path);
+    let pb_wt = Path::new(parent_b.worktree_path.as_deref().unwrap());
     fs::write(pb_wt.join("b.txt"), "parent b work\n").unwrap();
     run_git(pb_wt, &["add", "b.txt"]);
     run_git(pb_wt, &["commit", "-m", "parent b"]);
@@ -3812,29 +3862,39 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
 
     let t_c1 = director
-        .ticket_create("Child 1", "Edit README A", "ready", Some(&parent.branch))
+        .ticket_create(
+            "Child 1",
+            "Edit README A",
+            "ready",
+            parent.branch.as_deref(),
+        )
         .unwrap();
     let t_c2 = director
-        .ticket_create("Child 2", "Edit README B", "ready", Some(&parent.branch))
+        .ticket_create(
+            "Child 2",
+            "Edit README B",
+            "ready",
+            parent.branch.as_deref(),
+        )
         .unwrap();
     let c1 = director
-        .build_start(&t_c1.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_c1.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
     let c2 = director
-        .build_start(&t_c2.id, Some("child-2"), Some(&parent.branch))
+        .build_start(&t_c2.id, Some("child-2"), parent.branch.as_deref())
         .unwrap();
 
     // Commit + verify child-1 and child-2 editing the same file differently.
-    let c1_wt = Path::new(&c1.worktree_path);
+    let c1_wt = Path::new(c1.worktree_path.as_deref().unwrap());
     fs::write(c1_wt.join("README.md"), "# Test Repo\nChild 1 line\n").unwrap();
     run_git(c1_wt, &["add", "README.md"]);
     run_git(c1_wt, &["commit", "-m", "child 1 edit"]);
     director.verify_build(Some("child-1")).unwrap();
 
-    let c2_wt = Path::new(&c2.worktree_path);
+    let c2_wt = Path::new(c2.worktree_path.as_deref().unwrap());
     fs::write(
         c2_wt.join("README.md"),
         "# Test Repo\nChild 2 conflicting line\n",
@@ -3982,15 +4042,15 @@ commands = ["true"]
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
 
     let t_child = director
-        .ticket_create("Child", "Add feature", "ready", Some(&parent.branch))
+        .ticket_create("Child", "Add feature", "ready", parent.branch.as_deref())
         .unwrap();
     let child = director
-        .build_start(&t_child.id, Some("child-1"), Some(&parent.branch))
+        .build_start(&t_child.id, Some("child-1"), parent.branch.as_deref())
         .unwrap();
-    let c_wt = Path::new(&child.worktree_path);
+    let c_wt = Path::new(child.worktree_path.as_deref().unwrap());
     fs::write(c_wt.join("child.txt"), "committed child change\n").unwrap();
     run_git(c_wt, &["add", "child.txt"]);
     run_git(c_wt, &["commit", "-m", "add child.txt"]);
@@ -4049,7 +4109,7 @@ commands = ["true"]
 }
 
 #[test]
-fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
+fn init_defaults_to_reactive_project_lead_and_briefing_cli_end_to_end() {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -4057,11 +4117,15 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let root = tmp.path().to_path_buf();
     let ab_bin = env!("CARGO_BIN_EXE_ab");
 
+    let turn = std::cell::OnceCell::<String>::new();
     let run_ab = |args: &[&str], actor: Option<&str>, stdin_bytes: Option<&[u8]>| {
         let mut cmd = support::ab_command(Path::new(ab_bin), &root);
         cmd.args(args);
         if let Some(a) = actor {
             cmd.env("AB_ACTOR", a);
+            if a == "project-lead" {
+                cmd.env("AB_ROLE", a).env("AB_TURN_ID", turn.get().unwrap());
+            }
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_bytes.is_some() {
@@ -4103,6 +4167,16 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_json["director_mode"], "reactive");
 
+    assert_eq!(status_json["project_leads"][0]["address"], "project-lead");
+    let mut board = autobuild::board::Board::open(&root.join(".autobuild/board.db")).unwrap();
+    turn.set(
+        board
+            .start_turn_run(None, "project-lead", None, "sh:true", None, None)
+            .unwrap()
+            .id,
+    )
+    .unwrap();
+
     // 2. Empty `ab briefing show` (human and --json).
     let show_empty = run_ab(&["briefing", "show"], None, None);
     assert!(show_empty.status.success());
@@ -4119,9 +4193,9 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
         serde_json::json!({"channel": "general", "briefing": null})
     );
 
-    // 3. Inline `ab briefing set` as `director` (human + --json) and leading-hyphen inline text.
+    // 3. Inline `ab briefing set` as `project-lead` (human + --json) and leading-hyphen inline text.
     let brief_v1 = "NEEDS YOUR INPUT\n1. auth — choose OAuth vs PAT\n\nFYI\n- T-10 landed";
-    let set_inline = run_ab(&["briefing", "set", brief_v1], Some("director"), None);
+    let set_inline = run_ab(&["briefing", "set", brief_v1], Some("project-lead"), None);
     assert!(
         set_inline.status.success(),
         "briefing set failed: {}",
@@ -4159,7 +4233,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     fs::write(&brief_file, "FYI\n- loaded from file\n").unwrap();
     let set_file = run_ab(
         &["briefing", "set", "--file", brief_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(set_file.status.success());
@@ -4171,7 +4245,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     let missing_file = root.join("does-not-exist.md");
     let err_missing = run_ab(
         &["briefing", "set", "--file", missing_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(!err_missing.status.success());
@@ -4180,7 +4254,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     fs::write(&bad_utf8_file, [0xffu8, 0xfe, 0x00]).unwrap();
     let err_utf8_file = run_ab(
         &["briefing", "set", "--file", bad_utf8_file.to_str().unwrap()],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(!err_utf8_file.status.success());
@@ -4192,7 +4266,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     // 5. `--stdin` (valid and non-UTF-8).
     let set_stdin = run_ab(
         &["briefing", "set", "--stdin", "--json"],
-        Some("director"),
+        Some("project-lead"),
         Some(b"NEEDS YOUR INPUT\n1. Ship v2?\n"),
     );
     assert!(set_stdin.status.success());
@@ -4204,7 +4278,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
 
     let err_stdin_utf8 = run_ab(
         &["briefing", "set", "--stdin"],
-        Some("director"),
+        Some("project-lead"),
         Some(&[0xffu8, 0xfe]),
     );
     assert!(!err_stdin_utf8.status.success());
@@ -4259,7 +4333,11 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     assert_eq!(intact["briefing"], "NEEDS YOUR INPUT\n1. Ship v2?");
 
     // 7. Whitespace-only input and `--clear` clear to SQL NULL.
-    let ws_clear = run_ab(&["briefing", "set", "   \n\t  "], Some("director"), None);
+    let ws_clear = run_ab(
+        &["briefing", "set", "   \n\t  "],
+        Some("project-lead"),
+        None,
+    );
     assert!(ws_clear.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ws_clear.stdout).trim(),
@@ -4296,7 +4374,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
     // 8. Interop with `ab msg pin-summary general`.
     let pin_out = run_ab(
         &["msg", "pin-summary", "general", "FYI\n- pinned via msg"],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(pin_out.status.success());
@@ -4307,7 +4385,7 @@ fn init_defaults_to_reactive_director_and_briefing_cli_end_to_end() {
 
     let pin_blank = run_ab(
         &["msg", "pin-summary", "general", "   "],
-        Some("director"),
+        Some("project-lead"),
         None,
     );
     assert!(pin_blank.status.success());
@@ -4475,10 +4553,10 @@ commands = [
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    assert_eq!(parent.branch, "ab/parent");
-    assert_eq!(parent.target_branch, "main-v2");
+    assert_eq!(parent.branch.as_deref().unwrap(), "ab/parent");
+    assert_eq!(parent.target_branch.as_deref().unwrap(), "main-v2");
 
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("parent-only.txt"), "parent change\n").unwrap();
     run_git(&parent_wt, &["add", "parent-only.txt"]);
     run_git(&parent_wt, &["commit", "-m", "add parent-only.txt"]);
@@ -4490,10 +4568,10 @@ commands = [
     let child = director
         .build_start(&t_child.id, Some("child-1"), Some("ab/parent"))
         .unwrap();
-    assert_eq!(child.branch, "ab/child-1");
-    assert_eq!(child.target_branch, "ab/parent");
+    assert_eq!(child.branch.as_deref().unwrap(), "ab/child-1");
+    assert_eq!(child.target_branch.as_deref().unwrap(), "ab/parent");
 
-    let child_wt = PathBuf::from(&child.worktree_path);
+    let child_wt = PathBuf::from(child.worktree_path.as_deref().unwrap());
     fs::write(child_wt.join("child-only.txt"), "child change\n").unwrap();
     run_git(&child_wt, &["add", "child-only.txt"]);
     run_git(&child_wt, &["commit", "-m", "add child-only.txt"]);
@@ -4644,7 +4722,7 @@ runner = "cmd:{script}"
     let parent = director
         .build_start(&t_parent.id, Some("parent"), None)
         .unwrap();
-    let parent_wt = PathBuf::from(&parent.worktree_path);
+    let parent_wt = PathBuf::from(parent.worktree_path.as_deref().unwrap());
     fs::write(parent_wt.join("parent.txt"), "parent\n").unwrap();
     run_git(&parent_wt, &["add", "parent.txt"]);
     run_git(&parent_wt, &["commit", "-m", "parent commit"]);
@@ -5451,6 +5529,7 @@ fn init_warns_on_leftover_1x_skills_without_deleting_or_breaking_json() {
 fn ticket_update_transition_to_ready_posts_intake_and_wakes_reactive_director() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
+    write_config(&root, "base_branch='main-v2'\n[director]");
     let user = support::service_for_repo(root.clone(), "user".into(), None).unwrap();
     // Shared: the test writes `autobuild.toml` below.
     user.init_with(&autobuild::init::InitOptions {
@@ -5903,7 +5982,7 @@ commands = ["true"]
     let b_up = dir_svc
         .build_start(&t_up.id, Some("upstream-task"), None)
         .unwrap();
-    let wt = PathBuf::from(&b_up.worktree_path);
+    let wt = PathBuf::from(b_up.worktree_path.as_deref().unwrap());
     fs::write(wt.join("upstream.txt"), "done\n").unwrap();
     run_git(&wt, &["add", "upstream.txt"]);
     run_git(&wt, &["commit", "-m", "Add upstream"]);
@@ -5935,7 +6014,7 @@ commands = ["true"]
     let b_down = dir_svc
         .build_start(&t_down.id, Some("downstream-task"), None)
         .unwrap();
-    let wt2 = PathBuf::from(&b_down.worktree_path);
+    let wt2 = PathBuf::from(b_down.worktree_path.as_deref().unwrap());
     fs::write(wt2.join("downstream.txt"), "done\n").unwrap();
     run_git(&wt2, &["add", "downstream.txt"]);
     run_git(&wt2, &["commit", "-m", "Add downstream"]);
@@ -5977,6 +6056,7 @@ commands = ["true"]
 fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() {
     let tmp = init_temp_repo("main-v2");
     let root = tmp.path().to_path_buf();
+    write_config(&root, "base_branch='main-v2'\n[director]");
     let init_svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
     init_svc.init(false).unwrap();
     let svc = support::service_for_repo(root.clone(), "director".into(), None).unwrap();
@@ -6022,7 +6102,9 @@ fn build_start_warns_on_icebox_and_blocked_tickets_and_status_excludes_icebox() 
             Some("parked-blocked"),
             None,
             &BuildStartOptions {
+                project_lead: None,
                 ignore_blockers: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6497,6 +6579,8 @@ fn worktree_commands_read_main_checkout_local_toml() {
     let tmp = init_temp_repo("main");
     let root = fs::canonicalize(tmp.path()).unwrap();
 
+    // Legacy overlays warn about unknown roles. Explicit rosters reject them.
+    write_config(&root, "base_branch='main'");
     let init = support::ab_command(ab_bin, &root)
         .args(["init", "--shared"])
         .output()
@@ -6549,4 +6633,970 @@ fn worktree_commands_read_main_checkout_local_toml() {
         "{stderr}"
     );
     assert_clean();
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_leads_use_pinned_homes_and_wait_for_setup() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    let outside = TempDir::new()?;
+    let research = root.join("research");
+    fs::create_dir(&research)?;
+    run_git(&research, &["init", "-q", "nested"]);
+    let runner = root.join("runner");
+    support::write_exec(
+        &runner,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat > "$AB_BOARD_STATE/$AB_BUILD.prompt"
+test "$PWD" = "$AB_HOME"
+case "$AB_BUILD" in
+  bound)
+    test "$AB_REPO" = default && test -f ready-marker || exit 1
+    export XDG_STATE_HOME="$AB_BOARD_STATE/test-state"
+    if "{ab}" worktree create forbidden --build subdir; then exit 5; fi
+    "{ab}" worktree create extra
+    "{ab}" worktree list | grep extra
+    ;;
+  linked)
+    test -z "${{AB_REPO-}}${{AB_REPO_ROOT-}}"
+    "{ab}" worktree register own --path .
+    "{ab}" worktree list | grep own
+    ;;
+  *)
+    test -z "${{AB_REPO-}}${{AB_REPO_ROOT-}}"
+    if AB_REPO=default AB_REPO_ROOT="{}" "{}" msg post "$AB_BUILD" forged; then exit 2; fi
+    if (cd .. && "{}" msg post "$AB_BUILD" escaped); then exit 3; fi
+    if test -d nested && (cd nested && "{}" msg post "$AB_BUILD" nested); then exit 4; fi
+    ;;
+esac
+"{}" msg read "$AB_BUILD" | grep 'Build started'
+"{}" build update --stage investigating
+"{}" msg post "$AB_BUILD" "Ready in $PWD"
+"#,
+            root.display(),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            env!("CARGO_BIN_EXE_ab"),
+            ab = env!("CARGO_BIN_EXE_ab")
+        ),
+    );
+    write_config(
+        root,
+        &format!(
+            r#"base_branch="main"
+[director]
+mode="interactive"
+[commands]
+setup="touch ready-marker"
+[roles.default]
+runner="cmd:{}"
+"#,
+            runner.display()
+        ),
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let mut ctx = autobuild::context::RuntimeContext::legacy(root)?;
+    let admission = ctx.admit(&[])?;
+    let linked = outside.path().join("linked");
+    run_git(
+        root,
+        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+    );
+    for (slug, plan_first, lead_dir) in [
+        ("linked", true, Some(linked)),
+        ("subdir", true, Some(research.clone())),
+        ("outside", true, Some(outside.path().into())),
+        ("alternate", false, Some(outside.path().into())),
+        ("bound", false, None),
+    ] {
+        let ticket = svc.ticket_create(slug, "Spec", "triage", None)?;
+        let start = svc.build_start_detailed(
+            &ticket.id,
+            Some(slug),
+            None,
+            &BuildStartOptions {
+                plan_first,
+                lead_dir,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(start.build.branch.is_none(), plan_first);
+        assert_eq!(
+            git::branch_exists(root, &format!("ab/{slug}"))?,
+            !plan_first
+        );
+    }
+    let alias = outside.path().join("checkout");
+    std::os::unix::fs::symlink(root, &alias)?;
+    let mut supervisor = Supervisor::new(alias, Config::load(root)?).with_admission(admission);
+    wait_until_idle(&mut supervisor, 160);
+    for build in svc.build_list(false)? {
+        let detail = svc.build_show(Some(&build.slug))?;
+        let messages = svc
+            .open_board()?
+            .read_messages(Some(&build.slug), None, None, 20)?;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.body == format!("Ready in {}", detail.lead_home)),
+            "{}: {messages:?} {:?}",
+            build.slug,
+            detail.recent_turns
+        );
+        assert_eq!(build.stage, "investigating");
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m.body.as_str(), "nested" | "escaped" | "forged"))
+        );
+        match build.slug.as_str() {
+            "bound" => assert_eq!(build.change_count, 2),
+            "linked" => assert_eq!(build.change_count, 1),
+            "subdir" => assert_eq!(build.change_count, 0),
+            _ => {}
+        }
+        if build.change_count == 0 {
+            let prompt =
+                fs::read_to_string(root.join(format!(".autobuild/{}.prompt", build.slug)))?;
+            assert!(prompt.contains("Planning only") && !prompt.contains("- Target branch:"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn atomic_kickoff_failure_and_cleanup_hold() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(root, "base_branch='main'");
+    let mut svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let ticket = svc.ticket_create("Retry", "Spec", "triage", None)?;
+    let db = svc.open_board()?;
+    db.conn().execute_batch("CREATE TRIGGER reject_kickoff BEFORE INSERT ON messages WHEN NEW.body LIKE '@lead Build started%' BEGIN SELECT raise(ABORT,'no kickoff'); END;")?;
+    let start = |s: &Service| s.build_start(&ticket.id, Some("retry"), None);
+    assert!(start(&svc).unwrap_err().to_string().contains("no kickoff"));
+    assert!(!git::branch_exists(root, "ab/retry")?);
+    assert!(db.get_build_by_slug("retry")?.is_none() && db.instance("lead:retry")?.is_none());
+    assert!(
+        db.get_active_lease(&format!("ticket:{}", ticket.id))?
+            .is_none()
+    );
+    db.conn().execute_batch("DROP TRIGGER reject_kickoff")?;
+    svc.config.commands.setup = Some("exit 3".into());
+    assert!(start(&svc).is_err());
+    assert!(!git::branch_exists(root, "ab/retry")?);
+    svc.config.commands.setup = Some("echo preserve > unexpected; exit 3".into());
+    assert!(
+        start(&svc)
+            .unwrap_err()
+            .to_string()
+            .contains("reconcile manually")
+    );
+    assert!(
+        svc.build_worktrees_root()?
+            .join("retry/unexpected")
+            .exists()
+    );
+    assert!(
+        svc.build_start(&ticket.id, None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup_failed")
+    );
+    assert!(db.list_pending_wakes(Some("lead:retry"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn expired_setup_reuses_matching_work_without_replaying_commands() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        "base_branch='main'\n[commands]\nsetup='echo setup >> marker'",
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let board = svc.open_board()?;
+    for phase in ["created", "setup_done", "tracker_done", "setup_running"] {
+        let slug = phase.replace('_', "-");
+        let ticket = svc.ticket_create(phase, "Spec", "triage", None)?;
+        // Fence the creator exactly at a durable boundary, before its next effect.
+        board.conn().execute_batch(&format!("CREATE TRIGGER lose_start AFTER UPDATE OF phase ON start_intents
+            WHEN NEW.phase='{phase}' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;"))?;
+        assert!(svc.build_start(&ticket.id, Some(&slug), None).is_err());
+        board.conn().execute_batch("DROP TRIGGER lose_start")?;
+        assert!(board.get_build_by_slug(&slug)?.is_none());
+        assert!(board.instance(&format!("lead:{slug}"))?.is_none());
+        assert!(svc.build_start(&ticket.id, Some("other"), None).is_err());
+        let retry = svc.build_start(&ticket.id, Some(&slug), None);
+        let marker = svc.build_worktrees_root()?.join(&slug).join("marker");
+        if phase == "setup_running" {
+            assert!(retry.unwrap_err().to_string().contains("setup_running"));
+            assert!(svc.build_start(&ticket.id, None, None).is_err());
+        } else {
+            let b = retry?;
+            assert_eq!(b.slug, slug);
+            assert_eq!(
+                board
+                    .list_pending_wakes(Some(&format!("lead:{slug}")))?
+                    .len(),
+                1
+            );
+            assert_eq!(fs::read_to_string(marker)?, "setup\n");
+            let lease = board
+                .get_active_lease(&format!("ticket:{}", ticket.id))?
+                .unwrap();
+            assert_eq!(lease.holder, format!("build:{slug}"));
+            assert!(
+                DateTime::parse_from_rfc3339(&lease.expires_at)?
+                    > chrono::Utc::now() + chrono::Duration::hours(23)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_setup_is_renewed_while_live_and_never_replayed() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        r#"base_branch="main"
+[runtime]
+lease_ttl_seconds=2
+[commands]
+setup="echo once >> calls; for i in $(seq 1 200); do test -e release && break; sleep 0.05; done"
+"#,
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let ticket = svc.ticket_create("Interrupted", "Spec", "triage", None)?;
+    let db = svc.open_board()?;
+    let path = svc.build_worktrees_root()?.join("interrupted");
+    let mut child = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+        .args(["build", "start", &ticket.id, "--slug", "interrupted"])
+        .stdout(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !path.join("calls").exists() {
+        assert!(child.try_wait()?.is_none() && Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(2200));
+    let key = format!("ticket:{}", ticket.id);
+    let live = db.get_active_lease(&key)?.is_some();
+    child.kill()?;
+    child.wait()?;
+    fs::write(path.join("release"), "")?;
+    assert!(live, "setup reservation expired while creator was live");
+    db.conn().execute(
+        "UPDATE leases SET expires_at='2000' WHERE holder LIKE 'setup:%'",
+        [],
+    )?;
+    assert!(
+        svc.build_start(&ticket.id, Some("interrupted"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("setup_running")
+    );
+    assert!(db.list_builds(true)?.is_empty());
+    assert!(db.list_pending_wakes(Some("lead:interrupted"))?.is_empty());
+    assert_eq!(fs::read_to_string(path.join("calls"))?, "once\n");
+    Ok(())
+}
+
+fn planned_worktree(setup: &str) -> anyhow::Result<(TempDir, Service)> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        &format!("base_branch='main'\n[runtime]\nlease_ttl_seconds=2\n[commands]\nsetup={setup:?}"),
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let t = svc.ticket_create("Work", "Spec", "triage", None)?;
+    svc.build_start_detailed(
+        &t.id,
+        Some("work"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    Ok((tmp, svc))
+}
+fn named(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+    cmd.env("AB_BUILD", "work")
+        .args(["--json", "worktree"])
+        .args(args);
+    cmd
+}
+fn named_ok(root: &Path, args: &[&str]) -> serde_json::Value {
+    let out = named(root, args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn named_worktree_adoption_and_refused_retries_preserve_evidence() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("echo once >> marker")?;
+    let root = tmp.path();
+    let db = svc.open_board()?;
+    for phase in ["created", "setup_done", "setup_running"] {
+        db.conn().execute_batch(&format!("CREATE TRIGGER fence AFTER UPDATE OF phase ON change_intents WHEN NEW.phase='{phase}' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;"))?;
+        let create = ["create", phase, "--repo", "default", "--base", "main~1"];
+        assert!(!named(root, &create).output()?.status.success());
+        db.conn().execute_batch("DROP TRIGGER fence")?;
+        let listing = named_ok(root, &["list"]);
+        let pending = &listing["pending"][0];
+        assert_eq!(pending["phase"], phase);
+        assert!(pending.get("token").is_none() && pending.get("setup").is_none());
+        let path = Path::new(pending["worktree_path"].as_str().unwrap());
+        let evidence = || {
+            db.conn()
+                .query_row(
+                    "SELECT token||phase||worktree_pin||start_sha FROM change_intents",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let before = evidence();
+        assert!(!named(root, &["create", phase]).output()?.status.success());
+        if phase == "created" {
+            // Simulate a crash after worktree add, before the created checkpoint.
+            db.conn()
+                .execute("UPDATE change_intents SET phase='creating'", [])?;
+            let before = evidence();
+            fs::write(path.join("keep"), "sentinel")?;
+            assert!(!named(root, &create).output()?.status.success());
+            assert_eq!(fs::read_to_string(path.join("keep"))?, "sentinel");
+            fs::remove_file(path.join("keep"))?;
+            let moved = path.with_file_name("moved");
+            fs::rename(path, &moved)?;
+            assert!(!named(root, &create).output()?.status.success());
+            assert!(git::branch_exists(root, "ab/work-created")?);
+            assert_eq!(before, evidence());
+            fs::rename(moved, path)?;
+        } else {
+            assert_eq!(before, evidence())
+        }
+        if phase == "setup_running" {
+            assert!(!named(root, &create).output()?.status.success());
+            assert!(!path.join("marker").exists());
+            let attempt = pending["attempt"].as_str().unwrap();
+            let dismiss = ["dismiss", phase, "--attempt", attempt];
+            assert!(
+                !named(root, &["dismiss", phase, "--attempt", "stale"])
+                    .output()?
+                    .status
+                    .success()
+            );
+            assert_eq!(named_ok(root, &dismiss)["dismissed"]["attempt"], attempt);
+            assert!(path.exists());
+            assert!(!named(root, &dismiss).output()?.status.success());
+        } else {
+            let result = named_ok(root, &create);
+            assert_eq!(result["change"]["head_sha"], result["change"]["base_sha"]);
+            assert_ne!(result["change"]["head_sha"], git::head_sha(root)?);
+            assert_eq!(fs::read_to_string(path.join("marker"))?, "once\n");
+        }
+    }
+    let listing = named_ok(root, &["list"]);
+    assert_eq!(listing["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(listing["pending"], serde_json::json!([]));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_parallel_setups_and_live_abort_fence() -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let (tmp, svc) = planned_worktree(
+        "touch ready; for i in $(seq 1 240); do test -e release && exit 0; sleep 0.05; done; exit 1",
+    )?;
+    let root = tmp.path();
+    let dir = svc.build_worktrees_root()?;
+    let db = svc.open_board()?;
+    let launch = |name: &str| {
+        named(root, &["create", name])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut a = launch("a");
+    let mut b = launch("b");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(dir.join("work-a/ready").exists() && dir.join("work-b/ready").exists()) {
+        assert!(
+            a.try_wait().unwrap().is_none()
+                && b.try_wait().unwrap().is_none()
+                && Instant::now() < deadline
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(2200));
+    for p in named_ok(root, &["list"])["pending"].as_array().unwrap() {
+        assert!(
+            db.get_active_lease(&format!("change:{}", p["attempt"].as_str().unwrap()))
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(svc.build_abort("work", None).is_err());
+    assert!(
+        !named(root, &["create", "a"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    a.kill().unwrap();
+    a.wait().unwrap();
+    db.conn().execute("UPDATE leases SET expires_at='2000' WHERE holder=(SELECT token FROM change_intents WHERE name='a')",[]).unwrap();
+    let attempt: String = db
+        .conn()
+        .query_row(
+            "SELECT attempt FROM change_intents WHERE name='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !named(root, &["dismiss", "a", "--attempt", &attempt])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for name in ["work-a", "work-b"] {
+        fs::write(dir.join(name).join("release"), "").unwrap();
+    }
+    assert!(b.wait()?.success());
+    assert!(
+        svc.merge_approve("work", None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("pending")
+    );
+    let result = svc.build_abort("work", None)?;
+    assert!(result.warnings.iter().any(|s| s.contains("work-a")));
+    assert!(dir.join("work-a/ready").exists());
+    assert!(git::branch_exists(root, "ab/work-a")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_registration_alias_and_ownership() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("exit 1")?;
+    let root = tmp.path();
+    let external = tempfile::tempdir()?;
+    let tree = external.path().join("linked");
+    run_git(
+        root,
+        &["worktree", "add", "-b", "linked", tree.to_str().unwrap()],
+    );
+    run_git(root, &["commit", "--allow-empty", "-m", "advance"]);
+    let alias = external.path().join("alias");
+    std::os::unix::fs::symlink(&tree, &alias)?;
+    let path = alias.to_str().unwrap();
+    let register = ["register", "bad", "--path", path];
+    run_git(&tree, &["switch", "--detach"]);
+    assert!(!named(root, &register).output()?.status.success());
+    run_git(&tree, &["switch", "linked"]);
+    let admin = root.join(".git/worktrees/linked/gitdir");
+    let original = fs::read(&admin)?;
+    fs::write(&admin, "/missing/worktree/.git\n")?;
+    assert!(support::fixture_git(root, &["worktree", "list", "--porcelain"]).contains("prunable"));
+    assert!(!named(root, &register).output()?.status.success());
+    fs::write(admin, original)?;
+    for args in [
+        vec!["register", "bad", "--path", "."],
+        vec!["register", "bad", "--path", path, "--branch", "wrong"],
+        vec!["register", "bad", "--path", path, "--target", "linked"],
+        vec!["register", "bad", "--path", path, "--base", "absent"],
+    ] {
+        assert!(!named(root, &args).output()?.status.success());
+    }
+    let result = named_ok(
+        root,
+        &["register", "first", "--path", path, "--base", "main"],
+    );
+    assert_eq!(result["change"]["worktree_path"], tree.to_str().unwrap());
+    assert_eq!(result["change"]["base_sha"], git::head_sha(root)?);
+    assert_ne!(result["change"]["base_sha"], result["change"]["head_sha"]);
+    assert!(
+        !named(
+            root,
+            &[
+                "register",
+                "other",
+                "--path",
+                tree.to_str().unwrap(),
+                "--take-ownership"
+            ]
+        )
+        .output()?
+        .status
+        .success()
+    );
+    svc.build_abort("work", None)?;
+    assert!(tree.exists() && git::branch_exists(root, "linked")?);
+    let ticket = svc.ticket_create("Again", "Spec", "triage", None)?;
+    svc.build_start_detailed(
+        &ticket.id,
+        Some("again"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    let owned = named_ok(
+        root,
+        &[
+            "register",
+            "second",
+            "--path",
+            path,
+            "--take-ownership",
+            "--build",
+            "again",
+        ],
+    );
+    assert_eq!(owned["change"]["owns_worktree"], true);
+    svc.build_abort("again", None)?;
+    assert!(!tree.exists() && !git::branch_exists(root, "linked")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_collision_races_and_placement() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("true")?;
+    let root = tmp.path();
+    let dir = svc.build_worktrees_root()?;
+    fs::create_dir_all(dir.join("exists"))?;
+    std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling"))?;
+    for path in [
+        dir.join("exists"),
+        dir.join("dangling"),
+        dir.join("_merge-x"),
+        root.join("outside"),
+    ] {
+        assert!(
+            !named(root, &["create", "x", "--path", path.to_str().unwrap()])
+                .output()?
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !named(root, &["create", "x"])
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .output()?
+            .status
+            .success()
+    );
+    let alias = root.join(".autobuild/alias");
+    std::os::unix::fs::symlink(&dir, &alias)?;
+    for (a, b) in [
+        (
+            vec!["create", "same", "--branch", "first"],
+            vec!["create", "same", "--branch", "second"],
+        ),
+        (
+            vec!["create", "one", "--branch", "shared"],
+            vec!["create", "two", "--branch", "shared"],
+        ),
+        (
+            vec![
+                "create",
+                "left",
+                "--path",
+                dir.join("alias").to_str().unwrap(),
+            ],
+            vec![
+                "create",
+                "right",
+                "--path",
+                alias.join("alias").to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let left = named(root, &a)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let right = named(root, &b).output().unwrap();
+        let left = left.wait_with_output()?;
+        assert_ne!(
+            left.status.success(),
+            right.status.success(),
+            "{left:?} {right:?}"
+        );
+    }
+    let list = named_ok(root, &["list"]);
+    assert_eq!(list["pending"], serde_json::json!([]));
+    assert_eq!(list["changes"].as_array().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn named_worktree_failed_dirty_setup_requires_manual_recovery() -> anyhow::Result<()> {
+    for abort in [false, true] {
+        let (tmp, svc) = planned_worktree("echo preserve >> dirty; exit 3")?;
+        let root = tmp.path();
+        let create = ["create", "failed"];
+        assert!(!named(root, &create).output()?.status.success());
+        let list = named_ok(root, &["list"]);
+        let pending = &list["pending"][0];
+        assert_eq!(pending["phase"], "cleanup_failed");
+        let path = Path::new(pending["worktree_path"].as_str().unwrap());
+        let sha = git::head_sha(path)?;
+        assert!(!named(root, &create).output()?.status.success());
+        assert_eq!(list, named_ok(root, &["list"]));
+        if abort {
+            assert!(
+                svc.build_abort("work", None)?
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("work-failed"))
+            );
+        } else {
+            named_ok(
+                root,
+                &[
+                    "dismiss",
+                    "failed",
+                    "--attempt",
+                    pending["attempt"].as_str().unwrap(),
+                ],
+            );
+        }
+        assert_eq!(named_ok(root, &["list"])["pending"], serde_json::json!([]));
+        assert_eq!(fs::read_to_string(path.join("dirty"))?, "preserve\n");
+        assert_eq!(git::head_sha(path)?, sha);
+        assert!(git::branch_exists(root, "ab/work-failed")?);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn named_worktree_independent_tampering_preserves_intent_and_git() -> anyhow::Result<()> {
+    for fault in [
+        "pin",
+        "reflog",
+        "detached",
+        "commit",
+        "setup",
+        "parent",
+        "registration",
+    ] {
+        let (tmp, svc) = planned_worktree("touch replayed")?;
+        let root = tmp.path();
+        let board = svc.open_board()?;
+        let db = board.conn();
+        db.execute_batch(
+            "CREATE TRIGGER fence AFTER UPDATE OF phase ON change_intents WHEN NEW.phase='created'
+            BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;",
+        )?;
+        let create = ["create", "test"];
+        assert!(!named(root, &create).output()?.status.success());
+        db.execute_batch("DROP TRIGGER fence")?;
+        let list = named_ok(root, &["list"]);
+        assert_eq!(list["pending"][0]["phase"], "created");
+        let path = Path::new(list["pending"][0]["worktree_path"].as_str().unwrap());
+        let parent = path.parent().unwrap();
+        let admin = root.join(".git/worktrees/work-test");
+        match fault {
+            "pin" => {
+                let old = parent.join("original");
+                fs::rename(path, &old)?;
+                fs::create_dir(path)?;
+                for entry in fs::read_dir(&old)? {
+                    let entry = entry?;
+                    fs::rename(entry.path(), path.join(entry.file_name()))?;
+                }
+            }
+            "reflog" => {
+                let sha = git::head_sha(path)?;
+                run_git(root, &["update-ref", "-d", "refs/heads/ab/work-test"]);
+                run_git(root, &["update-ref", "refs/heads/ab/work-test", &sha]);
+            }
+            "detached" => run_git(path, &["switch", "--detach"]),
+            "commit" => run_git(path, &["commit", "--allow-empty", "-m", "extra"]),
+            "setup" => fs::write(
+                root.join(CONFIG_FILE),
+                "base_branch='main'\n[commands]\nsetup='touch changed'",
+            )?,
+            "parent" => {
+                let moved = parent.with_file_name("moved");
+                fs::rename(parent, &moved)?;
+                std::os::unix::fs::symlink(moved, parent)?;
+            }
+            "registration" => fs::write(admin.join("gitdir"), "/missing/.git\n")?,
+            _ => unreachable!(),
+        }
+        fs::write(parent.join("keep"), "sentinel")?;
+        let evidence = || -> anyhow::Result<_> {
+            let row = db.query_row("SELECT * FROM change_intents", [], |r| {
+                (0..r.as_ref().column_count())
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            Ok((
+                row,
+                support::snapshot_tree(parent),
+                support::fixture_git(root, &["show-ref"]),
+                fs::read(admin.join("HEAD"))?,
+                fs::read(admin.join("gitdir"))?,
+                fs::read(root.join(".git/logs/refs/heads/ab/work-test"))?,
+                fs::read_link(parent).ok(),
+            ))
+        };
+        let before = evidence()?;
+        assert!(!named(root, &create).output()?.status.success(), "{fault}");
+        assert_eq!(before, evidence()?, "{fault}");
+    }
+    Ok(())
+}
+
+#[test]
+fn named_worktree_inspectors_cannot_mutate() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("true")?;
+    let root = tmp.path();
+    named_ok(root, &["create", "first"]);
+    support::managed_turn(root, "planner", "work", "trn_read");
+    for actor in ["planner:work", "external:assistant"] {
+        let run = |args: &[&str]| {
+            let mut c = named(root, args);
+            c.env("AB_ACTOR", actor);
+            if actor.starts_with("planner") {
+                c.env("AB_ROLE", "planner").env("AB_TURN_ID", "trn_read");
+            }
+            c.output().unwrap()
+        };
+        let out = run(&["list"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)?["changes"][0]["name"],
+            "first"
+        );
+        for args in [
+            &["create", "bad"][..],
+            &["register", "bad", "--path", "."],
+            &["dismiss", "bad", "--attempt", "stale"],
+        ] {
+            let out = run(args);
+            assert!(
+                !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("permission denied"),
+                "{actor} {out:?}"
+            );
+        }
+    }
+    assert_eq!(
+        svc.open_board()?
+            .get_build_by_slug("work")?
+            .unwrap()
+            .change_count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn named_worktree_reservation_excludes_writers_holds_and_landing() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("true")?;
+    let root = tmp.path();
+    named_ok(root, &["create", "first"]);
+    let mut db = svc.open_board()?;
+    let id = db.get_build_by_slug("work")?.unwrap().id;
+    let refused = || {
+        let out = named(root, &["create", "next"]).output().unwrap();
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("active writer/landing"),
+            "{out:?}"
+        );
+        assert_eq!(named_ok(root, &["list"])["pending"], serde_json::json!([]));
+        assert!(!git::branch_exists(root, "ab/work-next").unwrap());
+    };
+    for lease in ["worktree-write:work", "finalize:work"] {
+        assert!(db.acquire_lease(lease, "busy", 60)?);
+        refused();
+        db.release_lease(lease, Some("busy"))?;
+    }
+    let turn = db.start_turn_run(None, "lead:work", Some(&id), "sh:true", None, None)?;
+    assert!(db.place_hold(&turn.id, "test orphan", None)?);
+    refused();
+    db.conn().execute(
+        "UPDATE turn_runs SET reconcile_hold=NULL,ended_at='done' WHERE id=?",
+        [turn.id],
+    )?;
+    let job = db.enqueue_specialist_job(&id, "coder", None, "write", true, false)?;
+    refused();
+    db.conn().execute(
+        "UPDATE specialist_jobs SET status='running' WHERE id=?",
+        [job.id],
+    )?;
+    refused();
+    Ok(())
+}
+
+#[test]
+fn named_worktree_and_start_reservations_exclude_each_other() -> anyhow::Result<()> {
+    let (tmp, svc) = planned_worktree("true")?;
+    let root = tmp.path();
+    let db = svc.open_board()?;
+    let ticket = svc.ticket_create("Other", "Spec", "triage", None)?;
+    let repo = git::common_dir(root)?;
+    let dir = svc.build_worktrees_root()?;
+    for by_branch in [false, true] {
+        let branch = if by_branch {
+            "ab/work-next"
+        } else {
+            "ab/unrelated"
+        };
+        let path = dir.join(if by_branch { "unrelated" } else { "work-next" });
+        let args = rusqlite::params![ticket.id, repo.to_str(), branch, path.to_str()];
+        db.conn().execute("INSERT INTO start_intents(ticket_id,attempt,token,slug,request,prior_status,repository_id,branch,worktree_path,phase)
+            VALUES(?,'start','token','start','{}','triage',?,?,?,'reserved')",args)?;
+        let out = named(root, &["create", "next"]).output()?;
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("pending start"),
+            "{out:?}"
+        );
+        db.conn().execute("DELETE FROM start_intents", [])?;
+        db.conn().execute("INSERT INTO change_intents(build_id,attempt,token,name,request,repository_id,branch,physical_path,phase)
+            SELECT id,'change','token','next','{}',?,?,?,'reserved' FROM builds WHERE slug='work'",rusqlite::params![repo.to_str(),branch,path.to_str()])?;
+        let err = svc
+            .build_start(&ticket.id, Some("work-next"), None)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("already taken"), "{err:#}");
+        db.conn().execute("DELETE FROM change_intents", [])?;
+        assert!(!dir.join("work-next").exists());
+        assert!(!git::branch_exists(root, "ab/work-next")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_completion_releases_claim_and_announces_dependents_once() -> anyhow::Result<()> {
+    use autobuild::service::BuildStartOptions;
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    write_config(root, "base_branch='main-v2'\n[verify]\ncommands=['true']\n");
+    let svc = support::service_for_repo(root.to_owned(), "user".into(), None)?;
+    svc.init(false)?;
+    let parent = svc.ticket_create("Decision", "Spec", "ready", None)?;
+    let child = svc.ticket_create("Implementation", "Spec", "ready", None)?;
+    svc.ticket_block(&child.id, &parent.id)?;
+    let b = svc.build_start_with_options(
+        &parent.id,
+        Some("decision"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    let before = svc.msg_read("intake", None, None, 100)?.len();
+    let db = svc.open_board()?;
+    db.conn().execute(
+        "INSERT INTO turn_runs(id,actor,build_id,runner,started_at,transcript_path,reconcile_hold)
+        VALUES('trn_held','lead:decision',?,'test','2026-01-01T00:00:00Z','x','held')",
+        [&b.id],
+    )?;
+    let res = svc.build_complete("decision", "Accepted")?;
+    assert!(res.effects_pending && res.landed.is_empty());
+    assert_eq!(res.build.status, "merged");
+    assert_eq!(svc.ticket_show(&parent.id)?.status, "done");
+    assert!(svc.ticket_show(&child.id)?.blockers_resolved);
+    assert!(
+        db.get_active_lease(&format!("ticket:{}", parent.id))?
+            .is_none()
+    );
+    assert_eq!(svc.msg_read("intake", None, None, 100)?.len(), before);
+    assert!(svc.build_start(&parent.id, Some("second"), None).is_err());
+    db.conn().execute("UPDATE turn_runs SET reconcile_hold=NULL,ended_at='2026-01-01T01:00:00Z',outcome='interrupted' WHERE id='trn_held'",[])?;
+    for _ in 0..2 {
+        let result = svc.build_complete("decision", "retry")?;
+        assert!(!result.effects_pending);
+        assert_eq!(result.build.summary, "Accepted");
+    }
+    assert_eq!(svc.msg_read("intake", None, None, 100)?.len(), before + 1);
+    assert!(
+        !db.conn()
+            .prepare("SELECT 1 FROM build_finalizations")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_build_extended_to_two_waits_for_explicit_completion() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    write_config(root, "base_branch='main-v2'\n[verify]\ncommands=['true']\n");
+    let svc = support::service_for_repo(root.to_owned(), "user".into(), None)?;
+    svc.init(false)?;
+    stage_init_skills(root);
+    run_git(root, &["commit", "-m", "commit vendored skills"]);
+    let t = svc.ticket_create("Pair", "Spec", "ready", None)?;
+    let b = svc.build_start(&t.id, Some("pair"), None)?;
+    let db = svc.open_board()?;
+    let first = db.single_change(&b.id)?;
+    let ab = || support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+    let run = |args: &[&str]| {
+        let output = ab().env("AB_ACTOR", "user").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["worktree", "create", "second", "--build", "pair"]);
+    run(&[
+        "merge",
+        "complete",
+        "pair",
+        "--change",
+        &first.name,
+        "--force",
+    ]);
+    assert!(svc.build_complete("pair", "too soon").is_err());
+    run(&["merge", "complete", "pair", "--change", "second", "--force"]);
+    assert_eq!(db.get_build_by_slug("pair")?.unwrap().status, "active");
+    let result = svc.build_complete("pair", "Accepted")?;
+    assert!(!result.effects_pending);
+    assert_eq!(result.landed.len(), 2);
+    assert_eq!(svc.ticket_show(&t.id)?.status, "done");
+    Ok(())
 }

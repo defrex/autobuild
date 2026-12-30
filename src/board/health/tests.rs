@@ -470,7 +470,13 @@ fn hc_source_scope_respected() {
     let (_d, mut board, _) = temp_board();
     set_general_created(&board, "2026-01-01T00:00:00Z");
     let ext = ready_ticket(&mut board, "external");
-    set_ticket(&board, &ext.id, "source", "github");
+    let mut mirrored = ext.clone();
+    mirrored.source = "github".into();
+    board
+        .conn()
+        .execute("DELETE FROM tickets WHERE id=?", [&ext.id])
+        .unwrap();
+    board.upsert_mirrored_ticket(&mirrored).unwrap();
     let now = ts("2026-12-05T10:00:00Z");
     assert!(queue_ids(&board, LOCAL).is_empty());
     assert!(hc(&mut board, now, 60).is_none());

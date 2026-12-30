@@ -11,6 +11,14 @@ use crate::board::queries::parse_mentions;
 
 fn setup() -> (TempDir, Board, Build) {
     let dir = TempDir::new().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut board = Board::open_and_init(&dir.path().join("board.db")).unwrap();
     let build = board
         .create_build("feat", None, "main", "ab/feat", "/tmp/nowhere", None, 50)
@@ -40,8 +48,9 @@ fn route(
     ev: ForgeEvent,
 ) -> RouteOutcome {
     let log = |l: String| h.logs.borrow_mut().push(l);
+    let root = board.path().parent().unwrap().to_path_buf();
     let ctx = RouteCtx {
-        repo_root: Path::new("/tmp"),
+        repo_root: &root,
         config: &h.config,
         guard,
         adapter_name: "fake",
@@ -112,7 +121,11 @@ fn review_neutralizes_mentions_dedupes_and_suppresses_bots() {
     assert_eq!(wake_count(&board, "lead:other"), 0);
     assert_eq!(wake_count(&board, "lead:feat"), 1);
     // Bot event recorded without a post: toggling the setting later never replays it.
-    assert!(board.forge_event_seen("review:42:bot1").unwrap());
+    assert!(
+        board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:bot1")
+            .unwrap()
+    );
 }
 
 /// forge.md §7.1: agent-tagged posts share the human's login and are always
@@ -149,7 +162,11 @@ fn review_agent_authored_is_recorded_silently_even_without_bot_filter() {
     assert!(bodies(&board, "director").is_empty());
     assert_eq!(wake_count(&board, "lead:feat"), 0);
     assert_eq!(wake_count(&board, "director"), 0);
-    assert!(board.forge_event_seen("review:42:a1").unwrap());
+    assert!(
+        board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:a1")
+            .unwrap()
+    );
 
     // A human comment from the same login still wakes the Lead.
     route(
@@ -376,7 +393,11 @@ fn guarded_routing_with_foreign_lease_is_fenced_and_writes_nothing() {
         ),
         RouteOutcome::Fenced
     );
-    assert!(!board.forge_event_seen("review:42:e9").unwrap());
+    assert!(
+        !board
+            .forge_event_seen(&board.single_change(&_b.id).unwrap().id, "review:42:e9")
+            .unwrap()
+    );
     assert!(bodies(&board, "feat").is_empty());
 }
 
@@ -405,4 +426,206 @@ fn match_precedence_build_id_then_pr_number_then_branch() {
     assert_eq!(m(None, None, "ab/feat"), Some("feat".into()));
     assert_eq!(m(None, None, "ab/nope"), None);
     let _ = other;
+}
+
+#[test]
+fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()> {
+    use crate::board::{BuildCoordination, NewChange};
+    use crate::context::CheckoutBinding;
+    let d = TempDir::new()?;
+    let home = d.path();
+    let mut db = Board::open_and_init(&home.join("board.db"))?;
+    let mut repos = Vec::new();
+    for name in ["api", "web"] {
+        let path = home.join(name);
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        repos.push(CheckoutBinding::new(&path)?);
+    }
+    let changes: Vec<_> = ["api", "web"]
+        .into_iter()
+        .zip(&repos)
+        .map(|(name, checkout)| NewChange {
+            name,
+            checkout,
+            branch: "feature",
+            target_branch: "main",
+            worktree_path: &checkout.main_root,
+            head_sha: None,
+            owns_worktree: false,
+            integration_change_id: None,
+        })
+        .collect();
+    let b = db.create_build_with_changes(
+        BuildCoordination {
+            slug: "shop",
+            ticket_id: None,
+            lead_home: home,
+            turns_budget: 12,
+            owner: None,
+            inherited: None,
+        },
+        &changes,
+    )?;
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    let web = db.get_change(&b.id, "web")?.unwrap();
+    let cfg = Config::default();
+    let watch = |idx: usize| RouteCtx {
+        repo_root: &repos[idx].main_root,
+        config: &cfg,
+        guard: None,
+        adapter_name: "fake",
+        nudge: None,
+        log: &|_| {},
+    };
+    let mut diag = DiagState::default();
+    for (idx, id) in [(0, &api.id), (1, &web.id)] {
+        let event = ForgeEvent::CiStatus(EventCiStatus {
+            build_id: Some(id.clone()),
+            branch: "feature".into(),
+            head_sha: "abc".into(),
+            pr_number: Some(42),
+            state: CiState::Passed,
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                route_event(&mut db, &watch(idx), &mut diag, &event)?,
+                RouteOutcome::Routed
+            );
+        }
+    }
+    assert_eq!(bodies(&db, "shop").len(), 2);
+    use crate::board::finalize::ApprovalContext;
+    use crate::board::forge::{PrIdentity, PrObservation, QueuedMergeRequest};
+    let url = "https://example.org/api/pull/42";
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    db.observe(
+        None,
+        &b.id,
+        &PrObservation {
+            url: Some(url),
+            ..Default::default()
+        },
+        Some(&api),
+    )?;
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    crate::git::git_stdout(
+        &repos[0].main_root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    )?;
+    let old = crate::git::head_sha(&repos[0].main_root)?;
+    let approval = ApprovalContext {
+        waived_by: Some("director".into()),
+        waived_reason: Some("old revision only".into()),
+        ..Default::default()
+    };
+    db.queue_change(
+        &QueuedMergeRequest {
+            build_id: &b.id,
+            actor: "director",
+            head_sha: &old,
+            approval: &approval,
+            requested: &PrIdentity {
+                number: Some(42),
+                url: Some(url.into()),
+            },
+            notices: &[],
+        },
+        Some("abc"),
+        Some(&api),
+    )?;
+    let queued = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(
+        crate::board::forge::queued_for_change(db.conn(), &queued)?,
+        Some(approval)
+    );
+    let mut merged = EventPrMerged {
+        build_id: Some(api.id.clone()),
+        branch: "feature".into(),
+        target_branch: "main".into(),
+        pr_number: Some(42),
+        head_sha: Some("abc".into()),
+        ..Default::default()
+    };
+    for (idx, bad) in [
+        (1, merged.clone()),
+        (
+            0,
+            EventPrMerged {
+                branch: "different".into(),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                pr_url: Some("https://example.org/other/pull/42".into()),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                pr_number: Some(43),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                target_branch: "elsewhere".into(),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                build_id: Some(b.id.clone()),
+                ..merged.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            route_pr_merged(&mut db, &watch(idx), &bad)?,
+            RouteOutcome::Dropped
+        );
+    }
+    merged.head_sha = Some("newer".into());
+    merged.merge_commit_sha = Some("landed".into());
+    for _ in 0..2 {
+        assert_eq!(
+            route_pr_merged(&mut db, &watch(0), &merged)?,
+            RouteOutcome::Routed
+        );
+    }
+    assert_eq!(
+        db.get_change(&b.id, "api")?.unwrap().landing_state,
+        "merged"
+    );
+    assert_eq!(
+        db.get_change(&b.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    let j = Board::journal_for(db.conn(), &api.id)?.unwrap();
+    assert_eq!(j.approval, ApprovalContext::default());
+    assert!(j.is_complete());
+    let landed = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(landed.pr_head_sha.as_deref(), Some("newer"));
+    assert_eq!(landed.merge_approved_sha, None);
+    Ok(())
 }

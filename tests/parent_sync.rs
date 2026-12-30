@@ -134,6 +134,10 @@ fn fixture() -> Fx {
 
 /// [`fixture`] with an explicit config, optionally with a second verified child (`child2`).
 fn fixture_with(config: &str, second_child: bool) -> Fx {
+    parent_fixture(config, second_child, false)
+}
+
+fn parent_fixture(config: &str, second_child: bool, multi_parent: bool) -> Fx {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     git(&root, &["init", "-q", "-b", "main"]);
@@ -168,12 +172,12 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
     let tp = d.ticket_create("Parent", "Body", "ready", None).unwrap();
     let parent = d.build_start(&tp.id, Some("parent"), None).unwrap();
     let tc = d
-        .ticket_create("Child", "Body", "ready", Some(&parent.branch))
+        .ticket_create("Child", "Body", "ready", parent.branch.as_deref())
         .unwrap();
     let child = d
-        .build_start(&tc.id, Some("child"), Some(&parent.branch))
+        .build_start(&tc.id, Some("child"), parent.branch.as_deref())
         .unwrap();
-    let child_wt = PathBuf::from(&child.worktree_path);
+    let child_wt = PathBuf::from(child.worktree_path.as_deref().unwrap());
     fs::write(child_wt.join("child.txt"), "feature\n").unwrap();
     git(&child_wt, &["add", "."]);
     git(&child_wt, &["commit", "-q", "-m", "child feature"]);
@@ -191,12 +195,12 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
 
     if second_child {
         let tc2 = d
-            .ticket_create("Child 2", "Body", "ready", Some(&parent.branch))
+            .ticket_create("Child 2", "Body", "ready", parent.branch.as_deref())
             .unwrap();
         let c2 = d
-            .build_start(&tc2.id, Some("child2"), Some(&parent.branch))
+            .build_start(&tc2.id, Some("child2"), parent.branch.as_deref())
             .unwrap();
-        let wt2 = PathBuf::from(&c2.worktree_path);
+        let wt2 = PathBuf::from(c2.worktree_path.as_deref().unwrap());
         fs::write(wt2.join("child2.txt"), "feature 2\n").unwrap();
         git(&wt2, &["add", "."]);
         git(&wt2, &["commit", "-q", "-m", "child 2"]);
@@ -204,6 +208,27 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
         assert!(r.clean && r.passed);
     }
 
+    if multi_parent {
+        let web = root.join(".autobuild/integration-web");
+        autobuild::git::create_worktree(&root, "main", "integration-web", &web).unwrap();
+        board(&root)
+            .add_change(
+                &parent.id,
+                autobuild::board::NewChange {
+                    name: "web",
+                    checkout: &autobuild::context::CheckoutBinding::new(&root).unwrap(),
+                    worktree_path: &web,
+                    owns_worktree: false,
+                    branch: "integration-web",
+                    target_branch: "main",
+                    head_sha: None,
+                    integration_change_id: None,
+                },
+            )
+            .unwrap();
+        d.verify_selected(Some("parent"), None, Some("web"), None)
+            .unwrap();
+    }
     let res = d.merge_complete_with_hooks(
         "child",
         true,
@@ -220,7 +245,7 @@ fn fixture_with(config: &str, second_child: bool) -> Fx {
         _origin_tmp: origin_tmp,
         root,
         bare,
-        parent_wt: PathBuf::from(&parent.worktree_path),
+        parent_wt: PathBuf::from(parent.worktree_path.as_deref().unwrap()),
         tip,
     }
 }
@@ -356,7 +381,7 @@ fn assert_end_state(
     let wakes = parent_wakes(root);
     assert_eq!(wakes.len(), 1, "{tag}: exactly one parent wake: {wakes:?}");
     let parent = board(root).get_build_by_slug("parent").unwrap().unwrap();
-    assert_eq!(parent.verify_status, "none", "{tag}");
+    assert_eq!(parent.verify_status.as_deref(), Some("none"), "{tag}");
     if case == Case::Synced {
         assert_eq!(parent.head_sha.as_deref(), Some(fx.tip.as_str()), "{tag}");
         assert_eq!(git(&fx.parent_wt, &["rev-parse", "HEAD"]), fx.tip);
@@ -542,12 +567,16 @@ fn end_coder_turn(root: &Path, turn_id: &str) {
             [turn_id],
         )
         .unwrap();
-    b.conn()
+    // Model completion of the linked job, including both of its writer claims.
+    let released = b
+        .conn()
         .execute(
-            "DELETE FROM leases WHERE resource = 'worktree-write:parent'",
-            [],
+            "DELETE FROM leases WHERE resource LIKE 'worktree-write:%'
+         AND holder=(SELECT id FROM specialist_jobs WHERE turn_id=?)",
+            [turn_id],
         )
         .unwrap();
+    assert_eq!(released, 2);
 }
 
 #[test]
@@ -1447,4 +1476,28 @@ fn admission_lock_success_resets_escalation_gate() {
     assert_eq!(job_status(&root, &job_b), "queued");
     sup.tick_once().unwrap();
     assert_eq!(escalations(&root, pid), 1, "tick 4: second-tick refusal");
+}
+
+#[test]
+fn remote_sync_fast_forwards_only_the_bound_parent_change() -> anyhow::Result<()> {
+    let fx = parent_fixture(VERIFY_TOML, false, true);
+    let db = board(&fx.root);
+    let parent = db.get_build_by_slug("parent")?.unwrap();
+    let web = db.get_change(&parent.id, "web")?.unwrap();
+    assert!(web.verify_receipt_id.is_some());
+    assert_eq!(run_exec(&fx.root, None)?.status, RunStatus::Completed);
+    assert_eq!(git(&fx.parent_wt, &["rev-parse", "HEAD"]), fx.tip);
+    let api = db
+        .list_changes(&parent.id)?
+        .into_iter()
+        .find(|c| c.branch == "ab/parent")
+        .unwrap();
+    assert_eq!(api.head_sha, Some(fx.tip));
+    assert_eq!(api.verify_status, "none");
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().verify_receipt_id,
+        web.verify_receipt_id
+    );
+    assert_eq!(parent_wakes(&fx.root).len(), 1);
+    Ok(())
 }

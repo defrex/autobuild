@@ -102,6 +102,8 @@ pub enum ClaudeLinks {
 /// The read-only promotion preview ([`plan`]); [`execute`] runs it.
 #[derive(Debug, Clone, Serialize)]
 pub struct PromotionPlan {
+    #[serde(skip)]
+    explicit_seed: bool,
     pub root: PathBuf,
     #[serde(skip)]
     primary: Vec<u8>,
@@ -575,6 +577,14 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
         &primary_path,
     )
     .map_err(invalid_config(LOCAL_CONFIG_LABEL))?;
+    if crate::skill_upgrade::migration::incomplete(root).map_err(|err| {
+        InitRefusal::UnresolvedUpgrade {
+            kind: LayoutKind::Personal,
+            err: Some(format!("{err:#}")),
+        }
+    })? {
+        return Err(InitRefusal::IncompleteRoleMigration);
+    }
     for kind in [LayoutKind::Personal, LayoutKind::Shared] {
         match crate::skill_upgrade::unresolved_evidence(root, kind) {
             Ok(false) => {}
@@ -817,6 +827,7 @@ fn plan_inner(root: &Path, sup: SupervisorCheck) -> Result<PromotionPlan, InitRe
     }
 
     Ok(PromotionPlan {
+        explicit_seed: effective_cfg.explicit_seed(),
         root: root.to_path_buf(),
         primary,
         primary_from: PERSONAL_CONFIG_LABEL,
@@ -1455,11 +1466,12 @@ pub(crate) fn execute_with(
     // 0. Guard: take the supervisor lease, then re-plan under it.
     let board_existed = skill_fs::probe_file(root, BOARD_DB)
         .map_err(|f| PromoteError::Refused(unsafe_file(BOARD_DB)(f)))?;
-    let mut board = Board::open_and_init(&board_db_path(root)).map_err(|err| {
-        PromoteError::Refused(InitRefusal::BoardUnreadable {
-            err: format!("{err:#}"),
-        })
-    })?;
+    let mut board =
+        Board::open_for_root(&board_db_path(root), plan.explicit_seed, root).map_err(|err| {
+            PromoteError::Refused(InitRefusal::BoardUnreadable {
+                err: format!("{err:#}"),
+            })
+        })?;
     let holder = SupervisorHolder::current();
     acquire_supervisor_lease(&mut board, &holder).map_err(|err| {
         PromoteError::Refused(InitRefusal::SupervisorActive {

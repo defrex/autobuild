@@ -79,6 +79,7 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
     render_dm_picker(frame, area, app, &mut hits);
     render_footer(frame, footer, app);
     render_toast(frame, footer, app);
+    super::inspect::render(frame, app);
 
     hits
 }
@@ -970,6 +971,22 @@ fn build_gantt_row(
         "#{}",
         build_channel_in(&app.channels, &b.id).unwrap_or_else(|| b.slug.clone())
     );
+    let channel_label = if let Some(v) = app
+        .inspection
+        .build(&b.id)
+        .filter(|_| app.inspection.profile || b.change_count > 1)
+    {
+        let d = &v["delivery"];
+        format!(
+            "{}/{} {} {}",
+            d["landed"],
+            d["total"],
+            crate::service::inspection::field(v, "source_id"),
+            channel_label
+        )
+    } else {
+        channel_label
+    };
     let (label_id, label_text): (Option<&str>, &str) = (None, channel_label.as_str());
     // Compact `#42` PR suffix, only when the full label still fits beside it (the label never
     // loses text to the badge).
@@ -1614,6 +1631,9 @@ fn build_general_pinned_lines(app: &App, show_inner_header: bool, width: usize) 
         )));
         lines.push(Line::from(""));
     }
+    for p in &app.project_leads {
+        lines.push(Line::from(truncate_display_width(&p.to_string(), width)));
+    }
     lines.extend(runner_override_lines(app));
     let mut linked = LinkedLines::from_lines(lines);
     linked.append(markdown::render_briefing_linked(
@@ -1860,7 +1880,11 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             ["↑/↓ select", "enter start", "esc back"],
         ),
         None => (
-            " New chat ".to_string(),
+            if app.inspection.profile {
+                " Contacts · new chats use dm new --dir PATH ".into()
+            } else {
+                " New chat ".into()
+            },
             " To: @",
             picker.query.as_str(),
             picker.selected,
@@ -2047,10 +2071,11 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
 #[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
-    render_message_lines_inner(messages, width, true, Tz::UTC).lines
+    render_message_lines_inner(None, messages, width, true, Tz::UTC).lines
 }
 
 fn render_message_lines_inner(
+    intake: Option<&super::data::ReplyResponder>,
     messages: &[Message],
     width: usize,
     show_threads: bool,
@@ -2085,7 +2110,16 @@ fn render_message_lines_inner(
             format!("{prefix}{ts} "),
             Style::default().fg(Color::DarkGray),
         )];
-        header_spans.extend(author_header_spans(&m.author));
+        if let Some(r) = intake.filter(|r| r.actor == m.author || r.label == m.author) {
+            header_spans.push(Span::styled(
+                r.label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            header_spans.extend(author_header_spans(&m.author));
+        }
         if show_threads && let Some(tid) = m.thread_id {
             header_spans.push(Span::styled(
                 format!(" re #{tid}"),
@@ -2346,7 +2380,21 @@ fn render_tickets_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut H
                 Style::default().fg(Color::DarkGray)
             });
 
-            let id_prefix = format!("{} ", ticket.id);
+            let id_prefix = if let Some(v) = app.inspection.builds.iter().find(|v| {
+                v["ticket_id"] == ticket.id
+                    && (app.inspection.profile || v["change_count"].as_i64().unwrap_or(0) > 1)
+            }) {
+                let d = &v["delivery"];
+                format!(
+                    "{}/{} {} {} ",
+                    d["landed"],
+                    d["total"],
+                    crate::service::inspection::field(v, "source_id"),
+                    crate::service::inspection::field(v, "canonical_id")
+                )
+            } else {
+                format!("{} ", ticket.id)
+            };
             let id_w = display_width(&id_prefix);
             let title_budget = inner_w.saturating_sub(2 + id_w).max(2);
             let title_text = truncate_display_width(&ticket.title, title_budget);
@@ -2933,7 +2981,8 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         }
         row_items.push((lines.len(), item));
         let peer = ch.peer.as_deref().unwrap_or_default();
-        let running = app.active_turn_runs.iter().any(|t| t.actor == peer);
+        let peer_id = app.inspection.peer_id(peer);
+        let running = app.active_turn_runs.iter().any(|t| t.actor == peer_id);
         // A `×` archive button on the hovered or selected chat row (ADR 027 §5).
         let show_close = is_hovered || is_selected;
         let close_w = if show_close { 2 } else { 0 };
@@ -2967,7 +3016,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             Style::default().fg(Color::Gray)
         };
         let (dot, dot_color) = if running {
-            ("● ", GanttPhase::from_actor(peer).color())
+            ("● ", GanttPhase::from_actor(peer_id).color())
         } else {
             ("○ ", Color::DarkGray)
         };
@@ -3768,6 +3817,7 @@ fn render_feed_channel_column(
             msg_area.height,
         );
         let mut lines = render_message_lines_inner(
+            app.intake.as_ref(),
             &app.loaded_channel_messages,
             padded.width as usize,
             !is_general,
@@ -3793,6 +3843,7 @@ fn render_feed_channel_column(
                     })
                     .map(|b| b.slug.as_str());
                 reply_responder_for_channel(
+                    app.intake.as_ref(),
                     cid,
                     channel.and_then(|c| c.peer.as_deref()),
                     lead_slug,
@@ -4366,6 +4417,10 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         "↑/↓ PgUp/PgDn: scroll  Enter/Esc: close"
     } else if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
+    } else if app.tabs_focused
+        && (app.inspection.profile || app.builds.iter().any(|b| b.change_count > 1))
+    {
+        "←/→: switch tab  I: inspect  A: agents  Tab/Enter: focus pane  1-2: jump  q: quit"
     } else if app.tabs_focused {
         "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
     } else if app.agents_pane_focused() {
@@ -4653,7 +4708,14 @@ fn build_feed_header_lines_linked(
             line1,
             build_header_line_2(build, receipt, max_width),
             Line::from(Span::styled(
-                "─".repeat(max_width),
+                if build.project_lead_instance_id == "director" {
+                    "─".repeat(max_width)
+                } else {
+                    truncate_display_width(
+                        &format!("Project Lead @{}", build.project_lead_instance_id),
+                        max_width,
+                    )
+                },
                 Style::default().fg(Color::DarkGray),
             )),
         ],
@@ -4756,6 +4818,14 @@ fn build_header_line_1(
         spans
     };
 
+    let branch = build.branch.as_deref().unwrap_or("—");
+    let target = build.target_branch.as_deref().unwrap_or("—");
+    if let Some(summary) = build.coordination_summary() {
+        let (mut spans, link) = make_ticket_prefix(true);
+        spans.push(Span::raw(summary));
+        spans.extend(make_right(true, false));
+        return (Line::from(spans), link);
+    }
     let make_left = |branch: String, target: String| -> Vec<Span<'static>> {
         vec![
             Span::styled(
@@ -4772,7 +4842,7 @@ fn build_header_line_1(
     // Tier 0: everything plus the PR badge (the first thing dropped under width pressure).
     if pr.is_some() {
         let (mut tier0, link) = make_ticket_prefix(true);
-        tier0.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+        tier0.extend(make_left(branch.to_owned(), target.to_owned()));
         tier0.extend(with_pr(make_right(true, false)));
         let line0 = Line::from(tier0);
         if line0.width() <= max_width {
@@ -4782,7 +4852,7 @@ fn build_header_line_1(
 
     // Tier 1: Full issue + branch -> target + labeled stage & turns
     let (mut tier1, link1) = make_ticket_prefix(true);
-    tier1.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+    tier1.extend(make_left(branch.to_owned(), target.to_owned()));
     tier1.extend(make_right(true, false));
     let line1 = Line::from(tier1);
     if line1.width() <= max_width {
@@ -4791,7 +4861,7 @@ fn build_header_line_1(
 
     // Tier 2: Drop word labels ("ticket: " / "stage: " / "turns: ") first
     let (mut tier2, link2) = make_ticket_prefix(false);
-    tier2.extend(make_left(build.branch.clone(), build.target_branch.clone()));
+    tier2.extend(make_left(branch.to_owned(), target.to_owned()));
     tier2.extend(make_right(false, false));
     let line2 = Line::from(tier2);
     if line2.width() <= max_width {
@@ -4820,24 +4890,24 @@ fn build_header_line_1(
     };
 
     let mut branch_spans = Vec::new();
-    let target_w = display_width(&build.target_branch);
+    let target_w = display_width(target);
     let arrow_w = display_width(" → ");
     if left_budget >= target_w + arrow_w + 4 {
         let branch_budget = left_budget - target_w - arrow_w;
         branch_spans.extend(make_left(
-            truncate_display_width(&build.branch, branch_budget),
-            build.target_branch.clone(),
+            truncate_display_width(branch, branch_budget),
+            target.to_owned(),
         ));
     } else if left_budget >= arrow_w + 6 {
         let target_budget = ((left_budget - arrow_w) / 3).max(4);
         let branch_budget = left_budget.saturating_sub(arrow_w + target_budget).max(2);
         branch_spans.extend(make_left(
-            truncate_display_width(&build.branch, branch_budget),
-            truncate_display_width(&build.target_branch, target_budget),
+            truncate_display_width(branch, branch_budget),
+            truncate_display_width(target, target_budget),
         ));
     } else if left_budget >= 4 {
         branch_spans.push(Span::styled(
-            truncate_display_width(&build.branch, left_budget),
+            truncate_display_width(branch, left_budget),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -4864,7 +4934,21 @@ fn build_header_line_2(
     receipt: Option<&LoadedVerifyReceipt>,
     max_width: usize,
 ) -> Line<'static> {
-    let verify_style = match build.verify_status.as_str() {
+    if build.coordination_summary().is_some() {
+        return Line::from(format!(
+            "Project Lead: {} · {} completion{}",
+            build.project_lead_instance_id,
+            build.completion_mode,
+            build
+                .verify_status
+                .as_ref()
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default()
+        ));
+    }
+    let label = build.verify_status.as_deref().unwrap_or_default();
+    let status = label.strip_suffix(" (stale)").unwrap_or(label);
+    let verify_style = match status {
         "passed" => Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -4878,10 +4962,11 @@ fn build_header_line_2(
         .verify_sha
         .as_deref()
         .map(|s| s.chars().take(7).collect());
-    let is_stale = match (build.head_sha.as_deref(), build.verify_sha.as_deref()) {
-        (Some(h), Some(v)) => h != v,
-        _ => false,
-    };
+    let is_stale = label != status
+        || match (build.head_sha.as_deref(), build.verify_sha.as_deref()) {
+            (Some(h), Some(v)) => h != v,
+            _ => false,
+        };
 
     let build_candidate = |verify_label: bool,
                            receipt_label: bool,
@@ -4896,7 +4981,7 @@ fn build_header_line_2(
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        spans.push(Span::styled(build.verify_status.clone(), verify_style));
+        spans.push(Span::styled(status.to_owned(), verify_style));
         if let Some(sha) = &short_sha {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(sha.clone(), Style::default().fg(Color::Gray)));
@@ -5256,19 +5341,23 @@ mod tests {
         verify_status: &str,
     ) -> Build {
         Build {
+            repository_id: None,
+            completion_mode: "automatic".into(),
+            change_count: 1,
+            project_lead_instance_id: "director".into(),
             id: format!("bld_{slug}"),
             slug: slug.to_string(),
             ticket_id: None,
-            target_branch: "main-v2".to_string(),
-            branch: format!("ab/{slug}"),
-            worktree_path: format!("/tmp/{slug}"),
+            target_branch: Some("main-v2".to_string()),
+            branch: Some(format!("ab/{slug}")),
+            worktree_path: Some(format!("/tmp/{slug}")),
             status: status.to_string(),
             stage: stage.to_string(),
             summary: String::new(),
             head_sha: head_sha.map(str::to_string),
             verify_receipt_id: None,
             verify_sha: verify_sha.map(str::to_string),
-            verify_status: verify_status.to_string(),
+            verify_status: Some(verify_status.to_string()),
             blocked_reason: None,
             turns_used: 9,
             turns_budget: 25,
@@ -5286,6 +5375,7 @@ mod tests {
 
     fn make_message(body: &str) -> Message {
         Message {
+            author_instance_id: None,
             id: 1,
             channel_id: "general".to_string(),
             thread_id: None,
@@ -6002,6 +6092,30 @@ mod tests {
     }
 
     #[test]
+    fn planning_and_multi_change_headers_have_no_implicit_target() {
+        let mut build = sample_build("plan", "active", "init", None, None, "none");
+        build.branch = None;
+        build.target_branch = None;
+        build.completion_mode = "explicit".into();
+        for (count, label) in [(0, "Planning only"), (2, "2 changes")] {
+            build.change_count = count;
+            let header = line_text(&build_header_line_1(&build, 120).0);
+            assert!(header.contains(label) && !header.contains('→'));
+            assert!(
+                line_text(&build_header_line_2(&build, None, 120)).contains("explicit completion")
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_build_header_marks_both_missing_refs() {
+        let mut b = sample_build("feat", "active", "coding", None, None, "none");
+        b.branch = None;
+        b.target_branch = None;
+        assert!(line_text(&build_header_line_1(&b, 120).0).contains("— → —"));
+    }
+
+    #[test]
     fn build_header_pr_badge_colors_and_drops_first_under_width_pressure() {
         let mut b = sample_build("feat", "active", "coding", None, None, "none");
         let plain = line_text(&build_header_line_1(&b, 120).0);
@@ -6062,6 +6176,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_status_keeps_color_and_one_badge() {
+        for head in ["same", "other"] {
+            let b = sample_build(
+                "shop",
+                "active",
+                "coding",
+                Some(head),
+                Some("same"),
+                "passed (stale)",
+            );
+            let line = build_header_line_2(&b, None, 100);
+            assert_eq!(line.to_string().matches("(stale)").count(), 1);
+            assert!(
+                line.spans
+                    .iter()
+                    .any(|s| s.content == "passed" && s.style.fg == Some(Color::Green))
+            );
+        }
+    }
+
+    #[test]
     fn build_header_fits_52_columns_and_avoids_redundant_dirty_and_false_stale() {
         // 1. Stale + failing + dirty at 52 columns (80x24 Feed view inner width)
         let b_fail = sample_build(
@@ -6074,6 +6209,8 @@ mod tests {
         );
         let fail_receipt = LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_abcdef123456".to_string(),
                 build_id: b_fail.id.clone(),
                 commit_sha: "bbbbbbb2222222".to_string(),
@@ -6128,6 +6265,8 @@ mod tests {
         );
         let dirty_receipt = LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_dirty1234567".to_string(),
                 build_id: b_dirty.id.clone(),
                 commit_sha: "ddddddd4444444".to_string(),
@@ -6783,6 +6922,8 @@ mod tests {
             feeds_build_channel_app("t-10-reply", "t-10-reply", ChannelReplyState::Replying);
         rcpt.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_t-10-reply".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -7100,6 +7241,8 @@ mod tests {
         app.loaded_channel_id = Some("t-10-focus".to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_t-10-focus".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -8817,7 +8960,8 @@ mod tests {
     fn header_attachment_chips_wrap_with_body_indent() {
         // "HH:MM director" (14) + " [image:img_….png]" (33) fits 60; the second chip does not.
         let ts = format_hhmm(&two_chip_message().created_at, Tz::UTC);
-        let lines = render_message_lines_inner(&[two_chip_message()], 60, false, Tz::UTC).lines;
+        let lines =
+            render_message_lines_inner(None, &[two_chip_message()], 60, false, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("{ts} director [image:img_0123456789abcdef.png]")
@@ -8831,7 +8975,8 @@ mod tests {
         assert_eq!(line_text(&lines[2]), "  see screenshots");
 
         // Wide enough: both chips stay on the lead line.
-        let lines = render_message_lines_inner(&[two_chip_message()], 120, false, Tz::UTC).lines;
+        let lines =
+            render_message_lines_inner(None, &[two_chip_message()], 120, false, Tz::UTC).lines;
         assert!(line_text(&lines[0]).ends_with("[image:img_fedcba9876543210.png]"));
         assert_eq!(line_text(&lines[1]), "  see screenshots");
     }
@@ -8842,7 +8987,7 @@ mod tests {
         reply.id = 8;
         reply.thread_id = Some(7);
         let ts = format_hhmm(&reply.created_at, Tz::UTC);
-        let lines = render_message_lines_inner(&[reply], 60, true, Tz::UTC).lines;
+        let lines = render_message_lines_inner(None, &[reply], 60, true, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("  ↳ {ts} director re #7 [image:img_0123456789abcdef.png]")
@@ -8896,12 +9041,12 @@ mod tests {
         msg.author = "external:antigravity".to_string();
         let ts = format_hhmm(&msg.created_at, Tz::UTC);
         let lines =
-            render_message_lines_inner(std::slice::from_ref(&msg), 80, false, Tz::UTC).lines;
+            render_message_lines_inner(None, std::slice::from_ref(&msg), 80, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
 
         // Narrow pane: a single truncated header line within the width.
         let lines =
-            render_message_lines_inner(std::slice::from_ref(&msg), 12, false, Tz::UTC).lines;
+            render_message_lines_inner(None, std::slice::from_ref(&msg), 12, false, Tz::UTC).lines;
         let header = line_text(&lines[0]);
         assert!(header.chars().count() <= 12, "{header:?}");
         assert!(header.ends_with('…'), "{header:?}");
@@ -8909,7 +9054,7 @@ mod tests {
         // Chips wrap onto an indented continuation line; the badge stays intact.
         let mut chipped = two_chip_message();
         chipped.author = "external:antigravity".to_string();
-        let lines = render_message_lines_inner(&[chipped], 40, false, Tz::UTC).lines;
+        let lines = render_message_lines_inner(None, &[chipped], 40, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
         assert!(
             line_text(&lines[1]).starts_with("  [image:"),
@@ -9170,6 +9315,8 @@ mod tests {
         app.loaded_channel_id = Some(cid.to_string());
         app.loaded_channel_receipt = Some(LoadedVerifyReceipt {
             receipt: VerifyReceipt {
+                change_id: "change".into(),
+                repository_id: "repo".into(),
                 id: "vfy_1".to_string(),
                 build_id: "bld_a".to_string(),
                 commit_sha: "1111111".to_string(),
@@ -9880,7 +10027,7 @@ mod tests {
                 reference: "ENG-123456789012345678".to_string(),
             },
         ];
-        let lines = render_message_lines_inner(&[msg], 40, false, Tz::UTC);
+        let lines = render_message_lines_inner(None, &[msg], 40, false, Tz::UTC);
         assert_eq!(lines.targets, vec!["ENG-123456789012345678"]);
         assert_eq!(lines.links.len(), 1);
         let seg = lines.links[0];

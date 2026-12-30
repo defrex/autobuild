@@ -876,3 +876,49 @@ fn cli_text_output_shows_resolved_image_attachment_paths() {
         "{text}"
     );
 }
+
+#[test]
+fn multi_directory_inspection_is_deterministic_and_modal() {
+    let temp = TempDir::new().unwrap();
+    for size in ["80x24", "160x48"] {
+        let frame = |keys: &str| {
+            let args = [
+                "ui",
+                "--fixture",
+                "multi-dir",
+                "--dump-frame",
+                size,
+                "--keys",
+                keys,
+            ];
+            let out =
+                build_isolated_ab_command_from_env(temp.path(), &args, std::env::vars_os(), &[])
+                    .output()
+                    .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let delivery = frame("I");
+        assert!(
+            delivery.contains("partial 1/2")
+                && delivery.contains("api landed, web verification failed"),
+            "{delivery}"
+        );
+        assert_eq!(delivery.matches("#shop").count(), 1);
+        assert!(delivery.contains("/shop/work/web") && delivery.contains("target main"));
+        assert_eq!(delivery, frame("I,Ctrl+n,u"));
+        assert!(frame("I,Right").contains("planning 0/0"));
+        assert!(frame("I,Left").contains("completed 1/1"));
+        let agent = frame("A,Enter");
+        assert!(
+            agent.contains("claude-1") && agent.contains("Recent turns"),
+            "{agent}"
+        );
+        assert_eq!(agent, frame("A,Down,Up,Enter"));
+        assert!(frame("A,Enter,Esc,Esc,Ctrl+n").contains("New chat"));
+    }
+}

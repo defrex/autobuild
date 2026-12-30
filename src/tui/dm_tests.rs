@@ -33,7 +33,7 @@ fn build(slug: &str, status: &str) -> Build {
         "id": format!("bld_{slug}"), "slug": slug, "ticket_id": null, "target_branch": "main",
         "branch": format!("ab/{slug}"), "worktree_path": "/tmp/x", "status": status,
         "stage": "coding", "summary": "", "verify_status": "none", "turns_used": 0,
-        "turns_budget": 25, "created_at": "2026-12-04T00:00:00Z",
+        "project_lead_instance_id":"director","turns_budget": 25, "created_at": "2026-12-04T00:00:00Z",
         "updated_at": "2026-12-04T00:00:00Z"
     }))
     .unwrap();
@@ -269,14 +269,16 @@ fn finish_dm_op_always_clears_pending_and_reports_errors() {
 #[test]
 fn reply_indicator_follows_the_dm_peer() {
     let none = Default::default();
-    let r = reply_responder_for_channel("dm-director", Some("director"), None, &none).unwrap();
+    let r =
+        reply_responder_for_channel(None, "dm-director", Some("director"), None, &none).unwrap();
     assert_eq!(
         (r.actor.as_str(), r.label.as_str()),
         ("director", "director")
     );
-    let r = reply_responder_for_channel("dm-lead-x", Some("lead:x"), None, &none).unwrap();
+    let r = reply_responder_for_channel(None, "dm-lead-x", Some("lead:x"), None, &none).unwrap();
     assert_eq!((r.actor.as_str(), r.label.as_str()), ("lead:x", "lead"));
-    let r = reply_responder_for_channel("dm-feedback", Some("feedback"), None, &none).unwrap();
+    let r =
+        reply_responder_for_channel(None, "dm-feedback", Some("feedback"), None, &none).unwrap();
     assert_eq!(r.actor, "feedback");
 
     let mut app = app();
@@ -787,4 +789,45 @@ fn headless_archive_hides_the_chat_and_shows_the_next_channel() {
             .is_none(),
         "headless mode never writes to the Board"
     );
+}
+
+#[test]
+fn inspection_tracks_instance_across_refresh_and_defers_restarts() {
+    let mut app = app();
+    app.dashboard_focus = DashboardFocus::Agents;
+    app.inspection.agents = vec![
+        serde_json::json!({"instance_id":"fixed","address":"helper:one","role":"helper"}),
+        serde_json::json!({"instance_id":"other","address":"helper:two","role":"helper"}),
+    ];
+    app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert!(app.modal_open() && app.has_unsent_draft());
+    keys(&mut app, "Down,Enter,Ctrl+n,u");
+    assert!(app.dm_picker.is_none());
+    let mut rows = app.inspection.clone();
+    rows.agents.reverse();
+    rows.agents[0]["address"] = serde_json::json!("helper:renamed");
+    app.refresh_inspection(rows.clone());
+    assert!(render(&app, 80, 24).1.contains("@helper:renamed"));
+    rows.agents.remove(0);
+    app.refresh_inspection(rows);
+    assert!(!app.modal_open());
+    app.inspection.builds = vec![serde_json::json!({"id":"b","changes":[]})];
+    app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+    assert!(app.modal_open());
+    keys(&mut app, "Esc,i,A,I");
+    assert!(!app.modal_open());
+}
+
+#[test]
+fn picker_page_down_does_not_scroll_agent_details() {
+    let mut app = app();
+    app.dashboard_focus = DashboardFocus::Agents;
+    app.inspection.agents = vec![serde_json::json!({"instance_id":"fixed","address":"helper:one"})];
+    app.inspection
+        .conversations
+        .insert("fixed".into(), "history\n".repeat(40));
+    keys(&mut app, "A,PageDown,Enter");
+    assert!(render(&app, 80, 24).1.contains("@helper:one"));
+    keys(&mut app, "PageDown");
+    assert!(!render(&app, 80, 24).1.contains("@helper:one"));
 }

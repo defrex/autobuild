@@ -108,13 +108,13 @@ impl Env {
     fn init_healthy(&self) {
         self.fake_bin("claude", "exit 0");
         self.fake_bin("codex", "exit 0");
+        self.write_config(HEALTHY);
         let out = self.ab(&["init", "--shared"]);
         assert!(
             out.status.success(),
             "ab init: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        self.write_config(HEALTHY);
     }
 }
 
@@ -692,7 +692,10 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         .build_start(&fresh_ticket.id, Some("fresh"), None)
         .unwrap();
     drop(svc);
-    assert!(!Path::new(&fresh.worktree_path).starts_with(root.join(".autobuild/worktrees")));
+    assert!(
+        !Path::new(fresh.worktree_path.as_deref().unwrap())
+            .starts_with(root.join(".autobuild/worktrees"))
+    );
     let legacy = root.join(".autobuild/worktrees/live");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     run_git(
@@ -700,7 +703,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         &[
             "worktree",
             "move",
-            &build.worktree_path,
+            build.worktree_path.as_deref().unwrap(),
             legacy.to_str().unwrap(),
         ],
     );
@@ -708,7 +711,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
     let updated = board
         .conn()
         .execute(
-            "UPDATE builds SET worktree_path = ?1 WHERE slug = 'live'",
+            "UPDATE changes SET worktree_path = ?1 WHERE build_id=(SELECT id FROM builds WHERE slug = 'live')",
             rusqlite::params![legacy.to_str().unwrap()],
         )
         .unwrap();
@@ -727,7 +730,7 @@ fn git_checks_distinguish_active_builds_from_leftovers() {
         !detail.contains("fresh"),
         "state-home worktrees are not legacy: {detail}"
     );
-    assert_eq!(build.branch, "ab/live");
+    assert_eq!(build.branch.as_deref().unwrap(), "ab/live");
 
     // A leftover branch and a leftover registered worktree that no build owns.
     run_git(root, &["branch", "ab/old"]);
@@ -1263,4 +1266,24 @@ fn ab_tickets_1x_content_is_reported_in_both_layouts() {
         assert!(!has_check(&json, "skills.ab_guide_1x"), "{json:#}");
         support::assert_tree_unchanged(env.root(), &before, "ab doctor (1.x ab-tickets)");
     }
+}
+
+#[test]
+fn explicit_project_lead_local_settings_follow_primary_roster() {
+    let env = Env::new();
+    assert!(env.ab(&["init", "--shared"]).status.success());
+    let path = env.root().join(".autobuild/local.toml");
+    fs::write(&path, "[roles.project-lead]\nrunner='codex'\nmode='interactive'\nfallback_after_seconds=60\nfallback_cooldown_seconds=120\nhealth_check_interval_seconds=300\n[roles.project-lead.fallback]\nrunner='claude'").unwrap();
+    autobuild::config::Config::load(env.root()).unwrap();
+    let warnings = autobuild::config::config_warnings(env.root());
+    assert!(
+        !warnings.iter().any(|w| w.contains("project-lead")),
+        "{warnings:?}"
+    );
+    let (_, json, _) = env.doctor_json();
+    for key in ["config.local_toml", "config.effective"] {
+        assert_eq!(status(&json, key), "ok", "{}", check(&json, key));
+    }
+    fs::write(path, "[roles.project-lead]\nallow=['*']").unwrap();
+    assert_eq!(status(&env.doctor_json().1, "config.local_toml"), "error");
 }

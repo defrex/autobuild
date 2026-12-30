@@ -201,6 +201,7 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "ratatui",
+ "ring",
  "rusqlite",
  "rustls",
  "semver",
@@ -211,6 +212,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit",
  "ureq",
  "uuid",
 ]

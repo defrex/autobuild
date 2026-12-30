@@ -162,6 +162,7 @@ fn mk<'a>(
 ) -> Reconciler<'a> {
     Reconciler {
         own_live_turns: Vec::new(),
+        profile: None,
         repo_root: dir,
         config,
         guard: GUARD,
