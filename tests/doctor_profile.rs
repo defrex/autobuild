@@ -152,3 +152,62 @@ command=['touch','SECRET']
         }
     }
 }
+
+#[test]
+fn live_team_and_private_bindings_resolve_from_outside() {
+    let block = |tag: &str| {
+        include_str!("../skills/guide/references/cookbook.md")
+            .split_once(&format!("```{tag}\n"))
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for dir in [
+        "outside",
+        "admin",
+        "shop/instructions",
+        "api",
+        "web",
+        "mobile",
+        "docs",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for repo in ["api", "web", "mobile", "docs"] {
+        support::init_quiet_git_repo(&root.join(repo));
+    }
+    fs::write(root.join("shop/team.toml"), block("toml-shop")).unwrap();
+    fs::write(
+        root.join("shop/instructions/coder.md"),
+        "Team coding policy",
+    )
+    .unwrap();
+    for (tag, n) in [("toml-shop-binding", 3), ("toml-private", 4)] {
+        let body = block(tag);
+        let v: Value = serde_json::from_str(&doctor(root, body, true, true)).unwrap();
+        assert_eq!(v["repos"].as_object().unwrap().len(), n);
+        assert_eq!(v["hooks"], serde_json::json!([]));
+        assert!(
+            v["origins"]["repos.api.verify.commands"]
+                .to_string()
+                .contains("team.toml")
+        );
+        assert!(v["roles"].get("coder").is_some());
+        doctor(
+            root,
+            &body.replace("mobile = \"mobile\"", "mobile = \"missing\""),
+            true,
+            false,
+        );
+    }
+    doctor(
+        root,
+        &block("toml-private").replace("roles.sysadmin", "roles.coder"),
+        true,
+        false,
+    );
+}

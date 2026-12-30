@@ -1455,3 +1455,61 @@ fn named_landing_requires_both_owner_and_live_merge_grant() -> anyhow::Result<()
     assert_eq!(db.single_change(&build.id)?.landing_state, "active");
     Ok(())
 }
+
+#[test]
+fn cookbook_automatic_checkout_finishes_on_local_approval() -> anyhow::Result<()> {
+    let (tmp, svc) = setup();
+    let run = |args: &[&str]| {
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let ticket =
+        svc.ticket_create_with_options("Single", "test", "ready", None, Default::default())?;
+    run(&[
+        "build",
+        "start",
+        &ticket.id,
+        "--project-lead",
+        "shop-lead",
+        "--slug",
+        "single",
+    ]);
+    let db = svc.open_board()?;
+    let build = db.get_build_by_slug("single")?.unwrap();
+    assert_eq!(build.completion_mode, "automatic");
+    let change = db.single_change(&build.id)?;
+    assert!(change.owns_worktree);
+    let wt = Path::new(&change.worktree_path);
+    assert!(wt.is_dir());
+    fs::write(wt.join("feature"), "ready")?;
+    support::fixture_git(wt, &["add", "feature"]);
+    support::fixture_git(
+        wt,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "feature",
+        ],
+    );
+    run(&["verify", "--build", "single"]);
+    run(&["merge", "approve", "single", "--local"]);
+    assert_eq!(db.get_build_by_slug("single")?.unwrap().status, "merged");
+    assert!(tmp.path().join("feature").exists());
+    assert_eq!(
+        db.conn()
+            .query_row("SELECT status FROM tickets", [], |r| r.get::<_, String>(0))?,
+        "done"
+    );
+    Ok(())
+}

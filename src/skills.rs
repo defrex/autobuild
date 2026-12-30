@@ -3147,6 +3147,9 @@ mod tests {
         "toml-assignments",
         "sh-assignments",
         "toml-trackers",
+        "toml-shop",
+        "toml-shop-binding",
+        "toml-private",
         "toml-local",
         "toml-1x",
         "sh",
@@ -3202,9 +3205,63 @@ mod tests {
         assert!(!legacy.is_empty());
     }
 
-    /// tests/doctor_profile.rs exercises all four blocks together through the binary.
+    #[test]
+    fn multi_directory_instructions_keep_ownership_and_change_selection_explicit() {
+        for role in ALL_ROLES {
+            let text = default_skill_content(role).unwrap();
+            for phrase in [
+                "AB_TURN_ID",
+                "AB_ACTOR",
+                "@lead:<slug>",
+                "ticket:<ticket_ref>",
+                "worktree list",
+            ] {
+                assert!(text.contains(phrase), "{role} missing {phrase}");
+            }
+        }
+        let director = default_skill_content("director").unwrap();
+        let lead = default_skill_content("lead").unwrap();
+        for text in [director, lead] {
+            for phrase in [
+                "--project-lead",
+                "channel_id",
+                "joint acceptance",
+                "automatic single-change",
+                "--change",
+                "--plan-first",
+            ] {
+                assert!(text.contains(phrase), "missing {phrase}");
+            }
+            assert!(!text.contains("finalizes the build automatically"));
+        }
+        assert!(!director.contains("Start each child build with"));
+        assert!(lead.contains("--take-ownership"));
+        let guide = guide_text("SKILL.md");
+        let cookbook = guide_text("references/cookbook.md");
+        for heading in [
+            "One checkout",
+            "Shared Shop",
+            "Private multi-team Board",
+            "Singleton sysadmin",
+            "Delegate work in plain folders",
+        ] {
+            assert!(cookbook.contains(&format!("## {heading}")));
+            assert!(guide.contains(&format!(
+                "cookbook.md#{}",
+                heading.to_lowercase().replace(' ', "-")
+            )));
+        }
+    }
+
+    /// tests/doctor_profile.rs exercises the offline preview and both live bindings.
     #[test]
     fn guide_profile_examples_are_covered_by_the_cookbook_fixture() {
+        for tag in ["toml-shop", "toml-shop-binding", "toml-private"] {
+            let blocks = guide_blocks(tag);
+            assert_eq!(blocks.len(), 1, "{tag}");
+            assert_eq!(blocks[0].0, "ab-guide/references/cookbook.md");
+            toml::from_str::<toml::Table>(&blocks[0].1).unwrap();
+        }
         let assignments = guide_blocks("toml-assignments");
         assert_eq!(assignments.len(), 1);
         assert_eq!(assignments[0].0, "ab-guide/references/cookbook.md");

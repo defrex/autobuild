@@ -1818,7 +1818,75 @@ fn shop() -> (tempfile::TempDir, String) {
 fn shop_with_coders(cap: usize) -> (tempfile::TempDir, String) {
     shop_fixture(cap, false)
 }
+fn cookbook_profile(private: bool, cap: usize) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = plain();
+    let root = tmp.path();
+    let team = root.join("shop");
+    fs::create_dir_all(team.join("instructions")).unwrap();
+    fs::write(
+        team.join("instructions/coder.md"),
+        "Follow the selected checkout instructions.",
+    )
+    .unwrap();
+    fs::write(team.join("team.toml"), recipe("```toml-shop\n")).unwrap();
+    let tag = if private {
+        "```toml-private\n"
+    } else {
+        "```toml-shop-binding\n"
+    };
+    fs::write(
+        root.join("profile.toml"),
+        recipe(tag).replace(
+            "max_concurrent_turns = 2",
+            &format!("max_concurrent_turns = {cap}"),
+        ),
+    )
+    .unwrap();
+    let executable = |file: PathBuf, script: String| {
+        fs::write(&file, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for (name, dir) in [("shop", team.as_path()), ("docs", root)] {
+        fs::write(
+            dir.join("tickets.json"),
+            r#"{"next_id":25,"ts_seq":100,"tickets":{}}"#,
+        )
+        .unwrap();
+        executable(
+            dir.join(format!("{name}-tickets")),
+            format!(
+                "exec python3 '{}/tests/fixtures/fake_ticket_adapter.py' --state-file tickets.json --trace-file '{}/updates.trace' \"$@\"",
+                env!("CARGO_MANIFEST_DIR"),
+                root.display()
+            ),
+        );
+    }
+    for name in ["api", "web", "mobile", "docs"] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        support::init_quiet_git_repo(&dir);
+        fixture_git(&dir, &["config", "user.name", "Test"]);
+        fixture_git(&dir, &["config", "user.email", "test@example.org"]);
+        executable(
+            dir.join(format!("setup-{name}")),
+            format!("echo {name} >> marker"),
+        );
+        executable(
+            dir.join(format!("check-{name}")),
+            format!("echo checking-{name}\ntest ! -f broken"),
+        );
+        fs::write(dir.join("AGENTS.md"), name).unwrap();
+        fixture_git(&dir, &["add", "."]);
+        fixture_git(&dir, &["commit", "-qm", "initial"]);
+    }
+    tmp
+}
+
 fn shop_fixture(cap: usize, terminal: bool) -> (tempfile::TempDir, String) {
+    if terminal {
+        return start_shop(cookbook_profile(false, cap.max(1)), true);
+    }
     let tmp = planning_profile();
     let root = tmp.path();
     let file = root.join("profile.toml");
@@ -1850,15 +1918,13 @@ prompt="Follow the selected checkout instructions."
         fixture_git(&path, &["commit", "--allow-empty", "-qm", "initial"]);
         config.push_str(&format!("\n[inline.repos.{repo}]\nbase_branch='main'\n[inline.repos.{repo}.commands]\nsetup='echo {repo} >> marker'\n[inline.repos.{repo}.verify]\ncommands=['echo {repo}']\n"));
     }
-    if terminal {
-        config = config
-            .replace("commands=['echo web']", "commands=['test ! -f broken']")
-            .replace(
-                r#""shop.json"]"#,
-                r#""shop.json","--trace-file","updates.trace"]"#,
-            );
-    }
     fs::write(&file, config).unwrap();
+    start_shop(tmp, false)
+}
+
+fn start_shop(tmp: tempfile::TempDir, terminal: bool) -> (tempfile::TempDir, String) {
+    let root = tmp.path();
+    let file = root.join("profile.toml");
     let mut ctx = RuntimeContext::profile(&file).unwrap();
     drop(ctx.admit(&[]).unwrap());
     ok(profile(root).args(["--source", "shop", "ticket", "create", "Shop"]));
@@ -2091,7 +2157,7 @@ fn profile_hook_can_inspect_but_cannot_mutate_worktrees() {
 
 #[test]
 fn concurrent_shop_coders_share_a_budget_and_report_independently() {
-    let (tmp, b) = shop_with_coders(2);
+    let (tmp, b) = start_shop(cookbook_profile(false, 2), false);
     let root = tmp.path();
     let state = root.join("state");
     let db = autobuild::board::Board::open(&state.join("board.db")).unwrap();
@@ -2107,7 +2173,7 @@ fn concurrent_shop_coders_share_a_budget_and_report_independently() {
     fail(profile(root).args(["spawn", "coder", "--build", &b, "--prompt", "ambiguous"]));
     for (name, prompt) in [("api", "Edit API"), ("web", "Edit web")] {
         let change = db.get_change(&build.id, name).unwrap().unwrap();
-        fs::write(Path::new(&change.worktree_path).join("AGENTS.md"), name).unwrap();
+
         let args = [
             "spawn", "coder", "--build", &b, "--change", name, "--prompt", prompt, "--json",
         ];
@@ -2574,21 +2640,42 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             fixture_git(&wt, &["commit", "-qm", name]);
             wt
         };
+        let mobile = autobuild::git::head_sha(&root.join("mobile"))?;
         let api = create("api");
         let web = both.then(|| create("web"));
         let verify = |name: &str| {
-            ok(profile(root).args(["verify", "--build", "shop", "--change", name]));
+            let receipt: Value = serde_json::from_str(&ok(
+                profile(root).args(["verify", "--build", "shop", "--change", name, "--json"])
+            ))
+            .unwrap();
+            assert_eq!(receipt["repo"], name);
+            assert!(
+                fs::read_to_string(receipt["log_file"].as_str().unwrap())
+                    .unwrap()
+                    .contains(&format!("checking-{name}"))
+            );
+            let change = db.get_change(&build.id, name).unwrap().unwrap();
+            assert_eq!(change.verify_receipt_id.as_deref(), receipt["id"].as_str());
         };
         let approve = |name: &str| {
             ok(profile(root).args(["merge", "approve", "shop", "--change", name, "--local"]));
         };
         verify("api");
+        if both {
+            // The API pass cannot authorize web, even on the same ticket.
+            fail(profile(root).args(["merge", "approve", "shop", "--change", "web", "--local"]));
+            verify("web");
+        }
         approve("api");
         let original = autobuild::git::head_sha(&root.join("api"))?;
         let web = web.unwrap_or_else(|| create("web"));
         fs::write(web.join("broken"), "bad")?;
         fixture_git(&web, &["add", "broken"]);
         fixture_git(&web, &["commit", "-qm", "broken"]);
+        if both {
+            // The previously accepted web revision has moved.
+            fail(profile(root).args(["merge", "approve", "shop", "--change", "web", "--local"]));
+        }
         fail(profile(root).args(["verify", "--build", "shop", "--change", "web"]));
         fail(&mut shop_command(root, "complete"));
         Up::start(&mut plain_cmd(root), root).stop();
@@ -2598,6 +2685,12 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         fixture_git(&web, &["rm", "broken"]);
         fixture_git(&web, &["commit", "-qm", "repaired"]);
         verify("web");
+        assert_eq!(fs::read_to_string(root.join("api/marker"))?.trim(), "api");
+        assert_eq!(fs::read_to_string(web.join("marker"))?.trim(), "web");
+        assert_eq!(
+            fixture_git(&root.join("mobile"), &["status", "--porcelain"]),
+            ""
+        );
         approve("web");
         assert_eq!(
             count(
@@ -2632,6 +2725,8 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         });
         up.stop();
         assert!(!web.exists());
+        assert_eq!(mobile, autobuild::git::head_sha(&root.join("mobile"))?);
+        assert!(db.get_change(&build.id, "mobile")?.is_none());
         for _ in 0..2 {
             let result: Value = serde_json::from_str(&ok(&mut shop_command(root, "complete")))?;
             assert_eq!(result["effects_pending"], false);
@@ -2862,10 +2957,11 @@ fn shop_notices_replay_skips_settled_tracker_steps() -> anyhow::Result<()> {
         [],
     )?;
     let file = root.join("profile.toml");
-    let original = fs::read_to_string(&file)?;
-    let changed = original.replace("namespace=\"shop\"", "namespace=\"other\"");
+    let team = root.join("shop/team.toml");
+    let original = fs::read_to_string(&team)?;
+    let changed = original.replace("namespace = \"shop\"", "namespace = \"other\"");
     let admit = |config: &str| -> anyhow::Result<()> {
-        fs::write(&file, config)?;
+        fs::write(&team, config)?;
         drop(RuntimeContext::profile(&file)?.admit(&[])?);
         Ok(())
     };
@@ -2905,6 +3001,193 @@ fn shop_notices_replay_skips_settled_tracker_steps() -> anyhow::Result<()> {
             root,
             "SELECT count(*) FROM messages WHERE channel_id='general' AND body LIKE '%completed by%'"
         ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn private_cookbook_routes_builds_and_preserves_admin_home() -> anyhow::Result<()> {
+    let tmp = cookbook_profile(true, 2);
+    let root = tmp.path();
+    let state = root.join("state");
+    let mut ctx = RuntimeContext::profile(&root.join("profile.toml"))?;
+    drop(ctx.admit(&[])?);
+    let mut db = ctx.open_existing()?;
+    let mut links = std::collections::HashSet::new();
+    for name in ["shop", "docs"] {
+        ok(profile(root).args(["--source", name, "ticket", "create", name]));
+        let show: Value = serde_json::from_str(&ok(
+            profile(root).args(["--source", name, "ticket", "show", "25", "--json"])
+        ))?;
+        assert!(links.insert(show["ticket_ref"].as_str().unwrap().to_owned()));
+        let owner = format!("{name}-lead");
+        let (page, _) = db.delivery_page(&owner, "intake", 0, 10)?;
+        assert_eq!(page.len(), 1);
+        assert!(page[0].body.contains(name));
+        let start: Value = serde_json::from_str(&ok(profile(root).args([
+            "--source",
+            name,
+            "build",
+            "start",
+            "25",
+            "--slug",
+            name,
+            "--project-lead",
+            &owner,
+            "--json",
+        ])))?;
+        assert_eq!(start["lead_home"], root.join(name).to_str().unwrap());
+        fs::write(
+            state.join(format!("{name}.channel")),
+            start["channel_id"].as_str().unwrap(),
+        )?;
+    }
+    fail(profile(root).args(["ticket", "show", "25"]));
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+s=$AB_BOARD_STATE
+test "$PWD" = "$AB_HOME"
+case "$AB_ROLE" in
+coordinator)
+  ab msg post general "@shop-lead @docs-lead review publication"
+  touch "$s/delegated"
+  ;;
+lead)
+  test "$PWD" = "$(dirname "$s")/$AB_BUILD"
+  test ! -e "$s/$AB_BUILD.sent" || exit 0
+  ab msg post escalations "$AB_BUILD blocker"
+  ab msg post merges "$AB_BUILD approval"
+  ab msg post "$(cat "$s/$AB_BUILD.channel")" "@sysadmin inspect $AB_BUILD"
+  touch "$s/$AB_BUILD.sent"
+  ;;
+sysadmin)
+  test "$(cat CLAUDE.md)" = "native admin"
+  echo "$PWD" >> "$s/admin.calls"
+  ;;
+esac
+"#,
+    )?;
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    ok(profile(root).args([
+        "msg",
+        "post",
+        "general",
+        "@coordinator route the two publication requests",
+    ]));
+    up.wait(|_| {
+        state.join("delegated").exists()
+            && state.join("shop.sent").exists()
+            && state.join("docs.sent").exists()
+            && state.join("admin.calls").exists()
+    });
+    for name in ["shop", "docs"] {
+        let owner = format!("{name}-lead");
+        let wakes = db.list_pending_wakes(Some(&owner))?;
+        let delegated = db
+            .read_messages(Some("general"), None, None, 20)?
+            .into_iter()
+            .find(|m| m.author == "coordinator")
+            .unwrap();
+        assert!(wakes.iter().any(|w| w.message_id == Some(delegated.id)));
+        for channel in ["escalations", "merges"] {
+            let messages = db.read_messages(Some(channel), None, None, 10)?;
+            assert_eq!(messages.len(), 2);
+            for msg in messages {
+                assert_eq!(
+                    wakes.iter().any(|w| w.message_id == Some(msg.id)),
+                    msg.body.starts_with(name),
+                    "{owner} {msg:?} {wakes:?}"
+                );
+            }
+        }
+        let channel = fs::read_to_string(state.join(format!("{name}.channel")))?;
+        let (page, _) = db.delivery_page("sysadmin", &channel, 0, 10)?;
+        assert!(
+            page.iter()
+                .any(|m| m.body == format!("@sysadmin inspect {name}"))
+        );
+    }
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM wakes JOIN messages ON wakes.message_id=messages.id WHERE target_instance_id='sysadmin' AND body LIKE '@sysadmin inspect %'"
+        ),
+        2
+    );
+    assert!(
+        fs::read_to_string(state.join("admin.calls"))?
+            .lines()
+            .all(|p| Path::new(p) == root.join("admin"))
+    );
+    fail(profile(root).args([
+        "spawn",
+        "sysadmin",
+        "--dir",
+        "./docs",
+        "--prompt",
+        "clone",
+        "--reply-to",
+        "general",
+    ]));
+    up.stop();
+    ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
+        "--repo", "api", "worktree", "create", "api", "--build", "shop",
+    ]));
+    let build = db.get_build_by_slug("shop")?.unwrap();
+    let wt = PathBuf::from(db.single_change(&build.id)?.worktree_path);
+    fixture_git(&wt, &["add", "marker"]);
+    fixture_git(&wt, &["commit", "-qm", "api"]);
+    ok(profile(root).args(["verify", "--build", "shop", "--change", "api"]));
+    for name in ["docs", "shop"] {
+        let actor = format!("{name}-lead");
+        let turn = db.start_turn_run(None, &actor, None, "claude", None, None)?;
+        // Profile Project Leads receive wakes but are not dispatched. Pin a simulated live turn.
+        use std::os::unix::fs::MetadataExt;
+        let meta = root.join(name).metadata()?;
+        let grants = serde_json::to_string(&ctx.current().roster.get(&actor).unwrap().allow)?;
+        db.conn().execute(
+            "INSERT INTO instance_home_pins(instance_id,home,requested,dev,ino,grants)
+             SELECT id,home,home,?2,?3,?4 FROM instances WHERE id=?1",
+            rusqlite::params![actor, meta.dev() as i64, meta.ino() as i64, grants],
+        )?;
+        db.conn().execute(
+            "INSERT INTO turn_bindings(turn_id,home,requested,dev,ino,initial,grants)
+             SELECT ?1,home,requested,dev,ino,0,grants FROM instance_home_pins WHERE instance_id=?2",
+            rusqlite::params![turn.id,actor],
+        )?;
+        let home = root.join(name);
+        let mut cmd = ab(&home);
+        ctx.identity.child(home, None).apply(&mut cmd);
+        cmd.env("AB_ACTOR", &actor)
+            .env("AB_ROLE", &actor)
+            .env("AB_TURN_ID", &turn.id)
+            .args(["merge", "approve", "shop", "--change", "api", "--local"]);
+        if name == "shop" {
+            ok(&mut cmd);
+        } else {
+            let out = cmd.output()?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("assigned Project Lead"),
+                "{err}"
+            );
+        }
+        db.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    }
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM tickets WHERE status='in_progress'"
+        ),
+        2
+    );
+    ok(&mut shop_command(root, "complete"));
+    assert_eq!(
+        count(root, "SELECT count(*) FROM tickets WHERE status='done'"),
         1
     );
     Ok(())

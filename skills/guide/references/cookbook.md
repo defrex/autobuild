@@ -239,7 +239,7 @@ ab msg post <slug> "@lead:<slug> <steering instruction>"   # older builds: build
 ab timer set --in 30m --note "<what to check>"
 ```
 
-- Steer a running build by posting to its build channel (`#<slug>`; older builds `#build-<slug>`) with an `@lead:<slug>` mention, or ask the Director in `#general`.
+- Steer a running build by posting to the channel returned by intake with an `@lead:<slug>` mention, or ask the Director in `#general`.
 - Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
 - A Lead waiting on something external sets a timer instead of polling.
 - Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
@@ -480,6 +480,7 @@ Expect one Board ID, the API checkout and a message containing `hello`. Use `ab 
 In a disposable checkout with a committed `main` branch, put this in `autobuild.toml` before running `ab init`. This fixture uses a no-op runner for routing checks. Choose a working runner and add the specialists you need before dispatching real work.
 
 ```toml-checkout
+verify.commands = ["git diff --check"]
 role_version = 1
 intake_responder = "intake"
 [roles.default]
@@ -590,6 +591,8 @@ With the supervisor running and ticket 25 present in both sources, `ab --profile
 
 ## Run two coders in one ticket channel
 
+For the complete local example see [Shared Shop](#shared-shop). Inside a managed Lead turn the profile is inherited. From a separate shell add `--profile profile.toml` after `ab`.
+
 With a Shop profile selected, enable an instantiable specialist named `coder` with `write_access = true` and set `runtime.max_concurrent_turns` to at least two. Once `ab worktree list --build shop` shows the API and web changes, run these commands. Substitute the actual Build slug if different.
 
 ```sh
@@ -613,7 +616,7 @@ Each verification runs the API repository's commands in its worktree. An assignm
 
 ## Landing named changes
 
-For a Shop Build with API and web changes, add `--profile PATH` after `ab` when using a profile. Then link the verified API PR and have the assigned Project Lead approve it under director policy.
+For a forge-backed variant of Shop with API and web changes, add `--profile PATH` after `ab` when using a profile. Then link the verified API PR and have the assigned Project Lead approve it under director policy.
 
 ```sh
 ab build update --build shop --change api --pr-number 42
@@ -624,3 +627,217 @@ ab merge approve shop --change api
 If the PR merged upstream while the watcher was offline, record it with `ab merge complete shop --change api`. Inspect `ab worktree list --build shop` and repair web independently. Leave the ticket open.
 
 After web lands and the Build Lead reports that both changes pass joint acceptance, the user or assigned Project Lead runs `ab build complete shop --summary Accepted`. A planning Build with no changes uses the same command after acceptance. If the work is abandoned instead, run `ab build abort shop --reason Superseded`. Review the listed landings and check outstanding PRs manually. Neither command reverses a landing. When effects remain pending, run `ab up` with the same profile to resume them.
+
+## One checkout
+
+In a Git checkout with a committed base, run `ab init` and configure a real verify command in the reported primary. Keep the existing layout on upgrade. Start `ab up` and use another shell for intake. With one eligible owner and a ready ticket, substitute the ticket ID and returned slug.
+
+```sh
+ab build start <id> --json
+ab worktree list --build <slug>
+ab verify --build <slug>
+ab merge approve <slug> --local
+```
+
+Pause after listing. The Lead coordinates in the prepared owned worktree. Verify after committing, then review and acceptance-test that HEAD before user or owner approval under local policy. Landing this sole automatic change finishes the ticket. See [Assign Project Leads](#assign-project-leads) for explicit selection.
+
+## Shared Shop
+
+Start with three main checkouts named `api`, `web` and `mobile` beside a team folder `shop`. Each main branch must contain its executable setup and check scripts below. Supply a v1 command adapter at `shop/shop-tickets` and sign in to Claude Code. Put the team's coder skill (including the default coding and verification instructions) in `shop/instructions/coder.md`. Keep policy such as API compatibility and landing order there or in the Lead skill. Save this portable roster and local landing policy as `shop/team.toml`.
+
+```toml-shop
+role_version = 1
+[roles.default]
+runner = "claude"
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+home = "."
+allow = ["builds", "merge"]
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+assignment_only = true
+instantiable = true
+allow = ["spawn"]
+[roles.planner]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "planner"
+[roles.plan-reviewer]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "plan-reviewer"
+[roles.coder]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "instructions/coder.md"
+write_access = true
+[roles.code-reviewer]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "code-reviewer"
+[roles.tester]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "tester"
+[roles.reconciler]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "reconciler"
+write_access = true
+
+[trackers.shop]
+source = "command"
+namespace = "shop"
+project_lead = "shop-lead"
+command = ["./shop-tickets"]
+[hooks.audit]
+command = "echo observed"
+[repos.api]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-api"
+verify.commands = ["./check-api"]
+[repos.web]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-web"
+verify.commands = ["./check-web"]
+[repos.mobile]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-mobile"
+verify.commands = ["./check-mobile"]
+```
+
+Save this private binding as `profile.toml` beside the four directories. The audit hook stays inactive because the import omits it. Inspect doctor origins before starting. For a transfer, finish active work, stop the old supervisor and add `--handoff-from STATE_DIR` to up for each stopped owner. This does not combine histories.
+
+```toml-shop-binding
+profile_version = 1
+state_dir = "state"
+[runtime]
+max_concurrent_turns = 2
+[checkouts]
+api = "api"
+web = "web"
+mobile = "mobile"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "api", web = "web", mobile = "mobile" }
+trackers = { shop = "shop" }
+roles = { shop-lead = "shop-lead", lead = "lead", planner = "planner", plan-reviewer = "plan-reviewer", coder = "coder", code-reviewer = "code-reviewer", tester = "tester", reconciler = "reconciler" }
+```
+
+```sh
+ab doctor --profile profile.toml --json
+ab --profile profile.toml up --no-tui
+```
+
+In a second shell, the user starts Shop ticket 25. Pause after start for investigation. Inspect all three clients of the contract from the Lead home in shop. Suppose mobile already handles the new field. Create only two changes, each targeting its own main. Use the returned channel_id for both jobs, including after an intake retry.
+
+```sh
+ab --profile profile.toml --source shop build start 25 --slug shop --project-lead shop-lead --json
+ab --profile profile.toml --repo api worktree create api --build shop
+ab --profile profile.toml --repo web worktree create web --build shop
+ab --profile profile.toml spawn coder --build shop --change api --prompt "Edit API"
+ab --profile profile.toml spawn coder --build shop --change web --prompt "Edit web"
+```
+
+Each runner discovers local instructions in its own worktree while both receive the source-relative coder skill. After both jobs commit, check receipts as in [Verify a named change](#verify-a-named-change).
+
+```sh
+ab --profile profile.toml verify --build shop --change api
+ab --profile profile.toml verify --build shop --change web
+ab --profile profile.toml --json worktree list --build shop
+```
+
+Review both revisions and exercise the new web client and unchanged mobile against API. Record the exact revisions and results. After joint acceptance the user or assigned owner approves API first. If web fails after API lands, restart the same profile, list again, leave API landed and repair web. Repeat web verification, review and affected joint checks against landed API before the second approval. After the Lead reports both landings and no outstanding work, complete once.
+
+```sh
+ab --profile profile.toml merge approve shop --change api --local
+ab --profile profile.toml --json worktree list --build shop
+ab --profile profile.toml merge approve shop --change web --local
+ab --profile profile.toml build complete shop --summary "API and web accepted with existing mobile"
+```
+
+For separate subtickets a coordination node may have no branch. Only a consumer of an existing API integration branch uses `--base BRANCH --target BRANCH` on API worktree creation. Its web sibling can still target main.
+
+## Private multi-team Board
+
+As an alternative on a fresh Board, reuse the Shop team above and replace the binding with this profile. Add a Docs checkout with `./check-docs`, a second adapter beside the profile and a plain admin folder. Both teams share one selection of the Build Lead and specialists. Run the same doctor and headless up checks.
+
+```toml-private
+profile_version = 1
+state_dir = "state"
+[runtime]
+max_concurrent_turns = 2
+[checkouts]
+api = "api"
+web = "web"
+mobile = "mobile"
+docs = "docs"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "api", web = "web", mobile = "mobile" }
+trackers = { shop = "shop" }
+roles = { shop-lead = "shop-lead", lead = "lead", planner = "planner", plan-reviewer = "plan-reviewer", coder = "coder", code-reviewer = "code-reviewer", tester = "tester", reconciler = "reconciler" }
+
+[inline]
+role_version = 1
+[inline.roles.coordinator]
+kind = "reactive"
+runner = "claude"
+home = "."
+prompt = "Route requests to the appropriate project owners. Ask the user to confirm intake."
+[inline.roles.docs-lead]
+kind = "project-lead"
+skill = "director"
+home = "docs"
+allow = ["builds", "merge"]
+[inline.roles.sysadmin]
+kind = "reactive"
+runner = "claude"
+home = "admin"
+prompt = "Inspect this machine and report to the requesting channel."
+[inline.trackers.docs]
+source = "command"
+namespace = "docs"
+project_lead = "docs-lead"
+command = ["./docs-tickets"]
+[inline.repos.docs]
+tracker = "docs"
+base_branch = "main"
+verify.commands = ["./check-docs"]
+```
+
+Ask the coordinator in general to delegate by mentioning `@shop-lead` and `@docs-lead` in shared messages. Inspect each owner’s inbox for ready notices. Profile Project Lead dispatch is unavailable, so the user can perform both intakes. With ticket 25 in each tracker, bare 25 is ambiguous. Keep each returned `ticket_ref` for links.
+
+```sh
+ab --profile profile.toml msg post general "@coordinator route the two publication requests"
+ab --profile profile.toml inbox --actor shop-lead --json
+ab --profile profile.toml inbox --actor docs-lead --json
+ab --profile profile.toml --source shop ticket show 25 --json
+ab --profile profile.toml --source docs ticket show 25 --json
+ab --profile profile.toml --source shop build start 25 --slug shop --project-lead shop-lead --json
+ab --profile profile.toml --source docs build start 25 --slug docs --project-lead docs-lead --json
+```
+
+Each Lead posts blockers in escalations and approval requests in merges under its supplied turn. Confirm delivery to the corresponding owner. A peer has no approval authority even with the same grants.
+
+## Singleton sysadmin
+
+Run these commands once for each returned channel ID.
+
+```sh
+ab --profile profile.toml msg post <channel> "@sysadmin check available space"
+ab --profile profile.toml status
+```
+
+Both requests reach one instance in admin, even if coalesced. Check its local instructions and reply to each caller. Spawning a clone is refused. For fresh assignments with their own directories use [Delegate work in plain folders](#delegate-work-in-plain-folders) on a separate profile.

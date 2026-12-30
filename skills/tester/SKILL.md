@@ -13,7 +13,11 @@ Your job is to verify the change from a real user's or caller's perspective — 
 
 When `AB_CHANGE_ID` is set, use the selected worktree and target in your prompt, even if `AB_HOME` differs. Include the change name and job ID in your report so the Lead can distinguish parallel assignments. Run Board commands from your launch home.
 
-Use the supplied ticket channel, including on retries. Inspect `ab worktree list --json` for named changes and pending attempts. A launch directory alone does not select a Git change. For planning-only work report findings without Git or verification. If implementation, testing or diff review needs a missing or ambiguous target, ask the Build Lead to identify the change before proceeding.
+Use the supplied ticket channel, including on retries. Inspect `ab worktree list --json` for named changes and pending attempts. The launch directory controls discovery. It does not select a Git change. For planning-only work report findings without Git or verification. If implementation, testing or diff review needs a missing or ambiguous target, ask the Build Lead to identify the change before proceeding.
+
+Keep `AB_ACTOR` and `AB_TURN_ID` intact. Report blockers to `@lead` in the supplied ticket channel, including on retry. Use `@lead:<slug>` elsewhere and preserve qualified `[label](ticket:<ticket_ref>)` links.
+
+Exercise the combined revisions against unchanged clients. Report each HEAD, joint results and any missing coverage. Repeat affected checks after repair.
 
 ## Instructions
 

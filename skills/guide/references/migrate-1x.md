@@ -273,3 +273,9 @@ ab ticket create "<title>" --body "<observation>" --status triage
 ab build update --build <slug> --blocked "<reason>"
 ab up
 ```
+
+## Optional Director migration within 2.0
+
+After conversion, treat [roster migration](cookbook.md#migrate-an-existing-director) as a separate choice from upgrading skill text. Run `ab skills upgrade --migrate-roles --plan --json` after starting and stopping the updated supervisor with the old primary. Check equivalence and blockers. If choosing an address, pass the same `--project-lead NAME` on plan and apply. Primary collisions or existing mentions can retain `director`. Resolve private ambiguity locally. A renamed Director keeps a unique compatibility alias. Profile imports require explicit collision-free mappings.
+
+Review, verify and land a shared config change or revert it through review. Keep the personal backup private and use `ab skills upgrade --rollback-roles` for personal recovery. Restart from the owning checkout after applying or reverting and check the old DM and outstanding Builds. Neither operation upgrades your skill tree.

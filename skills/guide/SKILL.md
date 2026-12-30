@@ -6,7 +6,14 @@ description: Reference guide for Autobuild 2.0 as installed in this repository. 
 
 # Autobuild Guide (`ab-guide`)
 
-For an existing checkout, follow [Migrate an existing Director](references/cookbook.md#migrate-an-existing-director). Ask for explicit selection before changing role configuration.
+## Choose a setup
+
+- Keep [one checkout](references/cookbook.md#one-checkout) for ordinary single-repository work. Default intake prepares one worktree.
+- Share portable roles and repository checks with [Shared Shop](references/cookbook.md#shared-shop). Bind checkout paths on each machine.
+- Combine sources and private roles with a [private multi-team Board](references/cookbook.md#private-multi-team-board). Select each shared definition once.
+- Contact a [singleton sysadmin](references/cookbook.md#singleton-sysadmin) for work in its fixed home. For a new instance in a caller-selected directory [delegate work in plain folders](references/cookbook.md#delegate-work-in-plain-folders).
+
+For an optional 2.0 roster conversion, follow [Migrate an existing Director](references/cookbook.md#migrate-an-existing-director). Ask for explicit selection before changing role configuration.
 
 Reference material for an agent helping someone configure, operate, customize, or migrate Autobuild 2.0 in this repository.
 This skill describes the system.

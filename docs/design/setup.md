@@ -2,6 +2,8 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+See the tested [single checkout](../../skills/guide/references/cookbook.md#one-checkout), [shared Shop](../../skills/guide/references/cookbook.md#shared-shop), [private multi-team](../../skills/guide/references/cookbook.md#private-multi-team-board), [singleton](../../skills/guide/references/cookbook.md#singleton-sysadmin) and [plain folder](../../skills/guide/references/cookbook.md#delegate-work-in-plain-folders) recipes. Keep bindings, grants and executable checks in configuration. Use role instructions for investigation, approval order and joint acceptance criteria. Launch-directory discovery is independent of the source-relative skill and the selected Git change.
+
 ## Explicit roles and configuration sources
 
 A user profile can run a Board entirely outside a repository. With no profile selected, keep the existing single-checkout discovery, personal default and shared promotion below. Never silently combine existing Boards. An explicit import references configuration, leaving the source Board and team files untouched. Require a deliberate handoff before managing an already supervised checkout from another Board. Keep one active supervisor per Board and exclusive management of a checkout across Boards.

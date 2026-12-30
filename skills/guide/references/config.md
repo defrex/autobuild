@@ -216,7 +216,7 @@ enabled = true
 | Event | Fires when |
 |---|---|
 | `message.general`, `message.intake`, `message.merges`, `message.escalations` | A message is posted in that channel. |
-| `message.build` | A message is posted in a build's channel (`#<slug>`, or `#build-<slug>` for older builds; `build` and `ticket` are set). |
+| `message.build` | A message is posted in the recorded ticket channel (`build` and `ticket` are set). |
 | `message.other` | A message is posted in any other channel. |
 | `briefing.needs_input` | The Briefing is set and a line starts with `NEEDS YOUR INPUT` or `NEEDS INPUT` (case-insensitive). |
 | `briefing.updated` | The Briefing is set to anything else. |
@@ -568,10 +568,12 @@ Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional
 
 ## Activating a profile
 
-Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected reactive agents, chats, timers, channels and hooks participate. Set `project_lead` on a tracker to route ready notices. Use a stable `namespace` for command trackers, Linear workspaces and GitHub without an explicit repo. Project Lead dispatch, schedules and forge adapters remain unavailable. Set a default role's `home` relative to its source. Set `assignment_only = true` to omit the default and `instantiable = true` to permit creation. A managed creator also needs `allow = ["spawn"]`. Restore a missing or replaced directory at its original path to release the hold.
+Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected reactive agents, chats, timers, channels and hooks participate. Set `project_lead` on a tracker to route ready notices. Use a stable `namespace` for command trackers, Linear workspaces and GitHub without an explicit repo. The supervisor watches tickets and repository forges. Project Lead dispatch and schedules remain unavailable. Set a default role's `home` relative to its source. Set `assignment_only = true` to omit the default and `instantiable = true` to permit creation. A managed creator also needs `allow = ["spawn"]`. Restore a missing or replaced directory at its original path to release the hold.
 
 The optional top-level `[runtime]` table accepts `max_concurrent_turns` (positive, default 4) and `turn_timeout_seconds` (1–2592000, default 1800). These limits reload for future launches. The concurrency limit counts standalone helpers including follow-ups. Defaults and chats have independent admission. See [plain folders](cookbook.md#delegate-work-in-plain-folders).
 
 ## Landing named changes
 
 Check the selected checkout’s forge provider and merge_policy for each named change. Under human policy, request a human merge and wait for confirmation. The assigned Project Lead can record a confirmed landing with `ab merge complete <slug> --change <name>`.
+
+In [Shared Shop](cookbook.md#shared-shop) the team owns repository names, setup and verify commands, tracker routing, role kinds, homes and grants. The profile owns machine paths, Board state, runtime limits and import maps. A role's `allow` grants operations such as `builds` or `merge` independently of its skill. Keep review criteria, escalation judgment and joint acceptance instructions in the skill or prompt. A relative skill path such as `instructions/coder.md` starts at the team file's directory. Setup and verification run in the selected worktree. Runner-native files such as AGENTS.md are discovered from the launch directory. A prompt may mention only roles selected from its own source. Use live messages for cross-team delegation.

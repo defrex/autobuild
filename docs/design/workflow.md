@@ -2,6 +2,8 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+See the tested [single checkout](../../skills/guide/references/cookbook.md#one-checkout), [shared Shop](../../skills/guide/references/cookbook.md#shared-shop), [private multi-team](../../skills/guide/references/cookbook.md#private-multi-team-board), [singleton](../../skills/guide/references/cookbook.md#singleton-sysadmin) and [plain folder](../../skills/guide/references/cookbook.md#delegate-work-in-plain-folders) recipes. Before requesting ordered approvals the Lead records each repository, target, reviewed HEAD, current clean passing receipt and joint results against the exact peer revisions. After partial landing, retain settled changes, repair outstanding work and repeat affected verification, review and joint checks. Report landed SHAs and remaining work before the single terminal decision.
+
 ### Build completion and abort
 
 After joint acceptance, the Build Lead reports each landing, verification evidence and any remaining work. The user or assigned Project Lead with current and pinned `builds` authority runs `ab build complete SLUG --summary TEXT` for planned Builds, including zero or one change, and for automatic Builds extended to multiple changes. A nonblank summary records the outcome. Successful closure sets status and stage to `merged`. A retry keeps the original summary. Generic updates cannot close or reopen a Build.

@@ -700,3 +700,39 @@ fn migrated_director_starts_planning_build_as_stored_owner() {
         false,
     );
 }
+
+#[test]
+fn role_migration_leaves_vendored_policy_and_pristine_files_alone() {
+    for personal in [false, true] {
+        let tmp = fixture(personal);
+        let root = tmp.path();
+        let worktree = root.join(".autobuild/review");
+        let (cwd, skills) = if personal {
+            (root, root.join(".autobuild/skills"))
+        } else {
+            git(
+                root,
+                &[
+                    "worktree",
+                    "add",
+                    "-qb",
+                    "review",
+                    worktree.to_str().unwrap(),
+                ],
+            );
+            (worktree.as_path(), worktree.join(".agents/skills"))
+        };
+        let live = skills.join("ab-director/SKILL.md");
+        let pristine = skills.join(".ab-pristine/ab-director/SKILL.md");
+        for path in [&live, &pristine] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&live, "Local policy").unwrap();
+        fs::write(&pristine, "Older default").unwrap();
+        for cmd in ["skills upgrade --migrate-roles --plan --json", APPLY] {
+            run(root, cwd, cmd, true);
+            assert_eq!(fs::read_to_string(&live).unwrap(), "Local policy");
+            assert_eq!(fs::read_to_string(&pristine).unwrap(), "Older default");
+        }
+    }
+}
