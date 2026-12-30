@@ -815,3 +815,17 @@ fn inspection_tracks_instance_across_refresh_and_defers_restarts() {
     keys(&mut app, "Esc,i,A,I");
     assert!(!app.modal_open());
 }
+
+#[test]
+fn picker_page_down_does_not_scroll_agent_details() {
+    let mut app = app();
+    app.dashboard_focus = DashboardFocus::Agents;
+    app.inspection.agents = vec![serde_json::json!({"instance_id":"fixed","address":"helper:one"})];
+    app.inspection
+        .conversations
+        .insert("fixed".into(), "history\n".repeat(40));
+    keys(&mut app, "A,PageDown,Enter");
+    assert!(render(&app, 80, 24).1.contains("@helper:one"));
+    keys(&mut app, "PageDown");
+    assert!(!render(&app, 80, 24).1.contains("@helper:one"));
+}

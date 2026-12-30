@@ -113,7 +113,10 @@ impl App {
                     o.scroll = 0
                 }
                 Esc => self.overlay = None,
-                Enter if o.page == Page::Picker => o.page = Page::Agent,
+                Enter if o.page == Page::Picker => {
+                    o.page = Page::Agent;
+                    o.scroll = 0;
+                }
                 Up | Down if o.page == Page::Picker => {
                     let i = if k.code == Up {
                         index.saturating_sub(1)
@@ -131,6 +134,7 @@ impl App {
                     o.id = field(&items[i % items.len()], key).into();
                     o.scroll = 0;
                 }
+                _ if o.page == Page::Picker => {}
                 Up | PageUp => o.scroll = o.scroll.saturating_sub(if k.code == Up { 1 } else { 8 }),
                 Down | PageDown => {
                     o.scroll = o.scroll.saturating_add(if k.code == Down { 1 } else { 8 })

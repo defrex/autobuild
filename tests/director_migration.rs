@@ -213,6 +213,24 @@ fn shared_landing_and_revert_defer_during_live_turns() {
         );
         let mut app = autobuild::tui::app::App::new(None);
         app.apply_snapshot(snap);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
+        terminal
+            .draw(|frame| {
+                autobuild::tui::ui::render(frame, &app);
+            })
+            .unwrap();
+        let dashboard: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            dashboard.contains(&format!("● @{before}")),
+            "missing live chat for @{before}"
+        );
         assert!(
             app.dm_candidates()
                 .iter()

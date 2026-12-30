@@ -2971,7 +2971,8 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
         }
         row_items.push((lines.len(), item));
         let peer = ch.peer.as_deref().unwrap_or_default();
-        let running = app.active_turn_runs.iter().any(|t| t.actor == peer);
+        let peer_id = app.inspection.peer_id(peer);
+        let running = app.active_turn_runs.iter().any(|t| t.actor == peer_id);
         // A `×` archive button on the hovered or selected chat row (ADR 027 §5).
         let show_close = is_hovered || is_selected;
         let close_w = if show_close { 2 } else { 0 };
@@ -3005,7 +3006,7 @@ fn render_channels_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut 
             Style::default().fg(Color::Gray)
         };
         let (dot, dot_color) = if running {
-            ("● ", GanttPhase::from_actor(peer).color())
+            ("● ", GanttPhase::from_actor(peer_id).color())
         } else {
             ("○ ", Color::DarkGray)
         };
