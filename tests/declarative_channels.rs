@@ -1,6 +1,8 @@
 //! Product: declarative channel lifecycle without a running supervisor.
+mod support;
+
 use autobuild::{board::Board, config::Config, service::Service};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
 
 #[test]
 fn service_archives_reads_and_reenables_local_channels() {
@@ -129,11 +131,10 @@ fn cli_lists_channels_and_doctor_rejects_invalid_channels() {
         .status()
         .unwrap();
     let run = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ab"));
-        for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("AB_")) {
-            cmd.env_remove(key);
-        }
-        cmd.current_dir(dir.path()).args(args).output().unwrap()
+        support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), dir.path())
+            .args(args)
+            .output()
+            .unwrap()
     };
     fs::write(
         dir.path().join("autobuild.toml"),

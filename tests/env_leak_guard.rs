@@ -539,6 +539,47 @@ fn legitimate_turn_cwds_write_to_live_board() {
 }
 
 #[test]
+fn ab_command_isolates_scratch_repo_from_managed_parent() {
+    let live = LiveFixture::new();
+    let baseline = support::snapshot_tree(&live.root);
+    let scratch = TempDir::new().unwrap();
+    let root = fs::canonicalize(scratch.path()).unwrap();
+    init_git_repo(&root);
+
+    let mut parent: std::collections::HashMap<OsString, OsString> = std::env::vars_os().collect();
+    parent.extend(support::turn_env(&live.root, "x"));
+    parent.insert("AB_BOARD_ID".into(), "fixture-board".into());
+    parent.insert("AB_BOARD_STATE".into(), live.root.join(".autobuild").into());
+    parent.insert("AB_HOME".into(), live.root.clone().into());
+    parent.insert("AB_REPO".into(), "default".into());
+    parent.insert("XDG_STATE_HOME".into(), live.root.join("state").into());
+    parent.insert("CLAUDECODE".into(), "1".into());
+
+    let mut cmd = support::ab_command_from_env(&ab_bin(), &root, parent);
+    assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
+    let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+    assert_eq!(env[OsStr::new("AB_REPO_ROOT")], Some(root.as_os_str()));
+    assert_eq!(
+        env[OsStr::new("XDG_STATE_HOME")],
+        Some(support::test_state_home(&root).as_os_str())
+    );
+    assert_eq!(env[OsStr::new("AB_NO_UPDATE_CHECK")], Some(OsStr::new("1")));
+    assert!(!env.contains_key(OsStr::new("CLAUDECODE")));
+    for key in env.keys() {
+        if key.as_encoded_bytes().starts_with(b"AB_") {
+            assert!(
+                *key == "AB_REPO_ROOT" || *key == "AB_NO_UPDATE_CHECK",
+                "{key:?} leaked"
+            );
+        }
+    }
+
+    cmd.args(["init", "--shared"]);
+    assert_success(&run(cmd, "scratch init"), "scratch init");
+    support::assert_tree_unchanged(&live.root, &baseline, "live after sanitized init");
+}
+
+#[test]
 fn sanitizer_strips_external_agent_harness_detectors() {
     // Every detector key set on the parent side must be removed, so a test suite run from inside
     // an agent harness (e.g. `CLAUDECODE=1`) still posts as `user` by default (ADR 018).
