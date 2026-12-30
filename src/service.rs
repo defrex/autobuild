@@ -5498,7 +5498,7 @@ impl Service {
                 false,
             );
         }
-        board.bound_parent(&change)?;
+        change.check_destination(board.conn(), true)?;
         let shas = if force {
             crate::finalize::FinalizeShas {
                 merged_sha: None,

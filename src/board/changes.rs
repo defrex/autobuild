@@ -778,6 +778,28 @@ impl Change {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// External completion records history even after a parent settles. Never
+    /// redirect a landing to a new occupant of the same branch.
+    pub(crate) fn check_destination(&self, db: &Connection, observed: bool) -> Result<()> {
+        let live = active_parent(db, &self.build_id, &self.repository_id, &self.target_branch)?;
+        if live == self.integration_change_id {
+            return Ok(());
+        }
+        if observed
+            && live.is_none()
+            && let Some(id) = &self.integration_change_id
+        {
+            let historical=db.prepare(
+                "SELECT 1 FROM changes c JOIN builds b ON b.id=c.build_id
+                 WHERE c.id=? AND c.repository_id=? AND c.branch=? AND c.build_id<>?
+                   AND (c.landing_state IN ('merged','aborted') OR b.status IN ('merged','aborted'))")?
+                .exists(params![id,self.repository_id,self.target_branch,self.build_id])?;
+            if historical {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("integration destination changed")
+    }
     pub(crate) fn current(&self, db: &Connection) -> Result<Change> {
         let c = by_id(db, &self.id)?;
         ensure!(

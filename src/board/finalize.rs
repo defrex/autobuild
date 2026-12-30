@@ -527,16 +527,13 @@ impl Board {
         }
         if let Some(c) = selected {
             c.current(&tx)?;
-            let live = super::changes::active_parent(
+            change.check_destination(
                 &tx,
-                &change.build_id,
-                &change.repository_id,
-                &change.target_branch,
+                matches!(
+                    commit.source,
+                    FinalizeSource::MergeComplete | FinalizeSource::ForgeEvent
+                ),
             )?;
-            anyhow::ensure!(
-                live == change.integration_change_id,
-                "integration destination changed"
-            );
         }
         let terminal = build.completion_mode == "automatic" && build.change_count == 1;
         match build.status.as_str() {
