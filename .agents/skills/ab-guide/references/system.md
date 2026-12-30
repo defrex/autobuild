@@ -2,12 +2,22 @@
 
 # Autobuild 2.0 System Reference
 
+Mission Control shows one delivery per ticket across repositories. Run `ab --profile PATH ui` separately from the supervisor. From navigation use `I` to inspect delivery, left and right to switch tickets, or `A` and Enter to inspect an agent and its history. Esc goes back. Start new profile chats with `dm new RUNNER --dir PATH`.
+
+## Checkout role migration
+
+The migrated Project Lead is still the original Director instance. Both addresses share one DM, inbox, session and override scope. Pending work stays with that instance. Restart after draining live turns to activate or reverse the change.
+
 Autobuild takes groomed tickets through planning, implementation, review, verification, acceptance testing and merge.
 Agents in fixed roles coordinate over a durable local message board.
 Narrow deterministic guardrails (leases, budgets, Verify Receipts, merge gates) bound what they can do.
 Everything else is judgment written down in skills.
 
 ## Roles and Authority
+
+A new checkout uses `project-lead` for intake and Build ownership. The address `director` in legacy examples applies to unversioned checkouts or a migrated alias. On explicit rosters use each Build’s assigned Project Lead and check its grants. A profile resolves the skill from the declaring source and runs each instance in its own launch directory.
+
+These handles describe unversioned checkouts. In an [explicit roster](config.md#explicit-roster), a Build records its Project Lead separately from its Build Lead. A peer or intake agent cannot acquire budget or merge authority by mentioning the owner or setting a Build slug.
 
 | Role | Handle | Scope and duty |
 |---|---|---|
@@ -24,7 +34,7 @@ Everything else is judgment written down in skills.
 | Custom role | `<name>` (reactive) / `<name>:<slug>` (specialist) | Declared under `[roles.<name>]` (`config.md`). Reactive roles answer their responder channels, `@<name>` mentions and their own timers; specialists are spawned by a Lead. |
 
 - The Director and the Lead are coordinators; the other six are specialists that a Lead queues with `ab spawn <role>`.
-- Reactive custom roles run like small coordinators: one turn at a time per role, in the main checkout, never waiting for a specialist slot. A `max_turns_per_hour` circuit breaker pauses a runaway role until `ab role resume <name>`; a held orphaned turn reconciles with `ab build reconcile --role <name> --assume-dead --reason "..."`.
+- Reactive custom roles run like small coordinators: one turn at a time per instance, in its assigned home, never waiting for a specialist slot. A `max_turns_per_hour` circuit breaker pauses a runaway role until `ab role resume <name>`; a held orphaned turn reconciles with `ab build reconcile --role <name> --assume-dead --reason "..."`.
 - Only the Director (or the user) can approve a merge, grant budget, abort a build or set runner overrides.
 - A Lead never merges on its own: it posts a merge request to `#merges`.
 - A specialist never certifies its own work: review and acceptance testing are separate turns.
@@ -32,6 +42,8 @@ Everything else is judgment written down in skills.
 - Every agent prompt names the layout and the absolute primary config, local overrides, skills and guide paths under `## Autobuild Setup`.
 
 ## Board and Channels
+
+Address an existing assignment with `@role:qualifier`. The bare role selects its default. `@lead` in a Build channel selects its recorded lead. Unknown or retired assignments cannot be contacted. Finished Build Lead mentions in historical discussion wake nobody on that Build. Archived chats retain their history. A DM wakes only its peer on a user post.
 
 The Board is a SQLite database at `.autobuild/board.db`.
 It holds channels, messages, tickets, builds, leases, receipts, wakes, timers and turn transcripts, plus Board settings such as the user's display timezone (`ab timezone`).
@@ -44,7 +56,7 @@ The exceptions are the files you own in it: `.autobuild/local.toml` and, in a pe
 | `#intake` | Ticket notices (a ticket became `ready`) and system notices such as skill upgrades. |
 | `#merges` | Merge requests from Leads and the Director's landing decisions. |
 | `#escalations` | Problems a Lead cannot resolve inside its build. |
-| `#<slug>` | One channel per build, named by its slug: plans, reports, reviews and status. Builds started before this naming keep `#build-<slug>`; `ab build show <slug>` prints the channel. |
+| `#<slug>` | One channel per ticket for plans, reports, reviews and status. Use the returned `channel_id` as retries keep that channel across slugs. Builds started before this naming keep `#build-<slug>`; `ab build show <slug>` prints the channel. |
 | `#<name>` | A declarative custom channel (`[channels.<name>]`), answered by its `responder` (`director` or a reactive custom role) when one is set. |
 
 - A **wake** is a durable trigger that starts an agent turn: an `@mention`, a message in a watched channel, a specialist completion, a ticket event, a timer or a health check.
@@ -85,17 +97,27 @@ ab msg post general "@director Thanks, I'll wait for build 42."
 ab wait --ack --timeout 0
 ```
 
+## Builds and Git changes
+
+A Build coordinates work through its Lead and channel. It can hold zero or more named Git changes. Each change owns its repository, worktree, branches, verification history, PR and landing state. A receipt for the same commit in another change cannot authorize a merge.
+
 ## Build Lifecycle
 
+For an automatic single-change checkout Build, follow this sequence.
+
 1. The Director runs `ab build start <ticket>`.
-   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens the build channel `#<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
+   Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens or reuses the ticket channel, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
-   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.
+   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the Build, change, repository, commit and tree. Keep the Board’s private `evidence.key` with its database when backing up. Missing keys or invalid signatures prevent trust in the evidence.
 4. The Lead spawns `code-reviewer`, then `tester`, routing findings back to `coder` as needed.
 5. The Lead posts a merge request in `#merges` with the `HEAD` SHA, the Verify Receipt and the review and acceptance results.
 6. The Director lands it with `ab merge approve <slug>`, which refuses unless the receipt is clean and matches `HEAD`.
    With a forge, the PR merges through the forge; under `merge_policy = "human"` a human merges it and Autobuild finalizes.
+
+Use [named worktrees](cli.md#named-worktrees) to add repositories after intake. Each change keeps separate evidence under the same ticket channel. Inspect pending attempts before launching a writer or requesting landing. Registration leaves cleanup with the external owner unless ownership transfers at registration.
+
+For planning or independent child tickets use `ab build start <id> --plan-first`. This creates one claim, channel and Lead without a branch. A profile always plans first. The Lead launches in the assigned Project Lead’s home or the existing directory given by `--lead-dir`. Children inherit ownership and select targets independently. Explicit completion persists as changes are added. Retry interrupted starts with the same arguments. If setup or cleanup is uncertain, inspect the reported resources before continuing. A new attempt reuses the ticket channel and summary.
 
 `ab verify` exports these variables to every verify command:
 
@@ -114,7 +136,7 @@ ab wait --ack --timeout 0
 
 ## Integration Branches
 
-An integration branch is a parent build whose branch other builds target.
+A node may coordinate without Git. Choose an integration branch only for consumers in the same repository. Other siblings may target base. The following checkout example assumes all children consume the same branch.
 Use one when several tickets must integrate and verify together before they touch the base branch.
 
 1. File the parent as `ab ticket create "<title>" --kind node` and each child with `--parent <node-id>`.
@@ -152,8 +174,9 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 | `command` | Your own forge adapter executable (`[forge].command`). |
 
 - `merge_policy = "director"` (default) lets the Director merge PRs through the forge with `ab merge approve`.
-- `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild finalizes the build when the PR merges.
-- `ab merge complete <slug>` finalizes a build whose PR merged while `ab up` was offline.
+- `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild records the change landing when the PR merges.
+- `ab merge complete <slug> --change <name>` records an upstream landing. Only automatic single-change Builds finish on landing.
+- After joint acceptance the user or assigned Project Lead with the builds grant runs `ab build complete <slug> --summary "<outcome>"` for planned or multi-change Builds. Abort preserves landed evidence. Both commands resume pending effects under `ab up`.
 
 ## Skills and Upgrades
 
@@ -170,7 +193,7 @@ An aborted child is simply excluded from the total, which is what makes soft opt
   Clean outcomes are applied; conflicts are reported with their inputs for the `reconciler` to resolve.
 - `ab skills upgrade --check` validates the result (no conflict markers, intact frontmatter `name`, baseline equal to the shipped defaults).
 - `ab skills upgrade --ticket-body` prints the full upgrade procedure as a ticket body (shared setups only).
-- When a new `ab` ships different defaults, `ab up` posts an `Autobuild skill upgrade available` notice to `#intake` and the Director runs the upgrade as an ordinary build.
+- Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file.
 - `ab-guide` is distributed, baselined, upgraded and linked like a role skill, but it is not a role; so is `ab-tickets`, the ticket-authoring skill.
 - Never edit the skills directory's `.ab-pristine/` by hand.
 
@@ -193,9 +216,9 @@ Rerun `ab skills install --user` after upgrading `ab` to refresh the user-level 
 ### Personal setup: upgrade locally
 
 Personal skills in `.autobuild/skills/` are Git-ignored, so they cannot ship through a build.
-Autobuild makes no automatic edit and files no ticket, build, commit or PR for them.
+Startup applies clean changes locally and preserves unresolved files and conflict evidence. Personal skills never require a ticket, build, commit or PR.
 
-- When a new `ab` ships different defaults, `ab up` posts `Local skill upgrade available` to `#general` (once per release's defaults) and wakes no one.
+- Check the quiet `#general` notice for auto-merged skills or files needing attention. Startup also refreshes unmodified user-level skills already installed.
 - Run `ab skills upgrade` from the main checkout or any build worktree: it always targets the main checkout's `.autobuild/skills/`.
   Resolve each `conflicted` file from its `conflict` view (text only inside the hunks, or after an intact `## Repository Customizations` heading), then rerun it.
 - Run `ab skills upgrade --check` until it passes.
@@ -278,28 +301,23 @@ Promotion never overwrites a team's shared files.
 
 - Mission Control checks GitHub Releases in the background (`[updates]` in `config.md`) and shows at most one top-bar badge beside the title:
   - `↑ <version>`: a newer release on your track; click it (or press `u`) for the release notes and **Upgrade**.
-  - `↑ Upgrading <version>`: an upgrade ticket or build is open; click it to jump there.
-  - `↻ Restart <version>`: the installed `ab` is newer than the one `ab up` runs; click it to restart now.
-- **Upgrade** files a bare `ready` ticket, `Upgrade Autobuild to <version>`, and the Director starts its build like any other.
-- The build is fast-tracked (no `planner`, `plan-reviewer` or `tester` unless the upgrade breaks something).
-  `coder` detects how `ab` is installed (pinned in `package.json`, global npm or bun, Homebrew, standalone, ...), upgrades it the same way, and runs the new binary's `ab skills upgrade`.
-- Conflicts go to a visible `reconciler`; no hidden agent runs anywhere.
-- The build verifies with the newly installed binary, because `ab verify` checks upgraded skills against the defaults embedded in the binary that runs it.
-- A global upgrade with no skill changes needs no PR: the Director closes the ticket and ends the build.
-- After landing a repo-pinned upgrade, the Director runs the package-manager install in the main checkout if its `node_modules` is stale.
+  - `↑ Upgrading <version>` reopens progress or jumps to the active upgrade ticket or build. `↑ PR #<n>` shows the ticketless PR URL.
+  - `↻ Restart <version>` takes priority. Click it to restart now.
+- **Upgrade** runs the same deterministic engine as `ab upgrade` for the selected release. Global npm, bun, pnpm, Homebrew and standalone installs upgrade in place. Mission Control requests an idle restart when supervised and quiet with no unsent input. Unsupported installs show the path, reason and manual command.
+- A repo pin bundles shared Tier 0/1 changes in a worktree. A clean local checkout fast-forwards and syncs dependencies before restart. A dirty checkout gets branch instructions. A forge gets a ticketless PR tracked by `ab up`, with human merge policies surfaced in the Briefing. A merged pin needs a synced install before restart.
+- Startup handles shared skills-only drift the same way. Only Tier 2 or mechanical escalation calls for a fast-track build. Mission Control files `Upgrade Autobuild to <version>` for that fallback. The Lead reuses any existing branch and PR, gets conflicts reconciled and requires review and verification with the new binary.
 - `ab up` probes the installed binary every 30 s and right after builds land; when it is newer, `ab status`, the health check and the Director's prompt report that a restart is ready.
 - The Director then runs `ab restart` in a quiet window.
   The default `when_idle` mode stops new launches, waits for running turns and any unsent composer draft (the badge reads `↻ Restart pending`), then restarts.
 - `ab restart --now` and the `↻ Restart` badge use the normal graceful shutdown; interrupted turns resume after the restart.
 - Restarts happen in place: a native binary re-execs itself (same PID and terminal), and under the npm launcher `ab up` exits with code 75 so the launcher re-resolves the package and respawns it.
   Three rapid restarts in a row stop with a diagnostic instead of looping.
-- Upgrading `ab` by hand still works: the next `ab up` notices the skill drift and posts `Autobuild skill upgrade available` (see Skills and Upgrades).
-- In a personal setup the upgrade build upgrades only `ab` and never merges skills; after the restart, `ab up` posts the local notice (see "Personal setup: upgrade locally").
+- After manual upgrades, restart `ab up` for skill classification. Personal skills stay local even on Tier 2.
 
 ## Runners
 
 - Each role runs through a local CLI runner: `claude`, `codex`, `agy`, or a shell or executable form (`sh:<cmd>`, `cmd:<path>` and their `+resume` variants) that wraps any other agent CLI (see `custom-runners.md`).
-- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; `[director]` configures the Director separately.
+- `[roles.<role>]` and `[roles.default]` choose a runner, model and extra args; only unversioned checkouts configure a separate `[director]` in the primary.
 - The Director can swap a runner temporarily with `ab runner override <scope> --runner <runner> --ttl <duration>`; `[director.fallback]` is a deterministic fallback for reactive Director turns.
 - Repo-wide overrides always expire (`--ttl` is required); permanent changes go in `autobuild.toml` or `.autobuild/local.toml`. Reactive Director prompts list active overrides and any fallback hold under `## Active Runner Overrides`.
 - Per-build (`ab runner override --build <slug> ...`, Director / User) and per-spawn (`ab spawn <role> --runner/--model/--arg`, a Lead on its own build) overrides route one build or one job; they are partial, so `--model` alone keeps the resolved runner and args.
@@ -332,3 +350,19 @@ Inside an agent turn, every inherited `AB_*` variable describes the real reposit
 - The scratch directory must be outside any other repository (or `git init`ed, as above), or Git discovers the outer repository and `ab` refuses.
 - A personal `ab init` needs Git; in a non-Git scratch directory use `ab init --shared`.
 - Stop any `ab up` you start there by the PID you recorded, never by a name pattern.
+
+## Profiles and existing Boards
+
+Use the [offline profile preview](cookbook.md#preview-shop-and-private-docs-together) to combine settings before planning a handoff. A checkout import preserves local restrictions and active runner overrides within that setup. A repo selection alone enables no automation. The preview keeps Boards separate and leaves live supervision, dispatch and ownership unchanged.
+
+## Board ownership
+
+One supervisor owns each Board and selected Git common directory. A linked worktree shares its checkout claim. Recover a crashed owner using the same setup. For deliberate transfer, resolve active work and holds, stop the owner and follow the [handoff recipe](cookbook.md#run-a-board-outside-git). Each Board retains its messages. Never remove locks or owner records to force takeover.
+
+## Landing named changes
+
+Only an automatic singleton completes on landing. The assigned Project Lead sequences named changes. Each successful landing survives a failure in another checkout. Leave the ticket open and use neutral PR references. Integration guards follow actual repository and target, independent of ticket ancestry.
+
+In a [private multi-team Board](cookbook.md#private-multi-team-board) the tracker's ready recipient and the assigned Project Lead can differ. Independent intake selects an owner, with same-source children inheriting by default. Managed Lead posts in escalations and merges route to the recorded owner. Keep the returned ticket channel on retry and address the new `@lead:<slug>` outside it. Calling `@role` or an existing `@role:qualifier` preserves the recipient's launch home and grants no right to create instances. That home controls local instruction discovery, while change selection controls Git operations. Agent access is not sandboxed by the home.
+
+[Shared Shop](cookbook.md#shared-shop) shows joint acceptance and recovery. Each landing settles independently. Only an automatic single-change Build closes on landing. Planned work at any size and automatic work extended to multiple changes require one explicit completion after settlement. Aborting leaves landed work intact.

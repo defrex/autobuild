@@ -67,7 +67,7 @@ Never copy them into a 2.0 repository.
 | `[roles.plan-review]`, `[roles.code-review]` | `[roles.plan-reviewer]`, `[roles.code-reviewer]` | |
 | `[roles.plan]`, `[roles.implement]`, `[roles.reconcile]` | `[roles.planner]`, `[roles.coder]`, `[roles.reconciler]` | |
 | `[roles.finalize]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
-| `[roles.propose]`, `[roles.harvest]`, `[roles.harvest-review]`, `[roles.judge]`, `[roles.slug]`, `[roles.upgrade]` | Dropped | See "Out-of-Scope Observations" in `cookbook.md`; build slugs come from `ab build start --slug`; `ab skills upgrade` runs as a normal build. |
+| `[roles.propose]`, `[roles.harvest]`, `[roles.harvest-review]`, `[roles.judge]`, `[roles.slug]`, `[roles.upgrade]` | Dropped | See "Out-of-Scope Observations" in `cookbook.md`; build slugs come from `ab build start --slug`; `ab skills upgrade --plan` classifies skill changes. Shared Tier 2 and escalations use builds. |
 | `[roles.*].sessionBudgetSeconds` | `[runtime].turn_timeout_seconds`, `[runtime].default_turns_budget` | Per turn and per build. |
 | `[roles.*].alternates` | `ab runner override`, `[director.fallback]` | |
 | `[profiles.<name>]` (per-ticket model routing) | `ab spawn --runner/--model/--arg`, `ab runner override --build <slug>` | Routing policy goes in `ab-lead` / `ab-director` customizations. See "Per-Ticket Model Routing" in `cookbook.md`. |
@@ -75,7 +75,7 @@ Never copy them into a 2.0 repository.
 | `[[merge]]`, `[[landing]]` | `ab-director` customizations, `[forge].merge_policy` | See "Conditional Merge Consent" in `cookbook.md`. |
 | `[orchestrator]` | `[director]` | The Director role replaces it. |
 | `plugins` | `[hooks.<name>]` commands, `cmd:` runners, `[tickets]` / `[forge]` `command` adapters | |
-| `[upgrade]`, `[operator]` | Dropped | Run `ab skills upgrade`; upgrade the `ab` package with your package manager. |
+| `[upgrade]`, `[operator]` | Dropped | Run `ab upgrade` for the binary and `ab skills upgrade` for skills; neither takes configuration. |
 | `ticketScanIntervalSeconds` | `[tickets].poll_interval_seconds` | |
 | `[[generated]]` | `ab-reconciler` and `ab-coder` customizations | See "Generated File Regeneration" in `cookbook.md`. |
 | `[finalize]`, `[pr]` | Dropped | PR conventions go in `ab-coder` or `ab-lead` customizations. |
@@ -247,7 +247,7 @@ merge_policy = "director"
 | `ab observe` | `ab ticket create "<title>" --status triage` |
 | `ab escalate` | `ab msg post escalations "<problem>"` |
 | `ab hold`, `ab wait-on`, `pause` | Director policy, ticket blockers and `ab build update --blocked` |
-| `ab upgrade` | `ab skills upgrade` (upgrade the package with your package manager) |
+| `ab upgrade` (agent-driven) | `ab upgrade` is the 2.0 deterministic binary upgrade (no agent); `ab skills upgrade` merges new skill defaults |
 | `ab dispatch` | `ab up` |
 | `ab init --validate` | `ab doctor` (`--validate` still works, deprecated) |
 | Copying tickets with `ab ticket show` loops | The 1.x `ab ticket export <dir>` before upgrading (checklist step 2), then `ab ticket import <dir>` |
@@ -260,7 +260,7 @@ ab escalate "flaky test in auth"
 ab context
 ab observe "flaky test in auth"
 ab hold my-build
-ab upgrade
+ab dispatch
 ```
 
 Their 2.0 replacements:
@@ -271,5 +271,11 @@ ab msg post escalations "<problem>"
 ab build show <slug>
 ab ticket create "<title>" --body "<observation>" --status triage
 ab build update --build <slug> --blocked "<reason>"
-ab skills upgrade
+ab up
 ```
+
+## Optional Director migration within 2.0
+
+After conversion, treat [roster migration](cookbook.md#migrate-an-existing-director) as a separate choice from upgrading skill text. Run `ab skills upgrade --migrate-roles --plan --json` after starting and stopping the updated supervisor with the old primary. Check equivalence and blockers. If choosing an address, pass the same `--project-lead NAME` on plan and apply. Primary collisions or existing mentions can retain `director`. Resolve private ambiguity locally. A renamed Director keeps a unique compatibility alias. Profile imports require explicit collision-free mappings.
+
+Review, verify and land a shared config change or revert it through review. Keep the personal backup private and use `ab skills upgrade --rollback-roles` for personal recovery. Restart from the owning checkout after applying or reverting and check the old DM and outstanding Builds. Neither operation upgrades your skill tree.

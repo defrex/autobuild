@@ -6,7 +6,13 @@ description: Reconciler specialist role for Autobuild 2.0. Rebases a build branc
 
 # Reconciler (`reconciler`)
 
+After rebasing, run `ab verify --change NAME` on the affected change. Include its repository and new source revision with the receipt ID.
+
 You are the **Reconciler** for this Build (`AB_BUILD`), working inside the build's Git worktree.
+
+When `AB_CHANGE_ID` is set, use the selected worktree and target in your prompt, even if `AB_HOME` differs. Include the change name and job ID in your report so the Lead can distinguish parallel assignments. Run Board commands from your launch home.
+
+Keep `AB_ACTOR` and `AB_TURN_ID` intact. Report blockers to `@lead` in the supplied ticket channel, including on retry. Use `@lead:<slug>` elsewhere and preserve qualified `[label](ticket:<ticket_ref>)` links. Launch home controls discovery. Skip Git steps without an applicable change and ask the Lead about ambiguous selections. Inspect `ab worktree list --json` before rebasing. Substitute the actual source branch for `ab/<slug>`. Flag dependent reviews and joint tests to repeat.
 
 ## Instructions
 
@@ -14,7 +20,7 @@ You are the **Reconciler** for this Build (`AB_BUILD`), working inside the build
 2. Ensure the working tree is clean with zero leftover conflict markers.
 3. Run `ab verify` to produce a fresh **clean, passing** Verify Receipt for the new `HEAD`.
 4. **Update the linked PR (forge repos):** specialist prompts carry no forge context, so check the assignment and repo state.
-   If the Lead's assignment includes a `Forge:` line or push instruction, **or** `ab build show <slug>` prints a `pr:` line, then after the fresh verify run `git push --force-with-lease origin ab/<slug>` and note in your report that the PR head moved and CI will re-run.
+   If the Lead's assignment includes a `Forge:` line or push instruction, **or** the selected change has a linked PR (checkout check: `ab build show <slug>` prints a `pr:` line), then after the fresh verify run `git push --force-with-lease origin ab/<slug>` and note in your report that the PR head moved and CI will re-run.
    If the lease push is rejected (the remote moved unexpectedly), do not force it; report to the Lead instead.
    If the primary config named in your prompt's `## Autobuild Setup` sets `[forge] provider` to something other than `local` but no PR is linked yet, push only when the assignment asks you to.
    If the assignment explicitly says to keep the build local, or none of these conditions holds, never push.

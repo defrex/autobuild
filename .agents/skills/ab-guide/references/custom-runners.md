@@ -329,3 +329,7 @@ printf 'Reply with exactly: OK' | AB_MODEL=<provider>/<id> scripts/ab-pi-runner
 5. Map in-stream terminal failures to a non-zero exit.
 6. Start the CLI with `exec` (shell) or keep it in the process group, so SIGTERM reaches it.
 7. Run the smoke check above, then one real build with `ab spawn --runner`.
+
+## Managed Board context
+
+Preserve `AB_BOARD_ID`, `AB_BOARD_STATE`, `AB_HOME`, profile-only `AB_PROFILE` and the optional pair `AB_REPO`, `AB_REPO_ROOT` for child commands. Keep the assigned cwd or a bound checkout. Profile hooks receive Board identity and nullable checkout fields in their envelope. Launch-only restart variables and agent credentials are removed from hooks.
