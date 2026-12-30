@@ -297,7 +297,7 @@ impl Board {
         let busy = tx
             .prepare(
                 "SELECT 1 FROM builds b LEFT JOIN build_finalizations f ON f.build_id=b.id
- WHERE b.ticket_id=?1 AND (b.status NOT IN ('merged','aborted') OR f.ticket_state='pending')
+ WHERE b.ticket_id=?1 AND (b.status NOT IN ('merged','aborted') OR f.ticket_state='pending' OR EXISTS(SELECT 1 FROM build_terminals t WHERE t.build_id=b.id AND t.completed_at IS NULL))
  UNION ALL SELECT 1 FROM leases WHERE resource IN ('ticket:'||?1,'reset:'||?1)
  AND (expires_at>?2 OR holder LIKE 'orphan-hold:%')",
             )?
@@ -385,6 +385,14 @@ impl Board {
                 (repo, branch.as_deref(), path.as_deref())
             {
                 super::changes::free(&tx, repo, branch, path.as_ref())?;
+                let target: Option<String> = tx.query_row(
+                    "SELECT json_extract(?,'$.target')",
+                    [&req.fingerprint],
+                    |r| r.get(0),
+                )?;
+                if let Some(target) = target {
+                    super::changes::check_target(&tx, repo, &target)?;
+                }
             }
             ensure!(!tx.prepare("SELECT 1 FROM channels WHERE id=? UNION ALL SELECT 1 FROM builds WHERE slug=? OR id=?")?.exists(params![slug,slug,slug])?,"start resources already taken for {slug}");
             if attempt.is_empty() {
@@ -450,7 +458,7 @@ impl Board {
         let token = format!("abort:{}", uuid::Uuid::new_v4());
         let key = format!("reset:{ticket}");
         ensure!(
-            db.acquire_lease(&key, &token, 3600)?,
+            db.acquire_lease(&key, &token, super::finalize::finalize_claim_ttl())?,
             "ticket reset already running"
         );
         Ok(ResetGuard {

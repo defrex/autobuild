@@ -4740,6 +4740,7 @@ fn extending_automatic_build_preserves_ticket_and_sibling_across_forge_landings(
         let result = selected.merge_approve("feat", None, false)?;
         if queued {
             assert_eq!(result.outcome, "queued");
+            assert!(user.build_complete("feat", "unresolved").is_err());
             let mut data: Value = serde_json::from_str(&fs::read_to_string(&state)?)?;
             data["prs"]["42"]["merged"] = json!(true);
             data["prs"]["42"]["base_branch"] = json!("wrong");
@@ -4774,6 +4775,17 @@ fn extending_automatic_build_preserves_ticket_and_sibling_across_forge_landings(
         assert_ne!(db.get_ticket(&ticket)?.unwrap().status, "done");
         assert!(db.get_active_lease(&format!("ticket:{ticket}"))?.is_some());
         assert!(db.list_incomplete_finalizations(false)?.is_empty());
+        svc(&root, "user", None)
+            .select_landing(None, Some("feat"), Some("web"), None)?
+            .merge_complete("feat", true)?;
+        let result = user.build_complete("feat", "Joint acceptance")?;
+        assert_eq!(result.landed.len(), 2);
+        assert!(!result.effects_pending && sibling.exists());
+        assert!(!Path::new(&api.worktree_path).exists());
+        assert_eq!(db.get_ticket(&ticket)?.unwrap().status, "done");
+        selected.merge_complete("feat", false)?;
+        selected.merge_approve("feat", None, false)?;
+        assert_eq!(traced_requests(&trace, "pr.merge").len(), 1);
     }
     Ok(())
 }

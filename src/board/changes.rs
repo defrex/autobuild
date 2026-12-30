@@ -657,7 +657,7 @@ pub(super) fn free(db: &Connection, repo: &str, branch: &str, physical: &Path) -
  UNION ALL SELECT 1 FROM changes c LEFT JOIN builds b ON b.id=c.build_id LEFT JOIN change_origins o ON o.change_id=c.id
  LEFT JOIN build_finalizations f ON f.change_id=c.id
  WHERE (o.physical_path=?1 OR c.worktree_path=?1 OR (c.repository_id=?2 AND c.branch=?3))
- AND (b.id IS NULL OR b.status NOT IN ('aborted','merged') OR (f.change_id IS NOT NULL AND f.completed_at IS NULL))")?.exists(params![physical.to_str(),repo,branch])?,"change path or branch already taken");
+ AND (b.id IS NULL OR b.status NOT IN ('aborted','merged') OR EXISTS(SELECT 1 FROM build_terminals t WHERE t.build_id=c.build_id AND t.completed_at IS NULL) OR (f.change_id IS NOT NULL AND f.completed_at IS NULL))")?.exists(params![physical.to_str(),repo,branch])?,"change path or branch already taken");
     Ok(())
 }
 pub(crate) fn check_start(db: &Connection, repo: &str, branch: &str, path: &Path) -> Result<()> {
@@ -711,6 +711,16 @@ pub(crate) fn by_id(db: &Connection, id: &str) -> Result<Change> {
     Ok(db.query_row("SELECT * FROM changes WHERE id=?", [id], row)?)
 }
 pub(crate) fn check_target(db: &Connection, repo: &str, target: &str) -> Result<()> {
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM changes c JOIN terminal_cleanup t ON t.change_id=c.id
+      WHERE c.repository_id=?1 AND c.branch=?2 AND t.state='pending'
+             UNION ALL SELECT 1 FROM changes c JOIN build_finalizations f ON f.change_id=c.id
+             WHERE c.repository_id=?1 AND c.branch=?2 AND f.cleanup_state='pending'"
+        )?
+        .exists(params![repo, target])?,
+        "integration target pending cleanup"
+    );
     ensure!(
         !db.prepare("SELECT 1 FROM leases WHERE resource=? AND expires_at>?")?
             .exists(params![source_fence(repo, target), now_rfc3339()])?,

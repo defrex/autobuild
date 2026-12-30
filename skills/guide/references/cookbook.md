@@ -622,3 +622,5 @@ ab merge approve shop --change api
 ```
 
 If the PR merged upstream while the watcher was offline, record it with `ab merge complete shop --change api`. Inspect `ab worktree list --build shop` and repair web independently. Leave the ticket open.
+
+After web lands and the Build Lead reports that both changes pass joint acceptance, the user or assigned Project Lead runs `ab build complete shop --summary Accepted`. A planning Build with no changes uses the same command after acceptance. If the work is abandoned instead, run `ab build abort shop --reason Superseded`. Review the listed landings and check outstanding PRs manually. Neither command reverses a landing. When effects remain pending, run `ab up` with the same profile to resume them.

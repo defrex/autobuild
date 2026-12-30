@@ -25,6 +25,7 @@ pub mod restart;
 pub mod role_circuit_breakers;
 pub mod schedules;
 pub mod settings;
+pub(crate) mod terminal;
 pub(crate) use settings::read_identity;
 pub mod skill_upgrade;
 
@@ -1105,6 +1106,8 @@ impl Board {
             || !conn
                 .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','wake_specialist') HAVING count(*)=4")?
                 .exists([])?
+            || !Self::table_columns(conn, "build_terminals")?.contains("completed_at")
+            || !Self::table_columns(conn, "terminal_cleanup")?.contains("result")
             || !Self::table_columns(conn, "change_pins")?.contains("pin")
             || !Self::table_columns(conn, "evidence")?.contains("tag")
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")

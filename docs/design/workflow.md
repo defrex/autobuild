@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build completion and abort
+
+After joint acceptance, the Build Lead reports each landing, verification evidence and any remaining work. The user or assigned Project Lead with current and pinned `builds` authority runs `ab build complete SLUG --summary TEXT` for planned Builds, including zero or one change, and for automatic Builds extended to multiple changes. A nonblank summary records the outcome. Successful closure sets status and stage to `merged`. A retry keeps the original summary. Generic updates cannot close or reopen a Build.
+
+The same authority can run `ab build abort SLUG [--reason TEXT]` in either layout. Review already-landed changes and outstanding PRs. No rollback occurs. A pending abort can resume, a settled abort rejects repetition, and neither outcome can replace the other.
+
 ### Landing a named change
 
 The assigned Project Lead or user approves each change independently. Apply the selected repository’s policy and hand human-policy PRs to the user. Use neutral ticket references on intermediate PRs. Check all live consumers of the selected source in its repository, including unrelated tickets. A node needs no branch. A sibling targeting base does not block a separate integration branch. A change targeting an active sibling branch binds to that sibling and uses the same writer locks, verification invalidation and Lead notification as a cross-Build landing. Refuse a landing if an active destination lacks its recorded binding. Only automatic completion with exactly one change finishes a Build on landing.
@@ -14,7 +20,7 @@ Assign independent specialists to named changes in the same ticket channel. Use 
 
 The user, assigned Project Lead with builds authority or active Build Lead can add a named change. Keep the original ticket claim, channel, Lead home, completion mode and existing evidence. Select a local target distinct from the change branch. Creation defaults the base to the target. Registration accepts an attached linked worktree even when dirty or diverged. An explicit base records a resolved commit without an ancestry requirement. An omitted registration base stays unknown. Registration runs no setup. Only initial `--take-ownership` opts into later Git cleanup.
 
-Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort.
+Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and abort leave pending Git resources for manual inspection.
 
 ### Choosing the intake recipe
 

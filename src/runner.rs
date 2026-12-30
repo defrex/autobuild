@@ -216,6 +216,7 @@ pub enum CancelReason {
     /// The build was merged; the finalizer's cleanup gate cancels its turns
     /// (`interrupted: build-merged`).
     BuildFinalized,
+    BuildAborted,
     Terminated,
     /// The user archived the chat agent's DM (`interrupted: chat-archived`, ADR 027 §4).
     ChatArchived,
@@ -1300,6 +1301,7 @@ fn run_turn_process<W: Write + Send + 'static>(
         Some(CancelReason::LeaseLost) => (false, Some("lease-lost"), None),
         Some(CancelReason::Timeout) => (true, None, (!wall_clock_expired).then_some("timeout")),
         Some(CancelReason::Liveness) => (true, None, Some("liveness")),
+        Some(CancelReason::BuildAborted) => (false, Some("build-aborted"), None),
         Some(CancelReason::BuildFinalized) => (false, Some("build-merged"), None),
         Some(CancelReason::Terminated) => (false, Some("terminated"), None),
         Some(CancelReason::ChatArchived) => (false, Some("chat-archived"), None),

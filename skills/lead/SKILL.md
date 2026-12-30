@@ -30,6 +30,8 @@ Exit cleanly once you have taken the next step(s).
 
 Inspect `ab worktree list --build <slug>`. Substitute the actual source branch for `ab/<slug>` in every Git and PR example below. Use each change’s repository and target. Never put closing keywords such as `Closes #N` in an intermediate PR. Use `Refs #N`. Select the same name for `ab verify --change <name>` and `ab build update --change <name> --pr <url>`.
 
+For planned or multi-change work, keep the ticket open through partial success. After a restart check the recorded landings and repair only outstanding changes. Report each change’s target, landed SHA, evidence, joint acceptance and remaining work to the assigned Project Lead. Request `ab build complete` after acceptance, including coordination-only outcomes. On abort identify landed changes and PRs needing manual follow-up.
+
 ## Default Build Lifecycle
 
 1. **Plan & Plan Review:**

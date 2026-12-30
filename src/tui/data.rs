@@ -1396,7 +1396,11 @@ mod tests {
             .create_build("capped", None, "main", "ab/capped", "/tmp/c", None, 10)
             .unwrap();
         board
-            .update_build_fields("capped", Some("merged"), None, None, None, None)
+            .conn()
+            .execute(
+                "UPDATE builds SET status='merged',updated_at=? WHERE slug=?",
+                rusqlite::params![crate::board::now_rfc3339(), "capped"],
+            )
             .unwrap();
         for i in 0..50 {
             let slug = format!("done-{i}");
@@ -1404,7 +1408,11 @@ mod tests {
                 .create_build(&slug, None, "main", "ab/x", "/tmp/x", None, 10)
                 .unwrap();
             board
-                .update_build_fields(&slug, Some("merged"), None, None, None, None)
+                .conn()
+                .execute(
+                    "UPDATE builds SET status='merged',updated_at=? WHERE slug=?",
+                    rusqlite::params![crate::board::now_rfc3339(), &slug],
+                )
                 .unwrap();
         }
         drop(board);

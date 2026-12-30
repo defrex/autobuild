@@ -14,6 +14,7 @@ use super::SupervisorLogSink;
 use super::lifecycle::{PreemptOutcome, WorkerRegistry};
 use crate::board::{Board, Build};
 use crate::config::{Config, board_db_path};
+use crate::finalize::terminal::{self, Profile};
 use crate::finalize::{
     Claimant, CleanupGate, FinalizeCtx, FinalizeEnv, Gate, RunStatus, deferred_reason,
     run_finalization,
@@ -38,6 +39,11 @@ impl CleanupGate for SupervisorGate<'_> {
         if open.is_empty() {
             return Ok(Gate::Clear);
         }
+        let reason = if build.status == "aborted" {
+            CancelReason::BuildAborted
+        } else {
+            CancelReason::BuildFinalized
+        };
         let registered = self.workers.turn_ids();
         for t in &open {
             if t.reconcile_hold.is_some() || t.supervisor_holder.as_deref() != Some(self.holder) {
@@ -46,16 +52,14 @@ impl CleanupGate for SupervisorGate<'_> {
             if registered.iter().any(|id| id == &t.id) {
                 self.workers.cancel(
                     &t.id,
-                    CancelReason::BuildFinalized,
+                    reason,
                     Some(
                         std::time::Instant::now()
                             + crate::runner::TERM_GRACE_MAX
                             + Duration::from_secs(2),
                     ),
                 );
-            } else if self.workers.preempt(&t.id, CancelReason::BuildFinalized)
-                == PreemptOutcome::Full
-            {
+            } else if self.workers.preempt(&t.id, reason) == PreemptOutcome::Full {
                 (self.log)(format!(
                     "[ab up] finalizer: preemption tombstone map full; turn `{}` retried next pass",
                     t.id
@@ -89,20 +93,69 @@ pub fn finalizer_pass(
     stop: &Arc<AtomicBool>,
     log: &dyn Fn(String),
 ) -> Result<usize> {
-    let mut board = Board::open_for_root(
-        &board_db_path(repo_root),
-        config.roster.is_some(),
-        repo_root,
-    )?;
+    pass(repo_root, config, None, holder, workers, stop, log)
+}
+
+pub(super) fn pass(
+    repo_root: &Path,
+    config: &Config,
+    profile: Option<&Profile>,
+    holder: &str,
+    workers: &WorkerRegistry,
+    stop: &Arc<AtomicBool>,
+    log: &dyn Fn(String),
+) -> Result<usize> {
+    let mut board = if let Some(p) = profile {
+        Board::open_bound(&p.identity)?
+    } else {
+        Board::open_for_root(
+            &board_db_path(repo_root),
+            config.roster.is_some(),
+            repo_root,
+        )?
+    };
     prune_tombstones(&board, workers);
-    let rows = board.list_incomplete_finalizations(true)?;
+
     let gate = SupervisorGate {
         workers,
         holder,
         log,
     };
     let mut completed = 0;
-    for row in rows {
+    let ctx = FinalizeCtx {
+        guard: Some(holder.to_string()),
+        claimant: Claimant::Supervisor {
+            holder: holder.to_string(),
+        },
+        cleaner: &gate,
+        stop: Some(Arc::clone(stop)),
+        hooks: None,
+        respect_backoff: true,
+        ticket_inline_retries: false,
+    };
+    let env = FinalizeEnv { repo_root, config };
+    let due = board
+        .conn()
+        .prepare(
+            "SELECT build_id FROM build_terminals WHERE completed_at IS NULL
+         AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY rowid",
+        )?
+        .query_map([crate::board::now_rfc3339()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in due {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(build) = board.get_build_by_slug(&id)? else {
+            continue;
+        };
+        match terminal::execute(&mut board, env, profile, build, &ctx, None) {
+            Ok(true) => completed += 1,
+            Ok(false) => {}
+            Err(e) => log(format!("[ab up] terminal recovery for {id} pending: {e:#}")),
+        }
+    }
+    for row in board.list_incomplete_finalizations(true)? {
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -115,18 +168,6 @@ pub fn finalizer_pass(
         {
             continue;
         }
-        let ctx = FinalizeCtx {
-            guard: Some(holder.to_string()),
-            claimant: Claimant::Supervisor {
-                holder: holder.to_string(),
-            },
-            cleaner: &gate,
-            stop: Some(Arc::clone(stop)),
-            hooks: None,
-            respect_backoff: true,
-            ticket_inline_retries: false,
-        };
-        let env = FinalizeEnv { repo_root, config };
         match run_finalization(&mut board, env, &build.slug, &ctx) {
             Ok(out) => match out.status {
                 RunStatus::Completed => {
@@ -161,9 +202,10 @@ pub struct FinalizerWorker {
 }
 
 impl FinalizerWorker {
-    pub fn spawn(
+    pub(super) fn spawn(
         repo_root: PathBuf,
         config: Config,
+        profile: Option<Profile>,
         holder: String,
         workers: WorkerRegistry,
         log_sink: SupervisorLogSink,
@@ -176,9 +218,15 @@ impl FinalizerWorker {
             .spawn(move || {
                 let log = |line: String| log_sink.log(line);
                 while !thread_stop.load(Ordering::SeqCst) {
-                    if let Err(err) =
-                        finalizer_pass(&repo_root, &config, &holder, &workers, &thread_stop, &log)
-                    {
+                    if let Err(err) = pass(
+                        &repo_root,
+                        &config,
+                        profile.as_ref(),
+                        &holder,
+                        &workers,
+                        &thread_stop,
+                        &log,
+                    ) {
                         log(format!("[ab up] finalizer pass error: {err:#}"));
                     }
                     match rx.recv_timeout(FINALIZER_POLL) {

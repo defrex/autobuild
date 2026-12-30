@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build completion and abort
+
+Both dispatchers accept `ab build complete SLUG --summary TEXT` and `ab build abort SLUG [--reason TEXT]` without a checkout selection. The user or recorded Project Lead with `builds` authority can close the Build. JSON returns `build`, `landed` entries with `name`, `change_id`, `target_branch` and nullable `merged_sha`, `effects_pending` and `warnings`. Abort retains its cancellation counts, lease, reset and cleanup flags. Pending effects resume under `ab up`. See the [Shop example](../../skills/guide/references/cookbook.md#landing-named-changes).
+
 ### Landing a named change
 
 Both dispatchers accept `ab merge approve SLUG --change NAME`, `ab merge complete SLUG --change NAME` and `ab build update --build SLUG --change NAME --pr-number 42` (also `--pr URL` or `--clear-pr`). A global `--repo KEY` must agree with the selection. An assigned change is binding. Otherwise omit the name only for a sole change, counting landed rows. JSON identifies the change, repository, target, landing state and approved revision.

@@ -169,7 +169,8 @@ An aborted child is simply excluded from the total, which is what makes soft opt
 
 - `merge_policy = "director"` (default) lets the Director merge PRs through the forge with `ab merge approve`.
 - `merge_policy = "human"` reserves PR merges for a human; the Director surfaces ready PRs in the Briefing and Autobuild finalizes the build when the PR merges.
-- `ab merge complete <slug>` finalizes a build whose PR merged while `ab up` was offline.
+- `ab merge complete <slug> --change <name>` records an upstream landing. Only automatic single-change Builds finish on landing.
+- After joint acceptance the user or assigned Project Lead with the builds grant runs `ab build complete <slug> --summary "<outcome>"` for planned or multi-change Builds. Abort preserves landed evidence. Both commands resume pending effects under `ab up`.
 
 ## Skills and Upgrades
 

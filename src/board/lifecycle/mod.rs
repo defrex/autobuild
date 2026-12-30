@@ -93,6 +93,7 @@ pub enum OutcomeCause {
     Liveness,
     /// The build was merged while the turn ran (the finalizer cancelled it).
     BuildMerged,
+    BuildAborted,
     /// The user archived the chat agent's DM while the turn ran (ADR 027 §4).
     ChatArchived,
 }
@@ -108,6 +109,7 @@ impl OutcomeCause {
             Self::AssumedDead => "assumed-dead",
             Self::Timeout => "timeout",
             Self::Liveness => "liveness",
+            Self::BuildAborted => "build-aborted",
             Self::BuildMerged => "build-merged",
             Self::ChatArchived => "chat-archived",
         }
@@ -123,6 +125,7 @@ impl OutcomeCause {
             "assumed-dead" => Some(Self::AssumedDead),
             "timeout" => Some(Self::Timeout),
             "liveness" => Some(Self::Liveness),
+            "build-aborted" => Some(Self::BuildAborted),
             "build-merged" => Some(Self::BuildMerged),
             "chat-archived" => Some(Self::ChatArchived),
             _ => None,
@@ -363,7 +366,10 @@ pub fn eligible(
         Some(TurnOutcome::TimedOut | TurnOutcome::Interrupted) => {}
         _ => return Err(Ineligible::Outcome(candidate.outcome.clone())),
     }
-    if candidate.outcome_cause.as_deref() == Some(OutcomeCause::Terminated.as_str()) {
+    if matches!(
+        candidate.outcome_cause.as_deref(),
+        Some("terminated" | "build-aborted" | "build-merged")
+    ) {
         return Err(Ineligible::Terminated);
     }
     if candidate.outcome_cause.as_deref() == Some(OutcomeCause::AssumedDead.as_str()) {
@@ -2103,12 +2109,18 @@ fn apply_coordinator_outcome_tx(
 ) -> Result<()> {
     let outcome = input.classified.outcome;
     // A chat-archived interruption completes its wakes: the chat is closed for good (ADR 027).
-    let requeue = (outcome == TurnOutcome::Interrupted
-        && !matches!(
-            input.classified.cause,
-            Some(OutcomeCause::ChatArchived | OutcomeCause::Terminated)
-        ))
-        || summary.resume_failure;
+    let requeue = !matches!(plan.build_status.as_deref(), Some("merged" | "aborted"))
+        && ((outcome == TurnOutcome::Interrupted
+            && !matches!(
+                input.classified.cause,
+                Some(
+                    OutcomeCause::ChatArchived
+                        | OutcomeCause::Terminated
+                        | OutcomeCause::BuildMerged
+                        | OutcomeCause::BuildAborted
+                )
+            ))
+            || summary.resume_failure);
     // ADR 009 applies to a failed or timed-out turn that is not a resume failure (a resume
     // failure first gets one fresh retry; an interrupted turn requeues silently).
     let director=tx.query_row("SELECT EXISTS(SELECT 1 FROM turn_runs t JOIN instances i ON i.id=t.instance_id WHERE t.id=? AND i.kind='director')",[&plan.turn.id],|r|r.get::<_,bool>(0))?;
@@ -2394,6 +2406,9 @@ fn apply_specialist_outcome_tx(
     // NULL channel so the Lead learns the job ended.
     let ch: Option<String> = plan.build_channel.clone();
     let build_finished = matches!(plan.build_status.as_deref(), Some("merged" | "aborted"));
+    if build_finished {
+        summary.wakes_completed=tx.execute("UPDATE wakes SET status='done',processed_at=? WHERE claimed_by_turn_id=? AND status='running'",params![now,plan.turn.id])?;
+    }
     let transcript = input
         .transcript_path
         .clone()
@@ -2528,6 +2543,7 @@ fn apply_specialist_outcome_tx(
     // A build that merged or aborted while the turn ran gets no successor, no
     // `specialist_done` wake and no "resumes automatically" notice (forge.md §5.3).
     let (status, successor) = match decided {
+        _ if cause == Some(OutcomeCause::BuildAborted) => ("cancelled", None),
         _ if cause == Some(OutcomeCause::BuildMerged) && outcome == TurnOutcome::Interrupted => {
             ("interrupted", None)
         }
@@ -2874,6 +2890,8 @@ impl Board {
                 UNION SELECT instance_id FROM assignments WHERE state!='active')",
             [&now],
         )?;
+        completed+=tx.execute("UPDATE wakes SET status='done',processed_at=? WHERE status='running' AND claimed_by_turn_id IN
+            (SELECT t.id FROM turn_runs t LEFT JOIN builds b ON b.id=t.build_id WHERE t.ended_at IS NOT NULL AND (b.status IN ('merged','aborted') OR t.outcome_cause IN ('build-merged','build-aborted')))",[&now])?;
         let mut requeued = tx.execute(
             "UPDATE wakes SET status = 'pending' WHERE status = 'running' AND claimed_by_turn_id IS NULL",
             [],

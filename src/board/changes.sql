@@ -102,3 +102,21 @@ CREATE TABLE IF NOT EXISTS change_pins(
     change_id TEXT PRIMARY KEY REFERENCES changes(id) ON DELETE CASCADE,
     pin TEXT NOT NULL
 );
+
+-- Build-scoped effects never belong to an arbitrary last landing.
+CREATE TABLE IF NOT EXISTS build_terminals (
+ build_id TEXT PRIMARY KEY NOT NULL REFERENCES builds(id),
+ outcome TEXT NOT NULL CHECK(outcome IN ('merged','aborted')),
+ actor TEXT NOT NULL, summary TEXT, stats TEXT NOT NULL,
+ ticket_action TEXT CHECK(ticket_action IN ('done','ready')),
+ ticket_state TEXT NOT NULL CHECK(ticket_state IN ('pending','done','failed','not_applicable')), ticket_attempts INTEGER NOT NULL DEFAULT 0,
+ owed_intake_json TEXT NOT NULL, intake_state TEXT NOT NULL, notices_state TEXT NOT NULL DEFAULT 'pending',
+ next_attempt_at TEXT, last_error TEXT, completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS pending_terminals ON build_terminals(next_attempt_at) WHERE completed_at IS NULL;
+CREATE TABLE IF NOT EXISTS terminal_cleanup (
+ build_id TEXT NOT NULL REFERENCES build_terminals(build_id),
+ change_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','done')), result TEXT,
+ PRIMARY KEY(build_id,change_id),
+ FOREIGN KEY(change_id,build_id) REFERENCES changes(id,build_id)
+);

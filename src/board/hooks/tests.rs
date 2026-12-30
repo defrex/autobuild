@@ -119,16 +119,7 @@ fn build_history_is_snapshotted_at_event_time() {
         )
         .unwrap();
     // 3. A combined stage + status update.
-    board
-        .update_build_fields(
-            "snap",
-            Some("merged"),
-            Some("done"),
-            Some("Landed"),
-            Some(None),
-            None,
-        )
-        .unwrap();
+    board.conn().execute("UPDATE builds SET status='merged',stage='done',summary='Landed',blocked_reason=NULL,updated_at=? WHERE slug='snap'",[crate::board::now_rfc3339()]).unwrap();
     // 4. Later mutations of every referent.
     board
         .conn()

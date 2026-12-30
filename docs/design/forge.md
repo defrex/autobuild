@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build completion and abort
+
+A retry of `merge approve`, `merge complete` or a duplicate merge observation checks the selected change’s signed journal and referenced receipt before considering a new submission. Return recorded evidence and skip completed parent effects, including after explicit Build closure. The automatic single-change executor continues to own its original unfinished steps. All other successful landings leave Build cleanup and ticket effects to `build complete`. Use neutral ticket references on intermediate PRs. Aborting leaves remote PRs for manual review.
+
 ### Landing a named change
 
 Run one watch per enabled checkout. Use opaque change IDs for multi-change watches. Check supplied PR identity, source and destination together. `pr.merge` carries optional `expected_head_branch` and `expected_base_branch` alongside the approved SHA. `event.pr_merged.head_sha` identifies the source. For legacy queued events look up the PR to confirm the source before transferring approval. A merge commit or cached Build head cannot authorize a revision. Release the submission lease before remote refresh. For intermediate remote landings invalidate the parent evidence without claiming a local HEAD and instruct its Lead to fast-forward.

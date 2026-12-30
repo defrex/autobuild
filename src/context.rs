@@ -787,7 +787,7 @@ impl RuntimeContext {
                     .conn()
                     .prepare("SELECT 1 WHERE
                         (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-                         ('turn_bindings','start_intents','change_intents','change_origins','change_history','specialist_targets','evidence','change_pins'))=8
+                         ('turn_bindings','start_intents','change_intents','change_origins','change_history','specialist_targets','evidence','change_pins','build_terminals','terminal_cleanup'))=10
                         AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guard_builds_INSERT'
                                    AND sql LIKE '%ab_change_writer_v6()%')")?

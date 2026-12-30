@@ -1490,9 +1490,13 @@ mod tests {
         assert!(app.visible_channels().iter().any(|c| c.id == target_ch));
 
         // Merge the build on the Board while the Channels tab is inspecting its channel.
-        let mut board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
+        let board = Board::open(&board_db_path(fixture.repo_root())).unwrap();
         board
-            .update_build_fields(target_slug, Some("merged"), None, None, None, None)
+            .conn()
+            .execute(
+                "UPDATE builds SET status='merged',updated_at=? WHERE slug=?",
+                rusqlite::params![crate::board::now_rfc3339(), target_slug],
+            )
             .unwrap();
         drop(board);
 

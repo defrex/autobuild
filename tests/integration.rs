@@ -7484,3 +7484,97 @@ fn named_worktree_and_start_reservations_exclude_each_other() -> anyhow::Result<
     }
     Ok(())
 }
+
+#[test]
+fn explicit_completion_releases_claim_and_announces_dependents_once() -> anyhow::Result<()> {
+    use autobuild::service::BuildStartOptions;
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    write_config(root, "base_branch='main-v2'\n[verify]\ncommands=['true']\n");
+    let svc = support::service_for_repo(root.to_owned(), "user".into(), None)?;
+    svc.init(false)?;
+    let parent = svc.ticket_create("Decision", "Spec", "ready", None)?;
+    let child = svc.ticket_create("Implementation", "Spec", "ready", None)?;
+    svc.ticket_block(&child.id, &parent.id)?;
+    let b = svc.build_start_with_options(
+        &parent.id,
+        Some("decision"),
+        None,
+        &BuildStartOptions {
+            plan_first: true,
+            ..Default::default()
+        },
+    )?;
+    let before = svc.msg_read("intake", None, None, 100)?.len();
+    let db = svc.open_board()?;
+    db.conn().execute(
+        "INSERT INTO turn_runs(id,actor,build_id,runner,started_at,transcript_path,reconcile_hold)
+        VALUES('trn_held','lead:decision',?,'test','2026-01-01T00:00:00Z','x','held')",
+        [&b.id],
+    )?;
+    let res = svc.build_complete("decision", "Accepted")?;
+    assert!(res.effects_pending && res.landed.is_empty());
+    assert_eq!(res.build.status, "merged");
+    assert_eq!(svc.ticket_show(&parent.id)?.status, "done");
+    assert!(svc.ticket_show(&child.id)?.blockers_resolved);
+    assert!(
+        db.get_active_lease(&format!("ticket:{}", parent.id))?
+            .is_none()
+    );
+    assert_eq!(svc.msg_read("intake", None, None, 100)?.len(), before);
+    assert!(svc.build_start(&parent.id, Some("second"), None).is_err());
+    db.conn().execute("UPDATE turn_runs SET reconcile_hold=NULL,ended_at='2026-01-01T01:00:00Z',outcome='interrupted' WHERE id='trn_held'",[])?;
+    for _ in 0..2 {
+        let result = svc.build_complete("decision", "retry")?;
+        assert!(!result.effects_pending);
+        assert_eq!(result.build.summary, "Accepted");
+    }
+    assert_eq!(svc.msg_read("intake", None, None, 100)?.len(), before + 1);
+    assert!(
+        !db.conn()
+            .prepare("SELECT 1 FROM build_finalizations")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_build_extended_to_two_waits_for_explicit_completion() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main-v2");
+    let root = tmp.path();
+    write_config(root, "base_branch='main-v2'\n[verify]\ncommands=['true']\n");
+    let svc = support::service_for_repo(root.to_owned(), "user".into(), None)?;
+    svc.init(false)?;
+    stage_init_skills(root);
+    run_git(root, &["commit", "-m", "commit vendored skills"]);
+    let t = svc.ticket_create("Pair", "Spec", "ready", None)?;
+    let b = svc.build_start(&t.id, Some("pair"), None)?;
+    let db = svc.open_board()?;
+    let first = db.single_change(&b.id)?;
+    let ab = || support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+    let run = |args: &[&str]| {
+        let output = ab().env("AB_ACTOR", "user").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["worktree", "create", "second", "--build", "pair"]);
+    run(&[
+        "merge",
+        "complete",
+        "pair",
+        "--change",
+        &first.name,
+        "--force",
+    ]);
+    assert!(svc.build_complete("pair", "too soon").is_err());
+    run(&["merge", "complete", "pair", "--change", "second", "--force"]);
+    assert_eq!(db.get_build_by_slug("pair")?.unwrap().status, "active");
+    let result = svc.build_complete("pair", "Accepted")?;
+    assert!(!result.effects_pending);
+    assert_eq!(result.landed.len(), 2);
+    assert_eq!(svc.ticket_show(&t.id)?.status, "done");
+    Ok(())
+}

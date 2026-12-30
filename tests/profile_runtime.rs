@@ -1816,6 +1816,9 @@ fn shop() -> (tempfile::TempDir, String) {
     shop_with_coders(0)
 }
 fn shop_with_coders(cap: usize) -> (tempfile::TempDir, String) {
+    shop_fixture(cap, false)
+}
+fn shop_fixture(cap: usize, terminal: bool) -> (tempfile::TempDir, String) {
     let tmp = planning_profile();
     let root = tmp.path();
     let file = root.join("profile.toml");
@@ -1847,11 +1850,20 @@ prompt="Follow the selected checkout instructions."
         fixture_git(&path, &["commit", "--allow-empty", "-qm", "initial"]);
         config.push_str(&format!("\n[inline.repos.{repo}]\nbase_branch='main'\n[inline.repos.{repo}.commands]\nsetup='echo {repo} >> marker'\n[inline.repos.{repo}.verify]\ncommands=['echo {repo}']\n"));
     }
+    if terminal {
+        config = config
+            .replace("commands=['echo web']", "commands=['test ! -f broken']")
+            .replace(
+                r#""shop.json"]"#,
+                r#""shop.json","--trace-file","updates.trace"]"#,
+            );
+    }
     fs::write(&file, config).unwrap();
     let mut ctx = RuntimeContext::profile(&file).unwrap();
     drop(ctx.admit(&[]).unwrap());
     ok(profile(root).args(["--source", "shop", "ticket", "create", "Shop"]));
-    let start: Value = serde_json::from_str(&ok(profile(root).args([
+    let mut start = profile(root);
+    start.args([
         "--source",
         "shop",
         "build",
@@ -1859,8 +1871,11 @@ prompt="Follow the selected checkout instructions."
         "25",
         "--plan-first",
         "--json",
-    ])))
-    .unwrap();
+    ]);
+    if terminal {
+        start.args(["--slug", "shop"]);
+    }
+    let start: Value = serde_json::from_str(&ok(&mut start)).unwrap();
     assert_eq!(start["change_count"], 0);
     (tmp, start["slug"].as_str().unwrap().into())
 }
@@ -2523,5 +2538,302 @@ command={command}
             .status,
         "done"
     );
+    Ok(())
+}
+
+fn shop_command(root: &Path, operation: &str) -> Command {
+    let line = COOKBOOK
+        .split('`')
+        .find(|l| l.starts_with(&format!("ab build {operation} shop ")))
+        .unwrap();
+    let mut cmd = profile(root);
+    cmd.arg("--json")
+        .args(line.strip_prefix("ab ").unwrap().split_whitespace());
+    cmd
+}
+
+#[test]
+fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
+    for both in [false, true] {
+        let (tmp, slug) = shop_fixture(0, true);
+        let root = tmp.path();
+        assert_eq!(slug, "shop");
+        let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
+        let build = db.get_build_by_slug(&slug)?.unwrap();
+        let create = |name: &str| {
+            ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
+                "--repo", name, "worktree", "create", name, "--build", "shop",
+            ]));
+            let wt = PathBuf::from(
+                db.get_change(&build.id, name)
+                    .unwrap()
+                    .unwrap()
+                    .worktree_path,
+            );
+            fixture_git(&wt, &["add", "marker"]);
+            fixture_git(&wt, &["commit", "-qm", name]);
+            wt
+        };
+        let api = create("api");
+        let web = both.then(|| create("web"));
+        let verify = |name: &str| {
+            ok(profile(root).args(["verify", "--build", "shop", "--change", name]));
+        };
+        let approve = |name: &str| {
+            ok(profile(root).args(["merge", "approve", "shop", "--change", name, "--local"]));
+        };
+        verify("api");
+        approve("api");
+        let original = autobuild::git::head_sha(&root.join("api"))?;
+        let web = web.unwrap_or_else(|| create("web"));
+        fs::write(web.join("broken"), "bad")?;
+        fixture_git(&web, &["add", "broken"]);
+        fixture_git(&web, &["commit", "-qm", "broken"]);
+        fail(profile(root).args(["verify", "--build", "shop", "--change", "web"]));
+        fail(&mut shop_command(root, "complete"));
+        Up::start(&mut plain_cmd(root), root).stop();
+        approve("api");
+        assert_eq!(original, autobuild::git::head_sha(&root.join("api"))?);
+        assert_eq!(count(root, "SELECT count(*) FROM build_finalizations"), 1);
+        fixture_git(&web, &["rm", "broken"]);
+        fixture_git(&web, &["commit", "-qm", "repaired"]);
+        verify("web");
+        approve("web");
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM tickets WHERE status='in_progress'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM leases WHERE resource LIKE 'ticket:%'"
+            ),
+            1
+        );
+        assert!(api.exists() && web.exists());
+        let killed = shop_command(root, "complete")
+            .env("AB_TEST_FINALIZE_ABORT_AT", "after_cleanup")
+            .output()?;
+        assert!(!killed.status.success());
+        assert!(!api.exists() && web.exists());
+        db.conn().execute(
+            "UPDATE leases SET expires_at='2000' WHERE resource='finalize:shop'",
+            [],
+        )?;
+        let mut up = Up::start(&mut plain_cmd(root), root);
+        up.wait(|_| {
+            count(
+                root,
+                "SELECT count(*) FROM build_terminals WHERE completed_at IS NOT NULL",
+            ) == 1
+        });
+        up.stop();
+        assert!(!web.exists());
+        for _ in 0..2 {
+            let result: Value = serde_json::from_str(&ok(&mut shop_command(root, "complete")))?;
+            assert_eq!(result["effects_pending"], false);
+            assert_eq!(result["landed"].as_array().unwrap().len(), 2);
+        }
+        approve("api");
+        ok(profile(root).args(["merge", "complete", "shop", "--change", "web"]));
+        fail(&mut shop_command(root, "abort"));
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM leases WHERE resource LIKE 'ticket:%'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(root, "SELECT count(*) FROM tickets WHERE status='done'"),
+            1
+        );
+        assert_eq!(
+            count(root, "SELECT ticket_attempts FROM build_terminals"),
+            1
+        );
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM messages WHERE channel_id='general' AND body LIKE '%completed by%'"
+            ),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shop_abort_quiesces_web_after_api_lands() -> anyhow::Result<()> {
+    let (tmp, b) = shop_fixture(1, true);
+    let root = tmp.path();
+    let state = root.join("state");
+    let db = autobuild::board::Board::open(&state.join("board.db"))?;
+    for name in ["api", "web"] {
+        ok(profile(root)
+            .env("XDG_STATE_HOME", root.join("xdg"))
+            .args(["--repo", name, "worktree", "create", name, "--build", &b]));
+    }
+    ok(profile(root).args(["merge", "complete", &b, "--change", "api", "--force"]));
+    db.conn().execute("UPDATE wakes SET status='done'", [])?;
+    fs::write(
+        root.join("bin/claude"),
+        "#!/bin/sh\ncat >/dev/null\nif test \"$AB_ROLE\" = coder; then touch \"$AB_BOARD_STATE/running\"; sleep 60; fi\n",
+    )?;
+    ok(profile(root).args([
+        "spawn", "coder", "--build", &b, "--change", "web", "--prompt", "edit",
+    ]));
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| state.join("running").exists());
+    let result: Value = serde_json::from_str(&ok(&mut shop_command(root, "abort")))?;
+    assert_eq!(result["landed"][0]["name"], "api");
+    assert_eq!(result["effects_pending"], true);
+    up.wait(|_| {
+        count(
+            root,
+            "SELECT count(*) FROM build_terminals WHERE completed_at IS NOT NULL",
+        ) == 1
+    });
+    up.stop();
+    Up::start(&mut plain_cmd(root), root).stop();
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM turn_runs WHERE outcome_cause='build-aborted'"
+        ),
+        1
+    );
+    assert_eq!(count(root, "SELECT count(*) FROM specialist_jobs"), 1);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM changes WHERE landing_state='merged'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM changes WHERE landing_state='aborted'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM terminal_cleanup WHERE state='done'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(root, "SELECT count(*) FROM tickets WHERE status='ready'"),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM messages WHERE channel_id='general' AND body LIKE '%Landed api%'"
+        ),
+        1
+    );
+    fail(&mut shop_command(root, "abort"));
+    Ok(())
+}
+
+#[test]
+fn shop_coordination_crash_boundary() -> anyhow::Result<()> {
+    for (point, writes) in [
+        ("after_commit", 1),
+        ("before_ticket_publish", 2),
+        ("after_ticket", 1),
+    ] {
+        let (tmp, _) = shop_fixture(0, true);
+        let root = tmp.path();
+        let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
+        let updates = || {
+            fs::read_to_string(root.join("updates.trace"))
+                .unwrap()
+                .lines()
+                .filter(|s| *s == "ticket.update")
+                .count()
+        };
+        let before = updates();
+        let out = shop_command(root, "complete")
+            .env("AB_TEST_FINALIZE_ABORT_AT", point)
+            .output()?;
+        assert!(!out.status.success());
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM build_terminals WHERE completed_at IS NULL"
+            ),
+            1
+        );
+        assert_eq!(count(root, "SELECT count(*) FROM build_finalizations"), 0);
+        fail(&mut shop_command(root, "abort"));
+        db.conn().execute(
+            "UPDATE leases SET expires_at='2000' WHERE resource='finalize:shop'",
+            [],
+        )?;
+        let mut a = shop_command(root, "complete")
+            .stdout(Stdio::null())
+            .spawn()?;
+        ok(&mut shop_command(root, "complete"));
+        assert!(a.wait()?.success());
+        assert_eq!(updates() - before, writes);
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM build_terminals WHERE completed_at IS NOT NULL AND ticket_attempts=1"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM messages WHERE channel_id='general' AND body LIKE '%completed by%'"
+            ),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shop_abort_preserves_replaced_tree_and_external_branch() -> anyhow::Result<()> {
+    let (tmp, b) = shop_fixture(0, true);
+    let root = tmp.path();
+    let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
+    ok(profile(root)
+        .env("XDG_STATE_HOME", root.join("xdg"))
+        .args(["--repo", "api", "worktree", "create", "api", "--build", &b]));
+    let build = db.get_build_by_slug(&b)?.unwrap();
+    let change = db.single_change(&build.id)?;
+    let path = Path::new(&change.worktree_path);
+    fs::rename(path, root.join("saved"))?;
+    fs::create_dir(path)?;
+    fs::copy(root.join("saved/.git"), path.join(".git"))?;
+    fs::write(path.join("mine"), "replacement")?;
+    fixture_git(
+        &root.join("web"),
+        &["worktree", "add", "-b", "external", "../external"],
+    );
+    ok(profile(root).args([
+        "--repo", "web", "worktree", "register", "web", "--build", &b, "--path", "external",
+    ]));
+    let out: Value = serde_json::from_str(&ok(&mut shop_command(root, "abort")))?;
+    assert!(out["warnings"].to_string().contains("replaced worktree"));
+    assert!(path.join("mine").exists() && root.join("external/.git").exists());
+    assert!(autobuild::git::branch_exists(
+        &root.join("api"),
+        &change.branch
+    )?);
+    assert!(autobuild::git::branch_exists(
+        &root.join("web"),
+        "external"
+    )?);
     Ok(())
 }

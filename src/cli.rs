@@ -733,6 +733,12 @@ pub enum BuildCmd {
         #[arg(long, required = true)]
         reason: String,
     },
+    /// Close a Build after joint acceptance of all delivered changes
+    Complete {
+        slug: String,
+        #[arg(long)]
+        summary: String,
+    },
     /// Abort an active or blocked build and clean up its worktree, branch, and queued work (Director / User)
     Abort {
         slug: String,

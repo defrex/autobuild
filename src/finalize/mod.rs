@@ -9,6 +9,7 @@
 //! Recovery = run the executor on every incomplete row (Supervisor startup, the finalizer
 //! thread, and any CLI or event retry).
 
+pub(crate) mod terminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -703,6 +704,13 @@ impl Run<'_, '_> {
     fn step_cleanup(&mut self) -> Result<StepResult> {
         let build_id = self.build.id.clone();
         let change = self.board.single_change(&build_id)?;
+        let gate = self
+            .ctx
+            .cleaner
+            .check(self.board, &self.build, self.ctx.guard())?;
+        if let Gate::Deferred { turns, reason } = gate {
+            return self.defer_cleanup(&turns, reason);
+        }
         if !change.owns_worktree {
             let r = self.guarded(|tx, now| {
                 record_cleanup_done_tx(tx, &build_id, "external")?;
@@ -713,13 +721,14 @@ impl Run<'_, '_> {
                 Err(s) => StepResult::Stop(s),
             });
         }
-        let gate = self
-            .ctx
-            .cleaner
-            .check(self.board, &self.build, self.ctx.guard())?;
-        if let Gate::Deferred { turns, reason } = gate {
-            return self.defer_cleanup(&turns, reason);
-        }
+        let Some(_lock) = terminal::cleanup_lock(
+            self.board,
+            &change,
+            Some((self.env.repo_root, &self.build.slug)),
+        )?
+        else {
+            return self.defer_cleanup(&[], "worktree writer lock held".into());
+        };
         fire(
             self.ctx.hooks.as_ref(),
             FinalizePoint::BeforeDestructiveGit(FinalizeStep::Cleanup),
@@ -745,7 +754,7 @@ impl Run<'_, '_> {
         // step pending and the next executor simply re-runs them.
         let repo_root = self.env.repo_root;
         let branch = change.branch.clone();
-        let check = change.check_cleanup(repo_root, opts);
+        let check = terminal::check_removal(self.board, &change, repo_root, opts);
         if self.ctx.stopped() || check.as_ref().is_err_and(git::is_git_stopped) {
             return Ok(StepResult::Stop(RunStatus::Interrupted));
         }

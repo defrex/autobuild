@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build completion and abort
+
+Checkout and profile supervisors replay pending Build effects after startup reconciliation and periodically under the supervisor fence and expiring finalizer claim. Reload replaces the profile bindings. The CLI defers while turns are open. The supervisor cancels or preempts its own workers, leaving held and foreign turns to reconciliation. Interrupted turns record `build-aborted` or `build-merged`. Finish stamped wakes with their turn and suppress successors and completion wakes even on restart.
+
+Wait for quiescence even without owned worktrees. Under writer locks recheck the claim, registered checkout, worktree pin, Git binding and live consumers before bounded cleanup. Retain external resources and warn on unsafe replacements. Persist each cleanup result separately so retries skip finished rows.
+
 ### Concurrent Build specialists
 
 Both dispatchers launch queued jobs within the shared assignment cap. Every admitted job consumes one turn from its Build budget in the launch transaction. A refusal consumes none. Check both directory pins, Git registration, checkout and branch before launch and again before exec. Hold queued jobs on branch drift. During execution, continue checking directory pins and Git registration and checkout identity, allowing temporary branch changes and detached HEAD during a rebase. Skip finished specialists during home scans.

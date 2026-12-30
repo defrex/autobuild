@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build completion and abort
+
+A Build closes in one immediate transaction. Only an automatic Build with exactly one change uses the landing journal for this. Explicit success and abort create one `build_terminals` row keyed by Build ID with outcome, actor, summary, cancellation counts, warnings, remote ticket action and retry state, owed intake IDs and notice progress. Each registered change has one `terminal_cleanup` row. Historical settled attempts need no backfill. Pending effects reserve the ticket channel, branch and worktree against reuse.
+
+Check ownership and pending intents at commit. Success requires complete authenticated journals for every change and no unresolved integration consumers, targeting intents or pending child finalizations. Abort clears unlanded approvals and leaves landed changes and verification history intact. Drain queued jobs, timers and unclaimed wakes across all Build instances. Release only this attempt’s claim.
+
 ### Landing a named change
 
 The landing commit selects a change by immutable ID, rechecks the PR binding and records a signed journal. For explicit completion or several changes, settle the row immediately with Build effects inapplicable. Keep ticket claims, jobs, dependents and worktrees intact. Serialize target writes by repository and branch, and fence registration against a source currently landing. Invalidate only the bound parent change and notify its Build Lead once.

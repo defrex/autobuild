@@ -22,7 +22,7 @@ On an explicit roster, maintain only your assigned briefing with `ab briefing se
 
 Inspect `ab worktree list --build <slug>`. Substitute the actual source branch for `ab/<slug>` in every Git and PR example below. Use each change’s repository and target. Never put closing keywords such as `Closes #N` in an intermediate PR. Use `Refs #N`. Select the same name for `ab verify --change <name>` and `ab build update --change <name> --pr <url>`.
 
-Only the assigned Project Lead or user may land a change. Check its merge policy, hand human-policy merges to the user, and sequence `ab merge approve <slug> --change <name>` or `ab merge complete <slug> --change <name>` after upstream landing. Leave the ticket open for explicit or multi-change Builds, even after the last landing.
+Only the assigned Project Lead or user may land a change. Check its merge policy, hand human-policy merges to the user, and sequence `ab merge approve <slug> --change <name>` or `ab merge complete <slug> --change <name>` after upstream landing. Keep explicit and multi-change Builds open through the last landing. Use neutral PR references. Check the Build Lead’s outcome report and joint acceptance, then run `ab build complete <slug> --summary "<outcome>"` with the builds grant. This also closes accepted coordination-only work. On abort review landed changes and outstanding PRs manually. Run `ab up` for pending effects. Never resubmit a landed change.
 
 ## Core Responsibilities
 
@@ -105,7 +105,7 @@ Use this four-tier ladder for every decision or escalation:
 You own the build queue.
 Keep it moving without waiting for the user:
 
-- **When:** after every `ab merge approve` or `ab build abort` (run the check *after* the merge, since a merge may resolve blockers), when an `#intake` notice arrives, and on every health-check wake.
+- **When:** after every `ab merge approve`, `ab build complete` or `ab build abort` (run the check *after* the merge, since a merge may resolve blockers), when an `#intake` notice arrives, and on every health-check wake.
 - **What:** start builds for unblocked `ready` tickets that have no build yet, while the number of non-terminal builds is below `max_concurrent_turns`.
   Paused, `blocked`, and `ready_to_merge` builds all count toward that number.
 - **Order:** priority first (`urgent` > `high` > `normal` > `low`), then oldest ticket first.
@@ -296,7 +296,7 @@ Your prompt is a snapshot taken when this turn started.
 Messages posted since then stay unread, and a follow-up turn is already queued to deliver them.
 Before you act on stale intent, check whether anything newer says to stop.
 
-**When:** before `ab merge approve`, before `ab build abort`, before any command with `--waive-verify`, and right before ending the turn.
+**When:** before `ab merge approve`, before `ab build complete` or `ab build abort`, before any command with `--waive-verify`, and right before ending the turn.
 
 **How (read-only — never pass `--ack` here):**
 

@@ -1191,7 +1191,7 @@ impl Supervisor {
             LEASE_RENEW_INTERVAL,
             move |line| log_sink.log(line),
         ));
-        if self.profile.is_none() {
+        {
             // One synchronous finalizer pass after reconciliation, before the first dispatch. Its
             // stop flag follows the shutdown signal (scoped watcher), so a hung adapter or Git
             // child cannot hold up exit.
@@ -1213,9 +1213,13 @@ impl Supervisor {
                 })
             };
             let log_sink = self.log_sink.clone();
-            if let Err(err) = finalizer::finalizer_pass(
+            if let Err(err) = finalizer::pass(
                 &self.repo_root,
                 &self.config,
+                self.profile
+                    .as_ref()
+                    .map(crate::finalize::terminal::Profile::capture)
+                    .as_ref(),
                 &encoded,
                 &self.workers,
                 &stop,
@@ -1307,6 +1311,9 @@ impl Supervisor {
         self.finalizer = Some(finalizer::FinalizerWorker::spawn(
             self.repo_root.clone(),
             self.config.clone(),
+            self.profile
+                .as_ref()
+                .map(crate::finalize::terminal::Profile::capture),
             holder,
             self.workers.clone(),
             self.log_sink.clone(),
@@ -1421,9 +1428,7 @@ impl Supervisor {
         mut wait: F,
     ) -> Result<()> {
         self.startup()?;
-        if self.profile.is_none() {
-            self.start_finalizer();
-        }
+        self.start_finalizer();
         self.start_probe();
         if !self.ready {
             self.ready = true;
@@ -1662,6 +1667,11 @@ impl Supervisor {
                         .collect::<Result<_>>()?;
                     self.config.hooks = p.hooks.clone();
                     self.config.channels = p.channels.clone();
+                    if let Some(worker) = self.finalizer.take() {
+                        worker.stop_and_join();
+                        self.start_finalizer();
+                        self.stop_forge_watch();
+                    }
                 }
                 Ok(false) => {}
             }

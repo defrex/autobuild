@@ -661,22 +661,7 @@ impl Board {
             // Board-only effects, atomic with the commit (moved verbatim from the pre-T-63 path).
 
             if let Some(tid) = build.ticket_id.as_deref() {
-                tx.execute(
-                    "UPDATE tickets
-                 SET status = 'done',
-                     updated_at = CASE WHEN source = 'local' THEN ?2 ELSE updated_at END
-                 WHERE id = ?1",
-                    params![tid, now],
-                )?;
-                tx.execute(
-                    "DELETE FROM ticket_intake_announcements WHERE ticket_id = ?1",
-                    params![tid],
-                )?;
-                tx.execute(
-                    "DELETE FROM leases WHERE resource = ?1 AND holder=?2",
-                    params![format!("ticket:{tid}"), format!("build:{}", build.slug)],
-                )?;
-                newly_unblocked = Self::recompute_local_dependents_tx(&tx, tid, &now)?;
+                newly_unblocked = super::terminal::finish_ticket(&tx, &build, tid, &now)?;
             }
             // Only the compatibility API owns the historical un-tokenized lease.
             if selected.is_none() {
@@ -1235,6 +1220,16 @@ pub(crate) fn run_intake_step_tx(
     tickets_cfg: &TicketsConfig,
     now: &str,
 ) -> Result<Vec<String>> {
+    let announced = announce_tx(tx, owed, tickets_cfg, now)?;
+    cas_step_tx(tx, build_id, FinalizeStep::Intake, STEP_PENDING, STEP_DONE)?;
+    Ok(announced)
+}
+pub(crate) fn announce_tx(
+    tx: &Transaction<'_>,
+    owed: &[String],
+    tickets_cfg: &TicketsConfig,
+    now: &str,
+) -> Result<Vec<String>> {
     let mut announced = Vec::new();
     for id in owed {
         let Some(ticket) = tx
@@ -1260,6 +1255,5 @@ pub(crate) fn run_intake_step_tx(
             announced.push(ticket.id.clone());
         }
     }
-    cas_step_tx(tx, build_id, FinalizeStep::Intake, STEP_PENDING, STEP_DONE)?;
     Ok(announced)
 }

@@ -187,12 +187,19 @@ fn validate(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='build_finalizations')",
             [], |r| r.get(0),
         )?;
-        let pending_cleanup = has_journal
-            && conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM build_finalizations WHERE completed_at IS NULL)",
-                [],
-                |r| r.get::<_, bool>(0),
-            )?;
+        let pending_terminal = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='build_terminals'")?
+            .exists([])?
+            && conn
+                .prepare("SELECT 1 FROM build_terminals WHERE completed_at IS NULL")?
+                .exists([])?;
+        let pending_cleanup = pending_terminal
+            || has_journal
+                && conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM build_finalizations WHERE completed_at IS NULL)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?;
         let busy: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM builds WHERE status NOT IN ('merged','aborted'))
               OR EXISTS(SELECT 1 FROM turn_runs WHERE ended_at IS NULL OR reconcile_hold IS NOT NULL)

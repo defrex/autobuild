@@ -46,6 +46,7 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
+    terminal_profile: Option<crate::finalize::terminal::Profile>,
     selected: Option<crate::board::Change>,
     briefing_channel: String,
     turn_id: Option<String>,
@@ -404,7 +405,16 @@ pub struct ReconcileResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BuildCompleteResponse {
+    pub build: Build,
+    pub landed: Vec<crate::finalize::terminal::Landing>,
+    pub effects_pending: bool,
+    pub warnings: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildAbortResponse {
+    pub landed: Vec<crate::finalize::terminal::Landing>,
+    pub effects_pending: bool,
     pub build: Build,
     pub reason: Option<String>,
     pub cancelled_jobs: usize,
@@ -861,6 +871,7 @@ impl Service {
         let guard = context.writer()?;
         let config = crate::board::director_migration::load(&repo_root)?;
         Ok(Self {
+            terminal_profile: None,
             _ownership: Some(guard),
             checkouts: context.identity.checkouts.values().cloned().collect(),
             identity: (!context.identity.id.is_empty()).then_some(context.identity),
@@ -911,6 +922,7 @@ impl Service {
         config: config::Config,
     ) -> Self {
         Self {
+            terminal_profile: Some(crate::finalize::terminal::Profile::capture(ctx)),
             _ownership: None,
             checkouts: ctx.identity.checkouts.values().cloned().collect(),
             identity: Some(ctx.identity.clone()),
@@ -944,6 +956,7 @@ impl Service {
         let local =
             std::env::var_os("AB_REPO_ROOT").is_none_or(|root| Path::new(&root) == repo_root);
         Ok(Self {
+            terminal_profile: None,
             _ownership: Some(guard),
             checkouts: crate::context::CheckoutBinding::new(&repo_root)
                 .into_iter()
@@ -3613,203 +3626,115 @@ impl Service {
         }
     }
 
-    pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
-        self.require_capability("builds", "abort a build", false)?;
+    fn terminal_board(&self, slug: &str) -> Result<(Board, Build)> {
+        self.require_capability("builds", "finish a build", false)?;
         self.require_owner(slug, false)?;
-        let mut board = self.open_board()?;
-        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
-        let before = board.get_build_by_slug(slug)?.context("unknown build")?;
-        let changes = board.list_changes(&before.id)?;
-        anyhow::ensure!(changes.len() <= 1, "cannot abort a multi-change build");
-        if let [c] = changes.as_slice()
-            && c.owns_worktree
-        {
-            c.check_root(&self.repo_root)?;
+        self.require_pinned_grant("builds")?;
+        let board = self.open_board()?;
+        let build = board.get_build_by_slug(slug)?.context("unknown build")?;
+        Ok((board, build))
+    }
+    pub fn build_complete(&self, slug: &str, summary: &str) -> Result<BuildCompleteResponse> {
+        use crate::finalize::{FinalizePoint, fire_env_point, terminal};
+        let (mut board, b) = self.terminal_board(slug)?;
+        anyhow::ensure!(!summary.trim().is_empty(), "nonblank summary required");
+        fire_env_point(&FinalizePoint::BeforeCommit);
+        board.commit_completion(&b, &self.actor, summary.trim())?;
+        fire_env_point(&FinalizePoint::AfterCommit);
+        let build = board.get_build_by_slug(&b.id)?.context("missing build")?;
+        let landed = terminal::landed(&board, &b.id)?;
+        let ctx = crate::finalize::FinalizeCtx::cli(&crate::finalize::CliGate);
+        if build.completion_mode == "automatic" && build.change_count == 1 {
+            let out = crate::finalize::run_finalization(
+                &mut board,
+                self.finalize_env(),
+                &build.slug,
+                &ctx,
+            )?;
+            return Ok(BuildCompleteResponse {
+                build,
+                landed,
+                effects_pending: !out.finalization_complete,
+                warnings: out.warnings,
+            });
         }
-        let reset = if let Some(tid) = before.ticket_id
-            && board.get_ticket(&tid)?.is_some_and(|t| t.source != "local")
-        {
-            Some(board.reserve_reset(&tid)?)
-        } else {
-            None
-        };
-        let stats = board.abort_snapshot(slug, &self.actor, clean_reason, &changes)?;
-
-        // DB teardown is committed; keep all post-commit Git cleanup and audit-post failures in
-        // `warnings` with explicit context rather than returning an ambiguous generic error.
-        let mut warnings = stats.warnings.clone();
-        let owned = changes.first().filter(|c| c.owns_worktree);
-        let safe = owned.filter(|c| {
-            match c.check_cleanup(
-                &self.repo_root,
-                git::BoundedGit::new(git::LOCAL_GIT_TIMEOUT),
-            ) {
-                Ok(()) => true,
-                Err(err) => {
-                    warnings.push(format!(
-                        "worktree and branch cleanup skipped for `{}`: {err:#}",
-                        c.worktree_path
-                    ));
-                    false
-                }
-            }
-        });
-        let (worktree_removed, branch_deleted) = if let Some(c) = safe {
-            let wt_path = PathBuf::from(&c.worktree_path);
-            let wt_existed = wt_path.exists();
-            let worktree_removed = match git::remove_worktree(&self.repo_root, &wt_path) {
-                Ok(()) => wt_existed,
-                Err(err) => {
-                    warnings.push(format!("worktree cleanup warning: {err}"));
-                    false
-                }
-            };
-
-            let branch_deleted = match git::branch_exists(&self.repo_root, &c.branch) {
-                Ok(true) => match git::delete_branch(&self.repo_root, &c.branch) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        warnings.push(format!("branch cleanup warning: {err}"));
-                        false
-                    }
-                },
-                Ok(false) => false,
-                Err(err) => {
-                    warnings.push(format!(
-                        "branch existence check warning for `{}`: {err}",
-                        c.branch
-                    ));
-                    false
-                }
-            };
-
-            (worktree_removed, branch_deleted)
-        } else {
-            (false, false)
-        };
-
-        let mut audit_body = match clean_reason {
-            Some(r) => format!(
-                "Build `{}` aborted by `{}`: {r}",
-                stats.build.slug, self.actor
-            ),
-            None => format!("Build `{}` aborted by `{}`.", stats.build.slug, self.actor),
-        };
-        for warning in &stats.warnings {
-            audit_body.push('\n');
-            audit_body.push_str(warning);
-        }
-        let attachments: Vec<Attachment> = stats
-            .build
-            .ticket_id
-            .as_ref()
-            .map(|tid| {
-                vec![Attachment {
-                    kind: "ticket".to_string(),
-                    reference: tid.clone(),
-                }]
-            })
-            .unwrap_or_default();
-
-        match board.channel_for_build(&stats.build.id) {
-            Ok(Some(build_ch)) => {
-                if let Err(err) = board.post_message_with_options(
-                    &build_ch,
-                    None,
-                    &self.actor,
-                    &audit_body,
-                    &attachments,
-                    PostOptions {
-                        author_turn: self.turn_id.as_deref(),
-                        ..Default::default()
-                    },
-                ) {
-                    warnings.push(format!(
-                        "audit message post to #{build_ch} failed after build teardown committed: {err}"
-                    ));
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warnings.push(format!(
-                    "build channel lookup for `{}` failed after build teardown committed: {err}",
-                    stats.build.slug
-                ));
-            }
-        }
-        if let Err(err) = board.post_message_with_options(
-            "general",
+        let result = terminal::execute(
+            &mut board,
+            self.finalize_env(),
+            self.terminal_profile.as_ref(),
+            build.clone(),
+            &ctx,
             None,
-            &self.actor,
-            &audit_body,
-            &attachments,
-            PostOptions {
-                build_id: Some(&stats.build.id),
-                author_turn: self.turn_id.as_deref(),
-                ..Default::default()
-            },
-        ) {
-            warnings.push(format!(
-                "audit message post to #general failed after build teardown committed: {err}"
-            ));
+        );
+        let mut state = terminal::state(board.conn(), &b.id)?;
+        if let Err(e) = result {
+            state
+                .stats
+                .warnings
+                .push(format!("completion committed, recovery pending: {e:#}"))
         }
-
-        if let Some(guard) = &reset
-            && stats.ticket_reset
-            && let Some(tid) = stats.build.ticket_id.as_deref()
-        {
-            match board.wire_id(&self.config.tickets, tid).and_then(|id| {
-                let client = self.ticket_adapter_client()?;
-                let res = client.update_guarded(
-                    &TicketUpdateParams {
-                        id: id.clone(),
-                        status: Some("ready".into()),
-                        ..Default::default()
-                    },
-                    || guard.check(tid, &stats.build.id),
-                )?;
-                anyhow::ensure!(
-                    res.value.ticket.id == id,
-                    "adapter returned a different ticket"
-                );
-                Ok(res)
-            }) {
-                Ok(res) => {
-                    if let Ok(reset_ticket) = wire_ticket_to_board(
-                        res.value.ticket,
-                        &self.config.tickets.source,
-                        &self.config.base_branch,
-                    ) {
-                        // Record fresh adapter `updated_at` while preserving the
-                        // `ticket_intake_announcements` abort suppression row (ON CONFLICT DO UPDATE).
-                        let _ = board
-                            .upsert_mirrored_ticket_if_fresh(&reset_ticket, &self.config.tickets);
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "external ticket `{tid}` reset to `ready` failed after build abort committed: {err:#}"
-                    ));
-                }
+        Ok(BuildCompleteResponse {
+            build,
+            landed,
+            effects_pending: state.pending,
+            warnings: state.stats.warnings,
+        })
+    }
+    pub fn build_abort(&self, slug: &str, reason: Option<&str>) -> Result<BuildAbortResponse> {
+        use crate::finalize::{FinalizePoint, fire_env_point, terminal};
+        let (mut board, b) = self.terminal_board(slug)?;
+        let changes = board.list_changes(&b.id)?;
+        let mut reset = None;
+        if b.status == "aborted" {
+            anyhow::ensure!(
+                board
+                    .conn()
+                    .prepare(
+                        "SELECT 1 FROM build_terminals WHERE build_id=? AND completed_at IS NULL"
+                    )?
+                    .exists([&b.id])?,
+                "build `{}` is already aborted",
+                b.slug
+            );
+        } else {
+            if let Some(tid) = &b.ticket_id
+                && board.get_ticket(tid)?.is_some_and(|t| t.source != "local")
+            {
+                reset = Some(board.reserve_reset(tid)?);
             }
+            fire_env_point(&FinalizePoint::BeforeCommit);
+            board.abort_snapshot(slug, &self.actor, reason, &changes)?;
+            fire_env_point(&FinalizePoint::AfterCommit);
         }
-
-        if let Some(mut guard) = reset
-            && let Err(e) = guard.release()
-        {
-            warnings.push(e.to_string());
+        let build = board.get_build_by_slug(&b.id)?.context("missing build")?;
+        let ctx = crate::finalize::FinalizeCtx::cli(&crate::finalize::CliGate);
+        let result = terminal::execute(
+            &mut board,
+            self.finalize_env(),
+            self.terminal_profile.as_ref(),
+            build,
+            &ctx,
+            reset.as_ref(),
+        );
+        let state = terminal::state(board.conn(), &b.id)?;
+        let stats = state.stats;
+        let mut warnings = stats.warnings;
+        if let Err(e) = result {
+            warnings.push(format!("abort committed, recovery pending: {e:#}"))
         }
         Ok(BuildAbortResponse {
             build: stats.build,
-            reason: clean_reason.map(ToString::to_string),
+            reason: state.summary,
             cancelled_jobs: stats.cancelled_jobs,
             cancelled_wakes: stats.cancelled_wakes,
             cancelled_timers: stats.cancelled_timers,
             lease_released: stats.lease_released,
             ticket_reset: stats.ticket_reset,
-            worktree_removed,
-            branch_deleted,
+            worktree_removed: state.cleanup.removed,
+            branch_deleted: state.cleanup.deleted,
             warnings,
+            landed: terminal::landed(&board, &b.id)?,
+            effects_pending: state.pending,
         })
     }
 
@@ -4940,14 +4865,20 @@ impl Service {
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
-        crate::board::coordination::no_pending(board.conn(), &build.id)?;
         let change = self.selected_change(&board, &build)?;
         let build = change.project(build);
         if build.status == "merged" || change.landing_state == "merged" {
             // A4: a retry of an approval whose finalization is still owed resumes it.
-            if let Some(j) = Board::journal_for(board.conn(), &change.id)?
+            let journal = Board::journal_for(board.conn(), &change.id)?;
+            let automatic = build.status == "merged"
+                && build.completion_mode == "automatic"
+                && build.change_count == 1;
+            // Pre-journal automatic history has no approval or SHA to return.
+            anyhow::ensure!(automatic || journal.is_some(), "missing landing journal");
+            if let Some(j) = &journal
                 && !j.is_complete()
             {
+                anyhow::ensure!(automatic, "incomplete change journal");
                 let gate = crate::finalize::CliGate;
                 let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
                 ctx.hooks = hooks;
@@ -4977,7 +4908,6 @@ impl Service {
             }
             // Already merged and finalized: a successful no-op (no posts, lease or
             // finalization), matching `ab merge complete` (forge.md §5.2).
-            let journal = Board::journal_for(board.conn(), &change.id)?;
             let path = match journal.as_ref().and_then(|j| j.source_kind()) {
                 Some(crate::board::finalize::FinalizeSource::LocalMerge) => "local",
                 None if build.pr_number.is_none() => "local",
@@ -4989,6 +4919,7 @@ impl Service {
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
         }
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
         // Preflight active-children guard runs before worktree/receipt checks so parents
         // with stale verify receipts still report the actionable active-children error first.
         let holder = format!("landing:{}:{}", build.id, uuid::Uuid::new_v4());
@@ -5474,6 +5405,22 @@ impl Service {
             .with_context(|| format!("build not found: {slug}"))?;
         let change = self.selected_change(&board, &build)?;
         let build = change.project(build);
+        if change.landing_state == "merged" {
+            let journal = Board::journal_for(board.conn(), &change.id)?;
+            let automatic = build.status == "merged"
+                && build.completion_mode == "automatic"
+                && build.change_count == 1;
+            anyhow::ensure!(
+                automatic || journal.as_ref().is_some_and(|j| j.is_complete()),
+                "missing or incomplete landing journal"
+            );
+            if journal.as_ref().is_none_or(|j| j.is_complete()) {
+                return self.merge_complete_response(
+                    crate::finalize::already_finalized_outcome(build, journal),
+                    false,
+                );
+            }
+        }
         if build.status == "aborted" {
             bail!(
                 "cannot complete merge of `{}`: build is aborted",
@@ -5497,13 +5444,6 @@ impl Service {
             return self.merge_complete_response(out, was_incomplete);
         }
         crate::board::coordination::no_pending(board.conn(), &build.id)?;
-        if change.landing_state == "merged" {
-            let journal = Board::journal_for(board.conn(), &change.id)?;
-            return self.merge_complete_response(
-                crate::finalize::already_finalized_outcome(build, journal),
-                false,
-            );
-        }
         change.check_destination(board.conn(), true)?;
         let shas = if force {
             crate::finalize::FinalizeShas {

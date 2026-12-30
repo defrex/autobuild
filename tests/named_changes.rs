@@ -1275,3 +1275,108 @@ fn upgraded_board_binds_siblings_created_together_in_reverse_order() -> anyhow::
     assert_eq!(child.integration_change_id, Some(target.id));
     Ok(())
 }
+
+#[test]
+fn explicit_closure_requires_complete_signed_delivery() -> anyhow::Result<()> {
+    use autobuild::service::Service;
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let binding = checkout(root);
+    std::fs::write(root.join("autobuild.toml"), "base_branch='main'\n")?;
+    let svc = Service::for_repo(root.to_owned(), "user".into(), None)?;
+    let mut db = svc.open_board()?;
+    let b = db.create_build_with_changes(coord("review", root), &[])?;
+    let complete = || svc.build_complete("review", "Accepted");
+    assert!(svc.build_complete("review", "  ").is_err());
+    assert!(
+        Service::for_repo(root.to_owned(), "lead:review".into(), None)?
+            .build_complete("review", "Accepted")
+            .is_err()
+    );
+    for status in ["merged", "aborted"] {
+        assert!(
+            db.update_build_fields("review", Some(status), None, None, None, None)
+                .is_err()
+        );
+    }
+    db.conn().execute("INSERT INTO change_intents(attempt,token,build_id,name,repository_id,branch,physical_path,request,phase)
+        VALUES('attempt','token',?,'extra','repo','branch','path','{}','reserved')",[&b.id])?;
+    assert!(complete().is_err());
+    db.conn().execute("DELETE FROM change_intents", [])?;
+    let c = db.add_change(&b.id, change("one", &binding))?;
+    assert!(complete().is_err());
+    svc.merge_complete("review", true)?;
+    db.conn()
+        .execute("UPDATE build_finalizations SET merged_sha='fake'", [])?;
+    assert!(complete().is_err());
+    assert!(
+        !db.conn()
+            .prepare("SELECT 1 FROM build_terminals")?
+            .exists([])?
+    );
+    db.conn()
+        .execute("UPDATE build_finalizations SET merged_sha=NULL", [])?;
+    assert!(db.acquire_lease("merge:main", &format!("landing:{}:token", b.id), 60)?);
+    assert!(complete().is_err());
+    assert!(svc.build_abort("review", None).is_err());
+    db.release_lease("merge:main", None)?;
+    let out = complete()?;
+    assert_eq!(out.landed[0].change_id, c.id);
+    assert!(!out.effects_pending);
+    assert_eq!(
+        svc.build_complete("review", "retry")?.build.summary,
+        "Accepted"
+    );
+    assert!(
+        db.update_build_fields("review", Some("active"), None, None, None, None)
+            .is_err()
+    );
+    assert!(svc.build_abort("review", None).is_err());
+    assert!(root.join(".git").exists());
+    assert!(!db.conn().prepare("SELECT 1 FROM tickets")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn completion_serializes_against_registration_and_abort() -> anyhow::Result<()> {
+    use autobuild::service::Service;
+    for abort in [false, true] {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let binding = checkout(root);
+        std::fs::write(root.join("autobuild.toml"), "base_branch='main'\n")?;
+        let user = || Service::for_repo(root.to_owned(), "user".into(), None);
+        let svc = user()?;
+        let mut db = svc.open_board()?;
+        let b = db.create_build_with_changes(coord("race", root), &[])?;
+        let barrier = std::sync::Barrier::new(2);
+        let (completed, other) = std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let runner = user().unwrap();
+                barrier.wait();
+                runner.build_complete("race", "accepted").is_ok()
+            });
+            barrier.wait();
+            let other = if abort {
+                svc.build_abort("race", None).is_ok()
+            } else {
+                db.add_change(&b.id, change("new", &binding)).is_ok()
+            };
+            (task.join().unwrap(), other)
+        });
+        assert_ne!(completed, other);
+        let current = db.get_build_by_slug("race")?.unwrap();
+        assert_eq!(
+            current.status,
+            if completed {
+                "merged"
+            } else if abort {
+                "aborted"
+            } else {
+                "active"
+            }
+        );
+        assert_eq!(current.change_count, if !abort && other { 1 } else { 0 });
+    }
+    Ok(())
+}

@@ -82,7 +82,9 @@ impl Service {
         } else {
             ensure!(repo.is_none_or(|r| r == "default"), "unknown repository");
         }
-        c.check_root(&self.repo_root)?;
+        if c.landing_state != "merged" {
+            c.check_root(&self.repo_root)?;
+        }
         self.selected = Some(c);
         Ok(self)
     }
@@ -120,7 +122,9 @@ impl Service {
             self.selected.as_ref().is_none_or(|old| old.id == c.id),
             "changed selection"
         );
-        c.check_root(&self.repo_root)?;
+        if c.landing_state != "merged" {
+            c.check_root(&self.repo_root)?;
+        }
         Ok(c)
     }
 }

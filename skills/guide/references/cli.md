@@ -182,7 +182,7 @@ ab ticket import .autobuild/tickets --status triage,icebox,ready
 
 ## Builds
 
-Existing checkout commands create a single change. Use `ab build show <slug>` to inspect the Build. With zero or multiple changes, Git fields are null in JSON. You can still post messages and update the summary. Verification, PR updates, write-access jobs and merges require exactly one change. A coordination-only Build can be aborted without Git cleanup.
+Existing checkout commands create a single change. Use `ab build show <slug>` to inspect the Build. With zero or multiple changes, Git fields are null in JSON. You can still post messages and update the summary. Select one change for verification, PR updates, write-access jobs and merges. For planned or multi-change work use Build completion after joint acceptance. Completion and abort also work without changes and accept a profile without selecting a checkout. Inspect `landed`, `effects_pending` and `warnings` in JSON. Run `ab up` to resume pending effects.
 
 ```sh
 ab build start <id>
@@ -194,6 +194,7 @@ ab build update --blocked "<reason>"
 ab build update --unblock
 ab build update --pr <url>
 ab build budget <slug> --add 25
+ab build complete <slug> --summary "<outcome>"
 ab build abort <slug> --reason "<text>"
 ab build reconcile <slug> --assume-dead --reason "<text>"
 ab build reconcile --director --assume-dead --reason "<text>"

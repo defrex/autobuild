@@ -1544,7 +1544,7 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         | Verify { .. }
         | Merge { .. }
         | Build {
-            cmd: BuildCmd::Update { .. },
+            cmd: BuildCmd::Update { .. } | BuildCmd::Complete { .. } | BuildCmd::Abort { .. },
         }
         | Status { .. }
         | Msg {
@@ -1604,6 +1604,21 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     }
     let mut ctx = RuntimeContext::profile(path)?;
     let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
+    if matches!(
+        cli.command,
+        Build {
+            cmd: BuildCmd::Complete { .. } | BuildCmd::Abort { .. }
+        }
+    ) {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return run_repo_command(
+            cli.command,
+            cli.json,
+            Service::for_profile_spawn(&ctx, actor),
+            None,
+        );
+    }
     if let Some((slug, name)) = landing_args(&cli.command)? {
         ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
         let _guard = ctx.writer()?;
@@ -3546,6 +3561,26 @@ fn run_repo_command(
                     std::process::exit(3);
                 }
             }
+            BuildCmd::Complete { slug, summary } => {
+                let res = svc.build_complete(&slug, &summary)?;
+                if cli_json {
+                    print_json(&res)?
+                } else {
+                    println!(
+                        "Completed build `{}` — {}",
+                        res.build.slug, res.build.summary
+                    );
+                    for c in res.landed {
+                        println!("  Landed {c}")
+                    }
+                    if res.effects_pending {
+                        println!("  Terminal effects pending")
+                    }
+                    for w in res.warnings {
+                        eprintln!("warning: {w}")
+                    }
+                }
+            }
             BuildCmd::Abort { slug, reason } => {
                 let res = svc.build_abort(&slug, reason.as_deref())?;
                 if cli_json {
@@ -3560,6 +3595,12 @@ fn run_repo_command(
                         res.worktree_removed,
                         res.branch_deleted
                     );
+                    for c in res.landed {
+                        println!("  Landed {c}")
+                    }
+                    if res.effects_pending {
+                        println!("  Terminal effects pending")
+                    }
                     if res.ticket_reset
                         && let Some(tid) = &res.build.ticket_id
                     {

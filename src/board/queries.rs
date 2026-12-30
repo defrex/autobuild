@@ -2491,6 +2491,7 @@ impl Board {
             }
         }
         let tx = self.write_tx()?;
+        anyhow::ensure!(!tx.prepare("SELECT 1 FROM build_terminals t JOIN builds b ON t.build_id=b.id WHERE b.ticket_id=? AND t.completed_at IS NULL")?.exists([ticket_id])?,"terminal effects pending");
         if let Some(r) = reservation {
             r.commit(&tx, slug, ticket_id, ignore)?;
         } else {
@@ -2724,6 +2725,11 @@ impl Board {
                 row_to_build,
             )
             .with_context(|| format!("build not found: {slug}"))?;
+        anyhow::ensure!(
+            !matches!(status, Some("merged" | "aborted"))
+                && !matches!(existing.status.as_str(), "merged" | "aborted"),
+            "terminal build status requires completion or abort"
+        );
         if let Some(sha) = head_sha {
             let c = super::require_single_change_tx(tx, &existing.id)?;
             tx.execute(
@@ -2846,7 +2852,7 @@ impl Board {
     }
 
     /// Retires a finished build's queued work (shared by abort and merge finalization): queued
-    /// specialist jobs are cancelled, pending timers cancelled, and `lead:<slug>` wakes that are
+    /// specialist jobs are cancelled, pending timers cancelled, and Build assignment wakes that are
     /// `pending` or claimed-but-unstamped (`running`, `claimed_by_turn_id IS NULL`, a launch that
     /// has not committed and will be refused with `BuildFinished`) are marked `done`.
     pub(crate) fn drain_build_work_tx(
@@ -2862,24 +2868,19 @@ impl Board {
              WHERE build_id = ?1 AND status = 'queued'",
             params![build_id, now, job_summary],
         )?;
-        let lead_target: String = tx.query_row(
-            "SELECT lead_instance_id FROM builds WHERE id=?",
-            [build_id],
-            |r| r.get(0),
-        )?;
         let wakes = tx.execute(
             "UPDATE wakes
              SET status = 'done', processed_at = ?2
-             WHERE target_instance_id = ?1
+             WHERE target_instance_id IN (SELECT id FROM instances WHERE build_id=?1)
                AND (status = 'pending' OR (status = 'running' AND claimed_by_turn_id IS NULL))",
-            params![lead_target, now],
+            params![build_id, now],
         )?;
         let channel_id = channel_for_build_conn(tx, build_id)?;
         let timers = tx.execute(
             "UPDATE timers
              SET status = 'cancelled'
-             WHERE status = 'pending' AND (target_instance_id = ?1 OR (?2 IS NOT NULL AND channel_id = ?2))",
-            params![lead_target, channel_id],
+             WHERE status = 'pending' AND (target_instance_id IN (SELECT id FROM instances WHERE build_id=?1) OR (?2 IS NOT NULL AND channel_id = ?2))",
+            params![build_id, channel_id],
         )?;
         Ok(DrainedWork {
             jobs,
@@ -2897,6 +2898,11 @@ impl Board {
         let before = self
             .get_build_by_slug(slug_or_id)?
             .with_context(|| format!("build not found: {slug_or_id}"))?;
+        // This compatibility entry point has no selected repository bindings.
+        anyhow::ensure!(
+            before.change_count <= 1,
+            "use the Service to abort a multi-change build"
+        );
         self.abort_snapshot(slug_or_id, actor, reason, &self.list_changes(&before.id)?)
     }
     pub(crate) fn abort_snapshot(
@@ -2927,44 +2933,56 @@ impl Board {
                     .eq(changes.iter().map(|c| &c.id)),
             "build changes raced abort"
         );
-        let warnings = attempts
+        let existing = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [&before.id],
+            row_to_build,
+        )?;
+        anyhow::ensure!(
+            existing.status != "merged",
+            "cannot abort build `{}`: build is already merged",
+            existing.slug
+        );
+        anyhow::ensure!(
+            existing.status != "aborted",
+            "build `{}` is already aborted",
+            existing.slug
+        );
+        anyhow::ensure!(
+            existing.project_lead_instance_id == before.project_lead_instance_id,
+            "changed Build owner"
+        );
+        super::terminal::check_landing(&tx, &existing)?;
+        let mut warnings = attempts
             .iter()
             .map(|p| p.dismiss(&tx, &before.id, actor))
             .collect::<Result<Vec<_>>>()?;
-
-        let existing = tx
-            .query_row(
-                "SELECT * FROM build_compat WHERE slug = ?1 OR id = ?1",
-                params![slug_or_id],
-                row_to_build,
-            )
-            .optional()?
-            .with_context(|| format!("build not found: {slug_or_id}"))?;
-
-        if existing.status == "merged" {
-            bail!(
-                "cannot abort build `{}`: build is already merged",
-                existing.slug
-            );
-        }
-        if existing.status == "aborted" {
-            bail!("build `{}` is already aborted", existing.slug);
-        }
-
-        let summary = match clean_reason {
-            Some(r) => format!("Aborted by {actor}: {r}"),
-            None => format!("Aborted by {actor}"),
-        };
-        let job_summary = match clean_reason {
-            Some(r) => format!("cancelled: build aborted by {actor}: {r}"),
-            None => format!("cancelled: build aborted by {actor}"),
-        };
-        anyhow::ensure!(
+        for c in changes {
+            let c = super::changes::by_id(&tx, &c.id)?;
+            if c.landing_state == "merged" {
+                continue;
+            }
+            if (c.pr_url.is_some() || c.pr_number.is_some())
+                && !matches!(c.pr_state.as_deref(), Some("closed" | "merged"))
+            {
+                warnings.push(format!(
+                    "{} may still have an outstanding remote PR. Check it manually.",
+                    c.name
+                ));
+            }
             tx.execute(
-                "UPDATE changes SET landing_state='aborted' WHERE build_id=?",
-                [&existing.id]
-            )? <= 1,
-            "cannot abort a multi-change build"
+                "DELETE FROM evidence WHERE kind='queue' AND subject=?",
+                [&c.id],
+            )?;
+            tx.execute("UPDATE changes SET landing_state='aborted',merge_approval_json=NULL,merge_approved_by=NULL,merge_approved_at=NULL,merge_approved_sha=NULL WHERE id=?", [&c.id])?;
+        }
+        let summary = format!(
+            "Aborted by {actor}{}",
+            clean_reason.map(|r| format!(": {r}")).unwrap_or_default()
+        );
+        let job_summary = format!(
+            "cancelled: build aborted by {actor}{}",
+            clean_reason.map(|r| format!(": {r}")).unwrap_or_default()
         );
         let drained =
             Self::drain_build_work_tx(&tx, &existing.id, &existing.slug, &job_summary, &now)?;
@@ -3008,11 +3026,12 @@ impl Board {
             }
         }
 
-        tx.commit()?;
-        let build = self
-            .get_build_by_slug(&existing.id)?
-            .context("build missing after abort")?;
-        Ok(AbortBuildStats {
+        let build = tx.query_row(
+            "SELECT * FROM build_compat WHERE id=?",
+            [&existing.id],
+            row_to_build,
+        )?;
+        let stats = AbortBuildStats {
             warnings,
             build,
             cancelled_jobs,
@@ -3020,7 +3039,10 @@ impl Board {
             cancelled_timers,
             lease_released,
             ticket_reset,
-        })
+        };
+        super::terminal::record(&tx, &stats, actor, clean_reason, &[])?;
+        tx.commit()?;
+        Ok(stats)
     }
 
     pub fn get_active_build_by_branch(
