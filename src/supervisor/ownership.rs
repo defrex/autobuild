@@ -84,6 +84,14 @@ fn acquire(file: File, path: &Path, shared: bool) -> Result<File> {
 fn state_locks(state: &Path) -> PathBuf {
     state.join("artifacts")
 }
+/// Exclude both a live supervisor and ownership transfers during SQLite recovery.
+pub(crate) fn recovery_locks(state: &Path) -> Result<(File, File)> {
+    let dir = state_locks(state);
+    Ok((
+        lock(&dir, "autobuild-supervisor.lock", false)?,
+        lock(&dir, "autobuild-transfer.lock", false)?,
+    ))
+}
 fn resources(id: &Identity) -> BTreeSet<PathBuf> {
     id.checkouts
         .values()

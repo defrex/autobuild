@@ -1611,7 +1611,11 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     {
         bail!("managed turn required")
     }
-    let mut ctx = RuntimeContext::profile(path)?;
+    let mut ctx = if matches!(cli.command, Up { .. }) && !context::managed() {
+        RuntimeContext::profile_for_up(path)?
+    } else {
+        RuntimeContext::profile(path)?
+    };
     if let Ui {
         fixture,
         dump_frame,
@@ -2205,7 +2209,7 @@ fn main() -> Result<()> {
             print_init_refusal(cli.json, &root, &refusal)?;
             exit_flushed(1);
         }
-        let mut ctx = RuntimeContext::legacy(&root)?;
+        let mut ctx = RuntimeContext::legacy_for_up(&root)?;
         use autobuild::first_run::{UpGate, classify, is_pending};
         let gate = classify(&autobuild::config::resolve_layout(&root), is_pending(&root));
         match gate {

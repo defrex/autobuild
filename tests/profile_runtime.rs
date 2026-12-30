@@ -3804,3 +3804,55 @@ fn local_multi_tracker_ticket_operands_are_decoded_once() {
     ]));
     up.stop();
 }
+
+#[test]
+fn up_recovers_uncheckpointed_wal_only_under_lock() {
+    for is_profile in [false, true] {
+        let t = setup();
+        let r = t.path();
+        let api = r.join("api");
+        let cmd = || if is_profile { profile(r) } else { ab(&api) };
+        if !is_profile {
+            ok(ab(&api).arg("init"));
+        }
+        Up::start(&mut cmd(), r).stop();
+        let state = if is_profile {
+            r.join("state")
+        } else {
+            api.join(".autobuild")
+        };
+        let db = state.join("board.db");
+        let wal = state.join("board.db-wal");
+        let shm = state.join("board.db-shm");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TABLE recovery_test AS SELECT 42 AS answer")
+            .unwrap();
+        drop(conn);
+        assert!(wal.metadata().unwrap().len() > 0);
+        if shm.exists() {
+            fs::remove_file(&shm).unwrap();
+        }
+        let bytes = fs::read(&wal).unwrap();
+        assert!(autobuild::context::Identity::read(&state).is_err());
+        let lock = fs::File::open(state.join("artifacts/autobuild-supervisor.lock")).unwrap();
+        lock.try_lock().unwrap();
+        fail(cmd().args(["up", "--no-tui"]));
+        drop(lock);
+        assert!(!shm.exists());
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
+        Up::start(&mut cmd(), r).stop();
+        assert_eq!(
+            rusqlite::Connection::open(db)
+                .unwrap()
+                .query_row("SELECT answer FROM recovery_test", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+    }
+}

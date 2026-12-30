@@ -59,14 +59,27 @@ impl Identity {
         // briefly, never create a missing sidecar or fall back to discovery.
         let start = std::time::Instant::now();
         loop {
-            let result = Self::read_once(state);
+            let result = Self::read_once(state, false);
             if result.is_ok() || start.elapsed() >= std::time::Duration::from_millis(100) {
                 return result;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    fn read_once(state: &Path) -> Result<Option<Self>> {
+    fn read_for_up(state: &Path) -> Result<Option<Self>> {
+        match Self::read(state) {
+            Err(_)
+                if state.join("board.db-wal").is_file()
+                    && !state.join("board.db-shm").try_exists()? =>
+            {
+                let _locks = crate::supervisor::ownership::recovery_locks(state)?;
+                // Repeat every file safety check under lock before allowing SQLite to rebuild SHM.
+                Self::read_once(state, true)
+            }
+            other => other,
+        }
+    }
+    fn read_once(state: &Path, recover: bool) -> Result<Option<Self>> {
         let db = state.join("board.db");
         if !db.try_exists()? && !db.is_symlink() {
             return Ok(None);
@@ -84,11 +97,17 @@ impl Identity {
                 Err(e) => return Err(e.into()),
             }
         }
-        ensure!(
-            !state.join("board.db-wal").try_exists()? || state.join("board.db-shm").is_file(),
-            "missing Board shared memory sidecar"
-        );
-        let conn = board::open_read_only(&db)?;
+        let conn =
+            if state.join("board.db-wal").try_exists()? && !state.join("board.db-shm").is_file() {
+                ensure!(recover, "missing Board shared memory sidecar");
+                use rusqlite::OpenFlags;
+                rusqlite::Connection::open_with_flags(
+                    &db,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?
+            } else {
+                board::open_read_only(&db)?
+            };
         let Some(identity) = board::read_identity(&conn)? else {
             return Ok(None);
         };
@@ -275,6 +294,12 @@ impl RuntimeContext {
     }
 
     pub fn legacy(root: &Path) -> Result<Self> {
+        Self::legacy_context(root, false)
+    }
+    pub fn legacy_for_up(root: &Path) -> Result<Self> {
+        Self::legacy_context(root, true)
+    }
+    fn legacy_context(root: &Path, startup: bool) -> Result<Self> {
         let root = root.canonicalize()?;
         let state = destination(&config::state_dir(&root))?;
         ensure!(
@@ -295,14 +320,21 @@ impl RuntimeContext {
                 pins: String::new(),
             },
             None,
+            startup,
         )
     }
     pub fn profile(file: &Path) -> Result<Self> {
+        Self::profile_context(file, false)
+    }
+    pub fn profile_for_up(file: &Path) -> Result<Self> {
+        Self::profile_context(file, true)
+    }
+    fn profile_context(file: &Path, startup: bool) -> Result<Self> {
         let file = file.canonicalize()?;
         let snapshot = ProfileSnapshot::live(&file, &Default::default())?;
-        Self::from_snapshot(file, snapshot)
+        Self::from_snapshot(file, snapshot, startup)
     }
-    fn from_snapshot(file: PathBuf, snapshot: ProfileSnapshot) -> Result<Self> {
+    fn from_snapshot(file: PathBuf, snapshot: ProfileSnapshot, startup: bool) -> Result<Self> {
         let p = snapshot.current();
         let mut checkouts = BTreeMap::new();
         for name in p.repos.keys() {
@@ -334,10 +366,20 @@ impl RuntimeContext {
                 pins,
             },
             Some(snapshot),
+            startup,
         )
     }
-    fn new(mut identity: Identity, snapshot: Option<ProfileSnapshot>) -> Result<Self> {
-        if let Some(old) = Identity::read(&identity.state)? {
+    fn new(
+        mut identity: Identity,
+        snapshot: Option<ProfileSnapshot>,
+        startup: bool,
+    ) -> Result<Self> {
+        let read = if startup {
+            Identity::read_for_up
+        } else {
+            Identity::read
+        };
+        if let Some(old) = read(&identity.state)? {
             ensure!(
                 old.profile == identity.profile && old.legacy == identity.legacy,
                 "Board belongs to another setup"
@@ -442,7 +484,7 @@ impl RuntimeContext {
         self.fingerprint = next;
         let path = self.identity.profile.clone().unwrap();
         let snapshot = ProfileSnapshot::live(&path, &self.current().live_bindings())?;
-        let candidate = Self::from_snapshot(path, snapshot)?;
+        let candidate = Self::from_snapshot(path, snapshot, false)?;
         ensure!(
             candidate.identity == self.identity,
             "changed Board bindings require a stopped restart"
