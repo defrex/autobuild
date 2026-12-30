@@ -552,6 +552,24 @@ mod pty {
     }
 
     #[test]
+    fn explicit_intake_runner_is_preferred() {
+        let env = Env::new();
+        env.stub_cli("claude");
+        env.stub_cli("codex");
+        let mut doc = autobuild::config::roster::RosterDocument::generated("project-lead")
+            .unwrap()
+            .0;
+        doc["roles"]["project-lead"]
+            .as_table_mut()
+            .unwrap()
+            .insert("runner".into(), "codex".into());
+        env.write_config(&toml::to_string(&doc).unwrap());
+        let run = run_on_pty(&env, &["init"], &[]);
+        assert_eq!(run.code, Some(0), "{}", run.output);
+        assert!(env.launches()[0].starts_with("cli=codex\n"));
+    }
+
+    #[test]
     fn configured_director_runner_is_preferred() {
         let env = Env::new();
         env.stub_cli("claude");

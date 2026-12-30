@@ -669,3 +669,94 @@ fn init_help_names_both_layouts() {
     assert!(help.contains(".autobuild/skills/ab-*"), "{help}");
     assert!(help.contains("personal by default"), "{help}");
 }
+
+#[test]
+fn explicit_checkout_delivery_and_intake() -> anyhow::Result<()> {
+    use autobuild::{
+        board::Board,
+        config::roster::RosterDocument,
+        tui::data::{ChannelReplyState, FeedLoadTarget, HarnessProbe, TuiDataLoader},
+    };
+    for primary in [PERSONAL_PRIMARY, "autobuild.toml"] {
+        let env = Env::new();
+        let root = env.root();
+        git(root, &["branch", "-M", "main"]);
+        let path = root.join(primary);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mut doc = RosterDocument::generated("project-lead")?.0;
+        doc.insert("base_branch".into(), "main".into());
+        let text = toml::to_string(&doc)?;
+        fs::write(
+            path,
+            format!(
+                "{text}\n[roles.project-lead.fallback]\nrunner='codex'\nmodel='reserve'\n[verify]\ncommands=['git diff --exit-code']"
+            ),
+        )?;
+        for _ in 0..2 {
+            env.ok_json(&["--json", "init", "--no-agent"]);
+            assert!(
+                Board::open(&root.join(".autobuild/board.db"))?
+                    .instance("director")?
+                    .is_none()
+            );
+        }
+        if primary != "autobuild.toml" {
+            assert_eq!(git(root, &["status", "--porcelain"]), "");
+        } else {
+            git(root, &["add", "autobuild.toml", ".agents"]);
+            git(root, &["commit", "-qm", "team"]);
+        }
+        let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+        let mut ui = TuiDataLoader::new(root.into());
+        ui.set_harness_probe(HarnessProbe::AllBuiltIn);
+        let mut board = svc.open_board()?;
+        let channels = ["general", "intake", "merges", "escalations"];
+        for ch in channels {
+            svc.msg_post(ch, "@project-lead review", None, &[])?;
+        }
+        let mut check = |state| -> anyhow::Result<()> {
+            for ch in channels {
+                let snap = ui.load_full(Some(&FeedLoadTarget::Channel(ch.into())))?;
+                assert_eq!(snap.loaded_channel_reply_state, state, "{ch}");
+                assert_eq!(snap.intake.unwrap().label, "project-lead");
+                assert!(
+                    snap.dm_harnesses
+                        .iter()
+                        .any(|h| h.runner == "codex" && h.models.iter().any(|m| m.0 == "reserve"))
+                );
+                if state == ChannelReplyState::Idle {
+                    assert!(snap.director_last_seen_at.is_some());
+                }
+            }
+            Ok(())
+        };
+        check(ChannelReplyState::Queued)?;
+        board.claim_wakes_for_target("project-lead")?;
+        board.start_turn_run(None, "project-lead", None, "sh:true", None, None)?;
+        check(ChannelReplyState::Replying)?;
+        for ch in channels {
+            board.post_message(ch, None, "project-lead", "reply", &[])?;
+        }
+        check(ChannelReplyState::Idle)?;
+        let agents = env.ok_json(&["--json", "agent", "list", "--all"]);
+        assert!(
+            agents
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["address"] != "director")
+        );
+        let t = svc.ticket_create("Deliver", "demo", "ready", None)?;
+        let build = svc.build_start(&t.id, Some("demo"), None)?;
+        let wt = Path::new(build.worktree_path.as_deref().unwrap());
+        fs::write(wt.join("delivered"), "ok")?;
+        git(wt, &["add", "delivered"]);
+        git(wt, &["commit", "-qm", "deliver"]);
+        let receipt = svc.verify_build(Some("demo"))?;
+        assert!(receipt.clean && receipt.passed);
+        svc.merge_approve("demo", None, false)?;
+        assert_eq!(board.get_build_by_slug("demo")?.unwrap().status, "merged");
+        assert_eq!(fs::read_to_string(root.join("delivered"))?, "ok");
+    }
+    Ok(())
+}

@@ -620,17 +620,56 @@ fn pending_snapshot_survives_ignore_changes_and_checks_integrity() {
 
 #[test]
 fn migrated_director_lands_pending_verified_build() {
-    let tmp = fixture(true);
+    for personal in [true, false] {
+        for retained in [true, false] {
+            upgrade_pending(personal, retained);
+        }
+    }
+}
+fn upgrade_pending(personal: bool, retained: bool) {
+    let tmp = fixture(personal);
     let root = tmp.path();
-    fs::write(
-        root.join(FILE),
-        format!("base_branch='main'\n[verify]\ncommands=['git diff --exit-code']\n{LEGACY}"),
-    )
-    .unwrap();
+    let file = root.join(if personal { FILE } else { "autobuild.toml" });
+    let private = fs::read(root.join(".autobuild/local.toml")).unwrap();
+    let legacy = if retained {
+        LEGACY.to_string()
+    } else {
+        LEGACY.replace("@director please", "please")
+    };
+    let initial =
+        format!("base_branch='main'\n[verify]\ncommands=['git diff --exit-code']\n{legacy}");
+    fs::write(&file, &initial).unwrap();
+    let skills = root.join(if personal {
+        ".autobuild/skills"
+    } else {
+        ".agents/skills"
+    });
+    let custom = skills.join("ab-director/SKILL.md");
+    let baseline = skills.join(".ab-pristine/ab-director/SKILL.md");
+    for (file, text) in [(&custom, "custom"), (&baseline, "original")] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    if !personal {
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "policy"]);
+    }
     git(root, &["config", "user.name", "test"]);
     git(root, &["config", "user.email", "test@example.org"]);
     restart(root);
     let s = service(root);
+    let dm = s.dm_open("director").unwrap();
+    s.msg_post(&dm.id, "remember this", None, &[]).unwrap();
+    let tick = |time: &str| {
+        let svc = service(root);
+        let mut b = svc.open_board().unwrap();
+        b.take_over_supervisor_lease(None, "test", 30).unwrap();
+        b.tick_schedules(&svc.config, "test", time.parse().unwrap(), &|| false)
+            .unwrap();
+        b.release_supervisor_lease("test").unwrap();
+        b.list_schedule_states().unwrap()[0].fire_count
+    };
+    assert_eq!(tick("2030-01-01T09:59:00Z"), 0);
     let ticket = s.ticket_create("Pending", "test", "ready", None).unwrap();
     let build = s.build_start(&ticket.id, Some("pending"), None).unwrap();
     let wt = Path::new(build.worktree_path.as_deref().unwrap());
@@ -650,11 +689,83 @@ fn migrated_director_lands_pending_verified_build() {
     s.msg_post("merges", "@director merge pending", None, &[])
         .unwrap();
     drop(s);
-    run(root, root, APPLY, true);
+    let review = root.join(".autobuild/review");
+    let cwd = if personal {
+        root
+    } else {
+        git(
+            root,
+            &["worktree", "add", "-qb", "review", review.to_str().unwrap()],
+        );
+        &review
+    };
+    run(
+        root,
+        cwd,
+        "skills upgrade --migrate-roles --plan --json",
+        true,
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+    run(root, cwd, APPLY, true);
+    if !personal {
+        git(cwd, &["commit", "-qam", "reviewed migration"]);
+        git(root, &["merge", "--ff-only", "review"]);
+    }
     restart(root);
-    let mut board = service(root).open_board().unwrap();
+    assert_eq!(tick("2030-01-01T10:00:00Z"), 1);
+    restart(root);
+    assert_eq!(tick("2030-01-01T10:00:00Z"), 1);
+    assert_eq!(fs::read_to_string(custom).unwrap(), "custom");
+    assert_eq!(fs::read_to_string(baseline).unwrap(), "original");
+    assert_eq!(
+        fs::read(root.join(".autobuild/local.toml")).unwrap(),
+        private
+    );
+    let s = service(root);
+    let name = s.config.migrated_name().unwrap();
+    let lead = s.config.roster.as_ref().unwrap().get(name).unwrap();
+    assert_eq!(lead.launch.runner, "codex");
+    assert!(lead.launch.args.is_empty() && lead.launch.model.is_none());
+    assert!(lead.allow.iter().any(|g| g == "merge" || g == "*"));
+    assert_eq!(
+        lead.project_lead
+            .as_ref()
+            .unwrap()
+            .fallback
+            .as_ref()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("PRIVATE")
+    );
+    assert_eq!(s.dm_open(name).unwrap().id, dm.id);
+    let mut board = s.open_board().unwrap();
+    assert_eq!(board.project_leads().unwrap(), [name]);
+    assert_eq!(board.instance(name).unwrap().unwrap().id, "director");
+    assert_eq!(
+        board.read_messages(Some(&dm.id), None, None, 10).unwrap()[0].body,
+        "remember this"
+    );
+    assert_eq!(
+        board
+            .read_messages(Some("ops"), None, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
     let pending = board.get_build_by_slug("pending").unwrap().unwrap();
+    assert_eq!(pending.worktree_path, build.worktree_path);
+    assert_eq!(pending.target_branch, build.target_branch);
     assert_eq!(pending.status, "ready_to_merge");
+    assert_eq!(
+        board
+            .list_pending_wakes(Some("director"))
+            .unwrap()
+            .iter()
+            .filter(|w| w.channel_id.as_deref() == Some("merges"))
+            .count(),
+        1
+    );
     assert_eq!(pending.verify_receipt_id.as_ref(), Some(&receipt.id));
     assert!(
         board

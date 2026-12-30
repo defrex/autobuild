@@ -515,17 +515,31 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
 
     let db_path = board_db_path(repo_root);
     fs::create_dir_all(artifacts_dir(repo_root))?;
-    let explicit = pre.primary_present
-        && crate::config::Config::load(repo_root).is_ok_and(|c| c.roster.is_some());
-    let _board = crate::board::Board::open_for_root(&db_path, explicit, repo_root)?;
-
-    let config_created = if pre.primary_present {
-        false
-    } else {
-        let cfg_path = layout.primary_path();
+    let cfg_path = layout.primary_path();
+    let starter = (!pre.primary_present).then(|| {
         let branch = git::current_branch(repo_root).unwrap_or_else(|_| "main".to_string());
-        let starter =
-            Config::default_toml_for(layout.kind(), &branch, &starter_verify_commands(repo_root));
+        Config::default_toml_for(layout.kind(), &branch, &starter_verify_commands(repo_root))
+    });
+    // Leave a broken installation repairable without inventing an implicit agent.
+    let candidate = match &starter {
+        Some(text) => Config::from_sources_at(
+            &crate::config::ConfigSources {
+                base: Some(text.as_bytes().to_vec()),
+                ..Default::default()
+            },
+            &cfg_path,
+        ),
+        None => Config::load(repo_root),
+    };
+    let _board = match candidate {
+        Ok(config) => {
+            crate::board::Board::open_for_root(&db_path, config.explicit_seed(), repo_root)?
+        }
+        Err(_) => crate::board::Board::open(&db_path)?,
+    };
+
+    let config_created = starter.is_some();
+    if let Some(starter) = starter {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -533,8 +547,7 @@ pub fn run_mechanical(repo_root: &Path, opts: &InitOptions) -> Result<InitRespon
             .with_context(|| format!("failed to write {}", cfg_path.display()))?;
         file.write_all(starter.as_bytes())
             .with_context(|| format!("failed to write {}", cfg_path.display()))?;
-        true
-    };
+    }
 
     let tree = layout.skill_tree();
     let install = skills::install_skills(

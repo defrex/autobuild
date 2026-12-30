@@ -108,11 +108,7 @@ pub(super) fn pass(
     let mut board = if let Some(p) = profile {
         Board::open_bound(&p.identity)?
     } else {
-        Board::open_for_root(
-            &board_db_path(repo_root),
-            config.roster.is_some(),
-            repo_root,
-        )?
+        Board::open_for_root(&board_db_path(repo_root), config.explicit_seed(), repo_root)?
     };
     prune_tombstones(&board, workers);
 

@@ -112,6 +112,15 @@ impl Board {
     pub fn instance(&self, name: &str) -> Result<Option<Instance>> {
         lookup(self.conn(), name)
     }
+    pub fn intake_instance(&self) -> Result<Option<Instance>> {
+        let id: Option<String> =
+            self.conn()
+                .query_row("SELECT intake FROM board_routing", [], |r| r.get(0))?;
+        match id {
+            Some(id) => self.instance(&id),
+            None => Ok(None),
+        }
+    }
     pub(crate) fn is_intake(&self, id: &str) -> Result<bool> {
         Ok(self
             .conn()

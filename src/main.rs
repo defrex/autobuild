@@ -1219,10 +1219,12 @@ fn print_init_summary(
     println!();
 }
 
-/// The coding CLI that hosts an interactive setup session: the configured `[director].runner`
+/// The coding CLI that hosts an interactive setup session: the intake or Project Lead runner
 /// when it is a supported CLI on `PATH`, else the first supported one found.
 fn select_setup_cli(root: &Path) -> Option<(autobuild::init::SetupCli, std::path::PathBuf)> {
-    let preferred = Config::load(root).ok().map(|c| c.director.runner);
+    let preferred = Config::load(root)
+        .ok()
+        .and_then(|c| c.setup_runner().map(str::to_owned));
     let path = std::env::var_os("PATH");
     autobuild::init::select_setup_cli(preferred.as_deref(), path.as_deref())
 }
@@ -2564,10 +2566,10 @@ fn run_repo_command(
                     eprintln!("\n[ab up] shutting down...");
                 })?;
                 eprintln!(
-                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    "[ab up] supervising {} (base_branch={}, {}, max_concurrent_turns={})",
                     svc.repo_root.display(),
                     svc.config.base_branch,
-                    svc.config.director.mode,
+                    svc.config.lead_modes(),
                     svc.config.runtime.max_concurrent_turns
                 );
                 let mut sup = Supervisor::new(svc.repo_root.clone(), svc.config.clone())
@@ -2585,10 +2587,10 @@ fn run_repo_command(
                     supervisor_log_path(&svc.repo_root),
                 );
                 log_sink.log(format!(
-                    "[ab up] supervising {} (base_branch={}, director_mode={:?}, max_concurrent_turns={})",
+                    "[ab up] supervising {} (base_branch={}, {}, max_concurrent_turns={})",
                     svc.repo_root.display(),
                     svc.config.base_branch,
-                    svc.config.director.mode,
+                    svc.config.lead_modes(),
                     svc.config.runtime.max_concurrent_turns
                 ));
 
@@ -2971,9 +2973,14 @@ fn run_repo_command(
                 status["instances"] = serde_json::json!(board.profile_instances()?);
                 print_json(&status)?;
             } else {
+                let legacy_mode = if svc.config.roster.is_none() {
+                    format!(" | director={}", res.director_mode)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Autobuild 2.0 | repo={} | base={} | director={}",
-                    res.repo_root, res.base_branch, res.director_mode
+                    "Autobuild 2.0 | repo={} | base={}{legacy_mode}",
+                    res.repo_root, res.base_branch
                 );
                 for p in &res.project_leads {
                     println!("  Project Lead {p} · {}", p.home);
@@ -3043,7 +3050,9 @@ fn run_repo_command(
                 for j in &res.spawn_runner_overrides {
                     println!("  - spawn {}", format_job_override_line(j));
                 }
-                if let Some(h) = &res.director_fallback_hold {
+                if svc.config.roster.is_none()
+                    && let Some(h) = &res.director_fallback_hold
+                {
                     println!("\n{}", format_hold_line(h, now));
                 }
                 if !res.hooks.is_empty() {

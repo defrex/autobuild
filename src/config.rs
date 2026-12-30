@@ -2196,6 +2196,47 @@ fn validate_routes(
 }
 
 impl Config {
+    pub fn setup_runner(&self) -> Option<&str> {
+        let Some(roles) = &self.roster else {
+            return Some(&self.director.runner);
+        };
+        if let Some(name) = self
+            .intake_responder
+            .as_ref()
+            .or(self.tickets.project_lead.as_ref())
+        {
+            return roles.get(name).map(|r| r.launch.runner.as_str());
+        }
+        let mut leads = roles
+            .iter()
+            .filter(|(_, r)| r.project_lead.is_some() && r.has_bare_instance());
+        let (_, role) = leads.next()?;
+        leads
+            .next()
+            .is_none()
+            .then_some(role.launch.runner.as_str())
+    }
+
+    pub fn lead_modes(&self) -> String {
+        let Some(roles) = &self.roster else {
+            return format!(
+                "director_mode={:?}, health_check_interval_seconds={}",
+                self.director.mode, self.director.health_check_interval_seconds
+            );
+        };
+        let modes = roles
+            .iter()
+            .filter_map(|(name, r)| {
+                let lead = r.project_lead.as_ref()?;
+                Some(format!(
+                    "{name}={:?} (health_check_interval_seconds={})",
+                    lead.mode, lead.health_check_interval_seconds
+                ))
+            })
+            .collect::<Vec<_>>();
+        format!("project_leads=[{}]", modes.join(", "))
+    }
+
     /// Parses and validates one primary's bytes; validation errors name [`CONFIG_FILE`].
     #[cfg(test)]
     pub(crate) fn from_toml_bytes(bytes: &[u8], path: &Path) -> Result<Self> {

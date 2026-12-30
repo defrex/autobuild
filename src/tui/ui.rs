@@ -2071,10 +2071,11 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
 
 #[cfg(test)]
 fn render_message_lines(messages: &[Message], width: usize) -> Vec<Line<'static>> {
-    render_message_lines_inner(messages, width, true, Tz::UTC).lines
+    render_message_lines_inner(None, messages, width, true, Tz::UTC).lines
 }
 
 fn render_message_lines_inner(
+    intake: Option<&super::data::ReplyResponder>,
     messages: &[Message],
     width: usize,
     show_threads: bool,
@@ -2109,7 +2110,16 @@ fn render_message_lines_inner(
             format!("{prefix}{ts} "),
             Style::default().fg(Color::DarkGray),
         )];
-        header_spans.extend(author_header_spans(&m.author));
+        if let Some(r) = intake.filter(|r| r.actor == m.author || r.label == m.author) {
+            header_spans.push(Span::styled(
+                r.label.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            header_spans.extend(author_header_spans(&m.author));
+        }
         if show_threads && let Some(tid) = m.thread_id {
             header_spans.push(Span::styled(
                 format!(" re #{tid}"),
@@ -3807,6 +3817,7 @@ fn render_feed_channel_column(
             msg_area.height,
         );
         let mut lines = render_message_lines_inner(
+            app.intake.as_ref(),
             &app.loaded_channel_messages,
             padded.width as usize,
             !is_general,
@@ -3832,6 +3843,7 @@ fn render_feed_channel_column(
                     })
                     .map(|b| b.slug.as_str());
                 reply_responder_for_channel(
+                    app.intake.as_ref(),
                     cid,
                     channel.and_then(|c| c.peer.as_deref()),
                     lead_slug,
@@ -8948,7 +8960,8 @@ mod tests {
     fn header_attachment_chips_wrap_with_body_indent() {
         // "HH:MM director" (14) + " [image:img_….png]" (33) fits 60; the second chip does not.
         let ts = format_hhmm(&two_chip_message().created_at, Tz::UTC);
-        let lines = render_message_lines_inner(&[two_chip_message()], 60, false, Tz::UTC).lines;
+        let lines =
+            render_message_lines_inner(None, &[two_chip_message()], 60, false, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("{ts} director [image:img_0123456789abcdef.png]")
@@ -8962,7 +8975,8 @@ mod tests {
         assert_eq!(line_text(&lines[2]), "  see screenshots");
 
         // Wide enough: both chips stay on the lead line.
-        let lines = render_message_lines_inner(&[two_chip_message()], 120, false, Tz::UTC).lines;
+        let lines =
+            render_message_lines_inner(None, &[two_chip_message()], 120, false, Tz::UTC).lines;
         assert!(line_text(&lines[0]).ends_with("[image:img_fedcba9876543210.png]"));
         assert_eq!(line_text(&lines[1]), "  see screenshots");
     }
@@ -8973,7 +8987,7 @@ mod tests {
         reply.id = 8;
         reply.thread_id = Some(7);
         let ts = format_hhmm(&reply.created_at, Tz::UTC);
-        let lines = render_message_lines_inner(&[reply], 60, true, Tz::UTC).lines;
+        let lines = render_message_lines_inner(None, &[reply], 60, true, Tz::UTC).lines;
         assert_eq!(
             line_text(&lines[0]),
             format!("  ↳ {ts} director re #7 [image:img_0123456789abcdef.png]")
@@ -9027,12 +9041,12 @@ mod tests {
         msg.author = "external:antigravity".to_string();
         let ts = format_hhmm(&msg.created_at, Tz::UTC);
         let lines =
-            render_message_lines_inner(std::slice::from_ref(&msg), 80, false, Tz::UTC).lines;
+            render_message_lines_inner(None, std::slice::from_ref(&msg), 80, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
 
         // Narrow pane: a single truncated header line within the width.
         let lines =
-            render_message_lines_inner(std::slice::from_ref(&msg), 12, false, Tz::UTC).lines;
+            render_message_lines_inner(None, std::slice::from_ref(&msg), 12, false, Tz::UTC).lines;
         let header = line_text(&lines[0]);
         assert!(header.chars().count() <= 12, "{header:?}");
         assert!(header.ends_with('…'), "{header:?}");
@@ -9040,7 +9054,7 @@ mod tests {
         // Chips wrap onto an indented continuation line; the badge stays intact.
         let mut chipped = two_chip_message();
         chipped.author = "external:antigravity".to_string();
-        let lines = render_message_lines_inner(&[chipped], 40, false, Tz::UTC).lines;
+        let lines = render_message_lines_inner(None, &[chipped], 40, false, Tz::UTC).lines;
         assert_eq!(line_text(&lines[0]), format!("{ts} antigravity [external]"));
         assert!(
             line_text(&lines[1]).starts_with("  [image:"),
@@ -10013,7 +10027,7 @@ mod tests {
                 reference: "ENG-123456789012345678".to_string(),
             },
         ];
-        let lines = render_message_lines_inner(&[msg], 40, false, Tz::UTC);
+        let lines = render_message_lines_inner(None, &[msg], 40, false, Tz::UTC);
         assert_eq!(lines.targets, vec!["ENG-123456789012345678"]);
         assert_eq!(lines.links.len(), 1);
         let seg = lines.links[0];

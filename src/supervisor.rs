@@ -1071,9 +1071,8 @@ impl Supervisor {
                     primary_label.to_string()
                 };
                 self.log_sink.log(format!(
-                    "[ab up] reloaded {files} (director_mode={:?}, health_check_interval_seconds={}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
-                    self.config.director.mode,
-                    self.config.director.health_check_interval_seconds,
+                    "[ab up] reloaded {files} ({}, max_concurrent_turns={}, poll_interval_ms={}, turn_timeout_seconds={}, lease_ttl_seconds={}, review_turns_interval={})",
+                    self.config.lead_modes(),
                     self.config.runtime.max_concurrent_turns,
                     self.config.runtime.poll_interval_ms,
                     self.config.runtime.turn_timeout_seconds,

@@ -1686,6 +1686,7 @@ fn responder_message_wakes(
         let peer = board.get_channel(&wake.channel_id)?.and_then(|c| c.peer);
         let lead_slug = board.build_for_channel(&wake.channel_id)?.map(|b| b.slug);
         if reply_responder_for_channel(
+            Some(&crate::tui::data::ReplyResponder::legacy()),
             &wake.channel_id,
             peer.as_deref(),
             lead_slug.as_deref(),
@@ -3491,6 +3492,7 @@ mod tests {
             for ch in channels {
                 let lead_slug = h.board.build_for_channel(&ch.id).unwrap().map(|b| b.slug);
                 if reply_responder_for_channel(
+                    Some(&crate::tui::data::ReplyResponder::legacy()),
                     &ch.id,
                     None,
                     lead_slug.as_deref(),

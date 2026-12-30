@@ -90,7 +90,8 @@ pub struct TuiDataSnapshot {
     /// Every chat agent `peer -> (runner, model)`, archived or not (ADR 027).
     pub chat_agents: BTreeMap<String, (String, Option<String>)>,
 
-    /// When the Director last posted or worked, for `#general`'s `Pinned · HH:MM` header.
+    pub intake: Option<ReplyResponder>,
+    /// Last intake activity for the Pinned header in general.
     pub director_last_seen_at: Option<String>,
     /// Active runner overrides (ADR 009) and the Director fallback hold, shown in the Briefing.
     pub runner_overrides: Vec<RunnerOverride>,
@@ -409,10 +410,15 @@ impl TuiDataLoader {
         let recent_turns = board.list_turn_runs(None, MAX_GANTT_TURN_RUNS)?;
         // Channel rows share the Gantt's turn horizon: the oldest of the recent turns.
         let channel_turns_since = recent_turns.last().map(|t| t.started_at.clone());
+        let intake = board.intake_instance()?.map(|i| ReplyResponder {
+            actor: i.id,
+            label: i.address,
+        });
+        let intake_id = intake.as_ref().map(|r| r.actor.as_str());
         let mut latest_director_turn_at: Option<String> = None;
         let mut build_turn_runs: BTreeMap<String, Vec<TurnRun>> = BTreeMap::new();
         for turn in recent_turns.into_iter().rev() {
-            if turn.actor == "director" {
+            if Some(turn.actor.as_str()) == intake_id {
                 let ts = turn.ended_at.as_ref().unwrap_or(&turn.started_at);
                 if latest_director_turn_at
                     .as_deref()
@@ -479,6 +485,7 @@ impl TuiDataLoader {
 
         let channel_turns = match channel_turns_since.as_deref() {
             Some(since) => attribute_channel_turns(
+                intake_id,
                 board.list_channel_turns(since, MAX_GANTT_TURN_RUNS)?,
                 &channels,
                 &self.channel_config,
@@ -511,10 +518,13 @@ impl TuiDataLoader {
             supervisor_runtime,
             restart_request,
         } = restart_rows.clone();
-        let director_fallback_hold = board
-            .director_fallback_hold()?
-            .as_ref()
-            .map(DirectorFallbackHold::from_lease);
+        let director_fallback_hold = if config.roster.is_some() {
+            None
+        } else {
+            board.director_fallback_hold()?
+        }
+        .as_ref()
+        .map(DirectorFallbackHold::from_lease);
 
         let mut queued_build_ids: HashSet<String> = HashSet::new();
         for job in board.list_specialist_jobs(None, Some("queued"))? {
@@ -533,11 +543,10 @@ impl TuiDataLoader {
             }
         }
 
-        let director_wakes = board.list_active_wakes("director")?;
-        // Board-backed lookup so the derivation stays correct beyond the display window.
-        let latest_director_msg_id =
-            board.latest_message_id_by_author_since("general", "director", 0)?;
-        // Board-backed too: the Director's last post may be older than the display window.
+        let latest_director_msg_id = match intake_id {
+            Some(id) => board.latest_message_id_by_author_since("general", id, 0)?,
+            None => None,
+        };
         let latest_director_msg_at = latest_director_msg_id
             .map(|id| board.get_message(id))
             .transpose()?
@@ -573,15 +582,8 @@ impl TuiDataLoader {
                             },
                             _ => None,
                         };
-                        loaded_channel_reply_state = if ch.id == "general" {
-                            compute_channel_reply_state(
-                                "general",
-                                "director",
-                                &director_wakes,
-                                &active_turn_runs,
-                                latest_director_msg_id,
-                            )
-                        } else if let Some(r) = reply_responder_for_channel(
+                        loaded_channel_reply_state = if let Some(r) = reply_responder_for_channel(
+                            intake.as_ref(),
                             &ch.id,
                             ch.peer.as_deref(),
                             resolved_build.as_ref().map(|b| b.slug.as_str()),
@@ -597,19 +599,16 @@ impl TuiDataLoader {
                                     &r.actor,
                                 )?);
                             let actor = actor_id.as_str();
-                            let owned_wakes;
-                            let wakes = if actor == "director" {
-                                &director_wakes
+                            let wakes = board.list_active_wakes(actor)?;
+                            let latest = if ch.id == "general" {
+                                latest_director_msg_id
                             } else {
-                                owned_wakes = board.list_active_wakes(actor)?;
-                                &owned_wakes
+                                board.latest_message_id_by_author_since(&ch.id, actor, 0)?
                             };
-                            let latest =
-                                board.latest_message_id_by_author_since(&ch.id, actor, 0)?;
                             compute_channel_reply_state(
                                 &ch.id,
                                 actor,
-                                wakes,
+                                &wakes,
                                 &active_turn_runs,
                                 latest,
                             )
@@ -697,6 +696,7 @@ impl TuiDataLoader {
             ticket_links,
             channels,
             active_turn_runs,
+            intake,
             director_last_seen_at,
             runner_overrides,
             build_runner_overrides,
@@ -863,11 +863,20 @@ fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {
 
 /// The actor whose reply a channel's inline indicator tracks, mirroring post wake routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReplyResponder {
+pub struct ReplyResponder {
     /// Wake target / turn actor / message author (`director` or `lead:<slug>`).
     pub actor: String,
     /// Short label shown in the indicator (`director`, `lead`, or the custom role name).
     pub label: String,
+}
+
+impl ReplyResponder {
+    pub(crate) fn legacy() -> Self {
+        Self {
+            actor: "director".into(),
+            label: "director".into(),
+        }
+    }
 }
 
 /// `Service::dm_open` as `user` for the repository at `repo_root`; returns the DM channel id.
@@ -945,22 +954,39 @@ pub(crate) fn dm_harnesses(config: &crate::config::Config, probe: &HarnessProbe)
             uses.push((runner.to_string(), m.to_string(), at));
         }
     };
-    add(
-        &config.director.runner,
-        config.director.model.as_ref(),
-        "director".into(),
-    );
-    if let Some(f) = &config.director.fallback {
-        add(&f.runner, f.model.as_ref(), "director.fallback".into());
-    }
-    let default_runner = config
-        .roles
-        .get("default")
-        .and_then(|r| r.runner.clone())
-        .unwrap_or_else(|| "claude".into());
-    for (name, role) in &config.roles {
-        let runner = role.runner.as_deref().unwrap_or(&default_runner);
-        add(runner, role.model.as_ref(), format!("roles.{name}"));
+    if let Some(roles) = &config.roster {
+        for (name, role) in roles.iter() {
+            add(
+                &role.launch.runner,
+                role.launch.model.as_ref(),
+                format!("roles.{name}"),
+            );
+            if let Some(f) = role.project_lead.as_ref().and_then(|p| p.fallback.as_ref()) {
+                add(
+                    &f.runner,
+                    f.model.as_ref(),
+                    format!("roles.{name}.fallback"),
+                );
+            }
+        }
+    } else {
+        add(
+            &config.director.runner,
+            config.director.model.as_ref(),
+            "director".into(),
+        );
+        if let Some(f) = &config.director.fallback {
+            add(&f.runner, f.model.as_ref(), "director.fallback".into());
+        }
+        let default_runner = config
+            .roles
+            .get("default")
+            .and_then(|r| r.runner.clone())
+            .unwrap_or_else(|| "claude".into());
+        for (name, role) in &config.roles {
+            let runner = role.runner.as_deref().unwrap_or(&default_runner);
+            add(runner, role.model.as_ref(), format!("roles.{name}"));
+        }
     }
     crate::board::chat_agents::CHAT_HARNESSES
         .iter()
@@ -1034,6 +1060,7 @@ pub(crate) fn active_channel_config(
 /// a DM (`peer` = its `channels.peer`, ADR 025) → the peer (`lead` label for `lead:<slug>`);
 /// anything else → `None`. `configured` holds [`active_channel_config`] responders.
 pub(crate) fn reply_responder_for_channel(
+    intake: Option<&ReplyResponder>,
     channel_id: &str,
     peer: Option<&str>,
     lead_slug: Option<&str>,
@@ -1056,10 +1083,7 @@ pub(crate) fn reply_responder_for_channel(
         });
     }
     if REPO_CHANNELS.contains(&channel_id) {
-        return Some(ReplyResponder {
-            actor: "director".to_string(),
-            label: "director".to_string(),
-        });
+        return intake.cloned();
     }
     if let Some(responder) = configured
         .get(channel_id)
@@ -1081,6 +1105,7 @@ pub(crate) fn reply_responder_for_channel(
 /// actor. Anything else is dropped. Unknown or archived channel ids are kept; the renderer only
 /// draws rows for channels it lists.
 pub(crate) fn attribute_channel_turns(
+    intake: Option<&str>,
     turns: Vec<crate::board::ChannelTurn>,
     channels: &[TuiChannelSummary],
     configured: &BTreeMap<String, crate::config::ChannelConfig>,
@@ -1089,7 +1114,7 @@ pub(crate) fn attribute_channel_turns(
     for ct in turns {
         let homes: Vec<String> = if !ct.claimed_channels.is_empty() {
             ct.claimed_channels
-        } else if ct.turn.actor == "director" {
+        } else if Some(ct.turn.actor.as_str()) == intake {
             vec!["general".to_string()]
         } else {
             let responder_channels: Vec<String> = configured
@@ -2104,7 +2129,12 @@ mod tests {
     #[test]
     fn attribute_channel_turns_falls_back_to_general_for_the_director() {
         let (channels, config) = attribution_fixture();
-        let map = attribute_channel_turns(vec![ch_turn("d", "director", &[])], &channels, &config);
+        let map = attribute_channel_turns(
+            Some("director"),
+            vec![ch_turn("d", "director", &[])],
+            &channels,
+            &config,
+        );
         // Not the Director's chat, and not a custom channel it responds to.
         assert_eq!(
             attributed_ids(&map),
@@ -2115,7 +2145,12 @@ mod tests {
     #[test]
     fn attribute_channel_turns_falls_back_to_responder_channels_for_a_reactive_role() {
         let (channels, config) = attribution_fixture();
-        let map = attribute_channel_turns(vec![ch_turn("f", "feedback", &[])], &channels, &config);
+        let map = attribute_channel_turns(
+            Some("director"),
+            vec![ch_turn("f", "feedback", &[])],
+            &channels,
+            &config,
+        );
         assert_eq!(
             attributed_ids(&map),
             BTreeMap::from([("user-feedback", vec!["f"])])
@@ -2126,6 +2161,7 @@ mod tests {
     fn attribute_channel_turns_falls_back_to_the_chat_for_a_chat_agent() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("c", "claude-1", &[]),
                 ch_turn("nobody", "ghost", &[]),
@@ -2144,6 +2180,7 @@ mod tests {
     fn attribute_channel_turns_claimed_channels_beat_the_fallback() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("d", "director", &["intake"]),
                 ch_turn("dm", "director", &["dm-director"]),
@@ -2161,6 +2198,7 @@ mod tests {
     fn attribute_channel_turns_multi_channel_turn_appears_on_each() {
         let (channels, config) = attribution_fixture();
         let map = attribute_channel_turns(
+            Some("director"),
             vec![
                 ch_turn("a", "director", &["general", "merges"]),
                 ch_turn("bb", "director", &["general"]),
@@ -2543,10 +2581,34 @@ mod tests {
     }
 
     #[test]
+    fn repo_channels_require_an_intake_instance() {
+        let reactive = ReplyResponder {
+            actor: "triage".into(),
+            label: "triage".into(),
+        };
+        for ch in REPO_CHANNELS {
+            assert_eq!(
+                reply_responder_for_channel(None, ch, None, None, &Default::default()),
+                None
+            );
+            assert_eq!(
+                reply_responder_for_channel(Some(&reactive), ch, None, None, &Default::default()),
+                Some(reactive.clone())
+            );
+        }
+    }
+
+    #[test]
     fn reply_responder_maps_repo_channels_to_director_and_build_channels_to_lead() {
         for ch in ["general", "intake", "merges", "escalations"] {
             assert_eq!(
-                reply_responder_for_channel(ch, None, None, &Default::default()),
+                reply_responder_for_channel(
+                    Some(&ReplyResponder::legacy()),
+                    ch,
+                    None,
+                    None,
+                    &Default::default()
+                ),
                 Some(ReplyResponder {
                     actor: "director".to_string(),
                     label: "director".to_string(),
@@ -2557,7 +2619,13 @@ mod tests {
         // A build channel maps through its linked build's slug under any name (ADR 028).
         for ch in ["foo", "build-foo"] {
             assert_eq!(
-                reply_responder_for_channel(ch, None, Some("foo"), &Default::default()),
+                reply_responder_for_channel(
+                    Some(&ReplyResponder::legacy()),
+                    ch,
+                    None,
+                    Some("foo"),
+                    &Default::default()
+                ),
                 Some(ReplyResponder {
                     actor: "lead:foo".to_string(),
                     label: "lead".to_string(),
@@ -2567,15 +2635,33 @@ mod tests {
         }
         // A `build-` name with no linked build is not a build channel.
         assert_eq!(
-            reply_responder_for_channel("build-foo", None, None, &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "build-foo",
+                None,
+                None,
+                &Default::default()
+            ),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("build-", None, Some(""), &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "build-",
+                None,
+                Some(""),
+                &Default::default()
+            ),
             None
         );
         assert_eq!(
-            reply_responder_for_channel("random", None, None, &Default::default()),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "random",
+                None,
+                None,
+                &Default::default()
+            ),
             None
         );
     }
@@ -2604,18 +2690,39 @@ mod tests {
         }
         let active = active_channel_config(&config);
         assert_eq!(
-            reply_responder_for_channel("user-feedback", None, None, &active),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "user-feedback",
+                None,
+                None,
+                &active
+            ),
             Some(ReplyResponder {
                 actor: "feedback".into(),
                 label: "feedback".into(),
             })
         );
         assert_eq!(
-            reply_responder_for_channel("quiet", None, None, &active),
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "quiet",
+                None,
+                None,
+                &active
+            ),
             None
         );
         // A raw (unnormalized) map would wrongly attribute the disabled role.
-        assert!(reply_responder_for_channel("quiet", None, None, &config.channels).is_some());
+        assert!(
+            reply_responder_for_channel(
+                Some(&ReplyResponder::legacy()),
+                "quiet",
+                None,
+                None,
+                &config.channels
+            )
+            .is_some()
+        );
     }
 
     #[test]

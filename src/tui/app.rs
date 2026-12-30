@@ -442,6 +442,7 @@ pub struct App {
     pub active_turn_runs: Vec<TurnRun>,
 
     // `#general` freshness for its Pinned header
+    pub intake: Option<crate::tui::data::ReplyResponder>,
     pub director_last_seen_at: Option<String>,
     pub runner_overrides: Vec<RunnerOverride>,
     pub build_runner_overrides: Vec<BuildRunnerOverride>,
@@ -621,6 +622,7 @@ impl App {
             ticket_aliases: Default::default(),
             channels: Vec::new(),
             active_turn_runs: Vec::new(),
+            intake: Some(crate::tui::data::ReplyResponder::legacy()),
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
@@ -769,6 +771,7 @@ impl App {
         self.ticket_aliases = snap.ticket_links;
         self.channels = snap.channels;
         self.active_turn_runs = snap.active_turn_runs;
+        self.intake = snap.intake;
         self.director_last_seen_at = snap.director_last_seen_at;
         self.runner_overrides = snap.runner_overrides;
         self.build_runner_overrides = snap.build_runner_overrides;
@@ -3979,6 +3982,7 @@ mod tests {
             dm_reactive_roles: Vec::new(),
             dm_harnesses: Vec::new(),
             chat_agents: BTreeMap::new(),
+            intake: Some(crate::tui::data::ReplyResponder::legacy()),
             director_last_seen_at: None,
             runner_overrides: Vec::new(),
             build_runner_overrides: Vec::new(),
