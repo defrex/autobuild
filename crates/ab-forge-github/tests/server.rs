@@ -1152,3 +1152,17 @@ fn mechanical_status_is_opt_in_paginated_and_skips_terminal_prs() {
     assert!(r["merge_status"].is_null());
     assert_eq!(a.mock.log().len(), 1);
 }
+
+#[test]
+fn matching_sha_does_not_authorize_a_different_source_or_target() {
+    let m = MockForge::new();
+    m.state().pulls.insert(1, pull(1, "ab/x", "h1"));
+    let mut a = adapter(m);
+    for field in ["expected_head_branch", "expected_base_branch"] {
+        let mut params = merge_params("h1");
+        params[field] = json!("foreign");
+        let r = a.call("pr.merge", params);
+        assert!(r["error"].is_object(), "{r}");
+    }
+    assert!(mutations(&a.mock).is_empty());
+}

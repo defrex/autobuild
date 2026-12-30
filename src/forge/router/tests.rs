@@ -427,3 +427,140 @@ fn match_precedence_build_id_then_pr_number_then_branch() {
     assert_eq!(m(None, None, "ab/nope"), None);
     let _ = other;
 }
+
+#[test]
+fn same_branch_and_number_are_independent_across_watches() -> anyhow::Result<()> {
+    use crate::board::{BuildCoordination, NewChange};
+    use crate::context::CheckoutBinding;
+    let d = TempDir::new()?;
+    let home = d.path();
+    let mut db = Board::open_and_init(&home.join("board.db"))?;
+    let mut repos = Vec::new();
+    for name in ["api", "web"] {
+        let path = home.join(name);
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&path)
+                .status()?
+                .success()
+        );
+        repos.push(CheckoutBinding::new(&path)?);
+    }
+    let changes: Vec<_> = ["api", "web"]
+        .into_iter()
+        .zip(&repos)
+        .map(|(name, checkout)| NewChange {
+            name,
+            checkout,
+            branch: "feature",
+            target_branch: "main",
+            worktree_path: &checkout.main_root,
+            head_sha: None,
+            owns_worktree: false,
+            integration_change_id: None,
+        })
+        .collect();
+    let b = db.create_build_with_changes(
+        BuildCoordination {
+            slug: "shop",
+            ticket_id: None,
+            lead_home: home,
+            turns_budget: 12,
+            owner: None,
+            inherited: None,
+        },
+        &changes,
+    )?;
+    let api = db.get_change(&b.id, "api")?.unwrap();
+    let web = db.get_change(&b.id, "web")?.unwrap();
+    let cfg = Config::default();
+    let watch = |idx: usize| RouteCtx {
+        repo_root: &repos[idx].main_root,
+        config: &cfg,
+        guard: None,
+        adapter_name: "fake",
+        nudge: None,
+        log: &|_| {},
+    };
+    let mut diag = DiagState::default();
+    for (idx, id) in [(0, &api.id), (1, &web.id)] {
+        let event = ForgeEvent::CiStatus(EventCiStatus {
+            build_id: Some(id.clone()),
+            branch: "feature".into(),
+            head_sha: "abc".into(),
+            pr_number: Some(42),
+            state: CiState::Passed,
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                route_event(&mut db, &watch(idx), &mut diag, &event)?,
+                RouteOutcome::Routed
+            );
+        }
+    }
+    assert_eq!(bodies(&db, "shop").len(), 2);
+    let mut merged = EventPrMerged {
+        build_id: Some(api.id.clone()),
+        branch: "feature".into(),
+        target_branch: "main".into(),
+        pr_number: Some(42),
+        head_sha: Some("abc".into()),
+        ..Default::default()
+    };
+    for (idx, bad) in [
+        (1, merged.clone()),
+        (
+            0,
+            EventPrMerged {
+                head_sha: Some("stale".into()),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                pr_number: Some(43),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                target_branch: "elsewhere".into(),
+                ..merged.clone()
+            },
+        ),
+        (
+            0,
+            EventPrMerged {
+                build_id: Some(b.id.clone()),
+                ..merged.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            route_pr_merged(&mut db, &watch(idx), &bad)?,
+            RouteOutcome::Dropped
+        );
+    }
+    merged.merge_commit_sha = Some("landed".into());
+    for _ in 0..2 {
+        assert_eq!(
+            route_pr_merged(&mut db, &watch(0), &merged)?,
+            RouteOutcome::Routed
+        );
+    }
+    assert_eq!(
+        db.get_change(&b.id, "api")?.unwrap().landing_state,
+        "merged"
+    );
+    assert_eq!(
+        db.get_change(&b.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    let j = Board::journal_for(db.conn(), &api.id)?.unwrap();
+    assert!(j.approval.receipt_id.is_none() && j.is_complete());
+    Ok(())
+}

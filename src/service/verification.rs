@@ -34,7 +34,7 @@ impl Board {
                 rusqlite::params![turn, actor, build.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .context("stale or foreign verification turn")?;
+            .context("stale or foreign verification turn: a running writer may only update its own build")?;
         if kind == "lead" {
             ensure!(
                 db.prepare("SELECT 1 FROM builds WHERE id=? AND lead_instance_id=?")?
@@ -194,17 +194,7 @@ fn run(
             "verification actor belongs to another Build"
         );
     }
-    let assigned = board.assigned_change(actor, turn, &build)?;
-    ensure!(
-        name.is_none() || assigned.is_none() || name == assigned.as_deref(),
-        "conflicting assigned change"
-    );
-    let change = match name.or(assigned.as_deref()) {
-        Some(n) => board.get_change(&build.id, n)?.context("unknown change")?,
-        None => board
-            .single_change(&build.id)
-            .context("verification requires one change or --change NAME")?,
-    };
+    let change = select(board, actor, turn, &build, name)?;
     let (key, checkout, config, label, child) = match setup {
         Setup::Checkout(s) => (
             "default",
@@ -339,6 +329,26 @@ pub(super) fn merge_evidence(
     Ok((head_sha, receipt_id))
 }
 
+pub(super) fn select(
+    board: &Board,
+    actor: &str,
+    turn: Option<&str>,
+    build: &Build,
+    name: Option<&str>,
+) -> Result<Change> {
+    let assigned = board.assigned_change(actor, turn, build)?;
+    ensure!(
+        name.is_none() || assigned.is_none() || name == assigned.as_deref(),
+        "conflicting assigned change"
+    );
+    let change = match name.or(assigned.as_deref()) {
+        Some(n) => board.get_change(&build.id, n)?.context("unknown change")?,
+        None => board
+            .single_change(&build.id)
+            .context("operation requires one change or --change NAME")?,
+    };
+    Ok(change)
+}
 #[cfg(test)]
 mod tests {
     use super::actor_build;

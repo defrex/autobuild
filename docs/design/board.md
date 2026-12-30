@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Landing a named change
+
+The landing commit selects a change by immutable ID, rechecks the PR binding and records a signed journal. For explicit completion or several changes, settle the row immediately with Build effects inapplicable. Keep ticket claims, jobs, dependents and worktrees intact. Serialize target writes by repository and branch, and fence registration against a source currently landing. Invalidate only the bound parent change and notify its Build Lead once.
+
 ### Specialist bindings
 
 Store the root instance ID, Build ID and nullable change ID on every job. A successor must match all three, role and write access. Resolve duplicate and latest-attempt checks by Build, role and nullable change. Record the launch directory in `instance_home_pins` and the selected worktree pin and resource in `specialist_targets`. Upgrade with the supervisor stopped. Match historical homes to unambiguous changes, keep unbound readers and refuse unresolved live writers.

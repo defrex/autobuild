@@ -26,6 +26,10 @@ You execute **reactively**: each wake is a fresh turn reconstructed from your Bu
 A resumed turn opens with a `session resumed` notice and lists only the messages that arrived since your interrupted turn; act on those and do not redo work your earlier session already finished.
 Exit cleanly once you have taken the next step(s).
 
+## Named changes
+
+Inspect `ab worktree list --build <slug>`. Substitute the actual source branch for `ab/<slug>` in every Git and PR example below. Use each change’s repository and target. Never put closing keywords such as `Closes #N` in an intermediate PR. Use `Refs #N`. Select the same name for `ab verify --change <name>` and `ab build update --change <name> --pr <url>`.
+
 ## Default Build Lifecycle
 
 1. **Plan & Plan Review:**
@@ -151,7 +155,7 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
   An explicit instruction like that always wins over the repo's provider.
 - **Push and open the PR** once verify and code review pass (or earlier as a draft if the repo's SOP prefers).
   You or `coder` run `git push -u origin ab/<slug>` (after any rebase or amend use `git push --force-with-lease origin ab/<slug>`; never a bare `--force`).
-  Then open it with `gh pr create --base <target> --head ab/<slug>`, with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a ticket reference (e.g. `Closes #N` when the tracker supports it).
+  Then open it with `gh pr create --base <target> --head ab/<slug>`, with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a neutral ticket reference (e.g. `Refs #N`).
   Record it with `ab build update --pr <url>`.
   Autobuild also auto-attaches a PR it finds for `ab/<slug>`.
 - **Only the verified `HEAD` may be the PR head.**

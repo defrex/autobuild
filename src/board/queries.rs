@@ -2192,6 +2192,12 @@ impl Board {
         let now_str = now.to_rfc3339();
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
+        // Secondary target and physical leases belong to the same unique landing
+        // attempt. Once its writer lease expires the inherited flock still fences Git.
+        if holder.starts_with("landing:") || holder.starts_with("finalize-parent|") {
+            tx.execute("DELETE FROM leases WHERE (holder LIKE 'landing:%' OR holder LIKE 'finalize-parent|%')
+              AND holder IN (SELECT holder FROM leases WHERE resource LIKE 'worktree-write:%' AND expires_at<=?)",[&now_str])?;
+        }
         if resource.starts_with("worktree-write:") && super::specialists::busy(&tx, resource)? {
             return Ok(false);
         }
@@ -3028,7 +3034,7 @@ impl Board {
     ) -> Result<Vec<Build>> {
         let mut stmt = self.conn().prepare(
             "SELECT * FROM build_compat
-             WHERE id IN (SELECT build_id FROM changes WHERE target_branch=?1 AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2))
+             WHERE id IN (SELECT build_id FROM changes WHERE target_branch=?1 AND landing_state IN ('active','queued') AND repository_id=(SELECT repository_id FROM build_compat WHERE id=?2))
                AND id != ?2
                AND status NOT IN ('merged', 'aborted')
              ORDER BY slug ASC",
@@ -3050,7 +3056,7 @@ impl Board {
         let tx = self.write_tx()?;
         let update = Self::record_integration_child_merged_tx(
             &tx,
-            parent_build_id,
+            &super::require_single_change_tx(&tx, parent_build_id)?.id,
             Some(new_head_sha),
             &now,
         )?;
@@ -3064,10 +3070,12 @@ impl Board {
     /// nothing proves which SHA its worktree now has).
     pub(crate) fn record_integration_child_merged_tx(
         tx: &Transaction<'_>,
-        parent_build_id: &str,
+        parent_change_id: &str,
         new_head: Option<&str>,
         now: &str,
     ) -> Result<IntegrationLandingUpdate> {
+        let change = super::changes::by_id(tx, parent_change_id)?;
+        let parent_build_id = &change.build_id;
         let parent = tx
             .query_row(
                 "SELECT * FROM build_compat WHERE id = ?1",
@@ -3077,7 +3085,7 @@ impl Board {
             .optional()?
             .with_context(|| format!("parent build not found: {parent_build_id}"))?;
 
-        let change = super::require_single_change_tx(tx, &parent.id)?;
+        super::forge::invalidate_queued_marker_tx(tx, &change.id)?;
         let previous_verify_status = change.verify_status;
         let verify_invalidated = previous_verify_status != "none"
             && new_head.is_none_or(|h| change.verify_sha.as_deref() != Some(h));
@@ -3086,14 +3094,10 @@ impl Board {
         verify_sha=CASE WHEN ?3 THEN NULL ELSE verify_sha END,verify_receipt_id=CASE WHEN ?3 THEN NULL ELSE verify_receipt_id END WHERE id=?1",params![change.id,new_head,verify_invalidated])?;
         tx.execute("UPDATE builds SET status=CASE WHEN status='ready_to_merge' AND ? THEN 'active' ELSE status END,updated_at=? WHERE id=?",params![head_changed||verify_invalidated,now,parent.id])?;
         let mut stmt = tx.prepare(
-            "SELECT slug, status FROM build_compat
-             WHERE target_branch = ?1 AND repository_id=?3
-               AND id != ?2
-               AND status != 'aborted'
-             ORDER BY slug ASC",
-        )?;
+            "SELECT CASE WHEN b.change_count=1 THEN b.slug ELSE b.slug||'/'||c.name END,c.landing_state
+             FROM changes c JOIN build_compat b ON b.id=c.build_id WHERE c.target_branch=? AND c.id<>? AND c.repository_id=? AND c.landing_state!='aborted' AND b.status!='aborted' ORDER BY b.slug,c.name")?;
         let child_rows = stmt.query_map(
-            params![parent.branch, parent.id, change.repository_id],
+            params![change.branch, change.id, change.repository_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
 

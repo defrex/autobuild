@@ -1432,6 +1432,9 @@ mod tests {
         "gh pr view <url> --comments",
         "verification evidence",
         "Closes #N",
+        "Never put closing keywords",
+        "Refs #N",
+        "ab build update --change <name> --pr <url>",
     ];
 
     /// Words that would tie a shipped SOP to this repository (or to one forge layout).

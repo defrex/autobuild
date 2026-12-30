@@ -110,7 +110,7 @@ pub(crate) fn active_parent(
     repo: &str,
     target: &str,
 ) -> Result<Option<String>> {
-    let mut q=db.prepare("SELECT c.id FROM changes c JOIN builds b ON c.build_id=b.id WHERE b.id<>? AND repository_id=? AND branch=? AND status NOT IN ('merged','aborted')")?;
+    let mut q=db.prepare("SELECT c.id FROM changes c JOIN builds b ON c.build_id=b.id WHERE b.id<>? AND repository_id=? AND branch=? AND c.landing_state IN ('active','queued') AND status NOT IN ('merged','aborted')")?;
     let mut rows = q.query_map(params![build, repo, target], |r| r.get(0))?;
     let id = rows.next().transpose()?;
     ensure!(
@@ -207,6 +207,11 @@ pub(crate) fn insert(
             "unselected change repository"
         );
     }
+    ensure!(
+        !db.prepare("SELECT 1 FROM leases WHERE resource=? AND expires_at>?")?
+            .exists(params![source_fence(repo, c.target_branch), now_rfc3339()])?,
+        "integration target is landing"
+    );
     let inferred = if legacy {
         active_parent(db, build, repo, c.target_branch)?
     } else {
@@ -588,7 +593,7 @@ impl Board {
             .conn()
             .prepare(
                 "SELECT 1 FROM changes c JOIN builds b ON b.id=c.build_id
-             WHERE c.repository_id=? AND c.branch=? AND b.status NOT IN ('merged','aborted')",
+             WHERE c.repository_id=? AND c.branch=? AND c.landing_state IN ('active','queued') AND b.status NOT IN ('merged','aborted')",
             )?
             .exists(params![
                 repo.to_str().context("invalid repository path")?,
@@ -622,14 +627,12 @@ impl Board {
             "integration destination changed"
         );
         let Some(id) = active else { return Ok(None) };
-        let parent = self
-            .conn()
-            .query_row(
-                "SELECT * FROM build_compat WHERE change_id=?",
-                [id],
-                super::queries::row_to_build,
-            )
-            .context("unsupported multi-change parent")?;
+        let c = by_id(self.conn(), &id)?;
+        super::coordination::no_pending(self.conn(), &c.build_id)?;
+        let parent = c.project(
+            self.get_build_by_slug(&c.build_id)?
+                .context("missing parent")?,
+        );
         Ok(Some(parent))
     }
 }
@@ -698,7 +701,7 @@ pub(crate) fn available(tx: &Connection, build: &str) -> Result<()> {
                    AND (j.status IN ('queued','running') OR t.reconcile_hold IS NOT NULL))
              AND NOT EXISTS (
                  SELECT 1 FROM leases WHERE (expires_at>? OR holder LIKE 'orphan-hold:%') AND
-                   (holder='merge:'||b.slug OR resource IN ('worktree-write:'||b.slug,'finalize:'||b.slug)))"
+                   (holder='merge:'||b.slug OR instr(holder,'landing:'||b.id||':')=1 OR resource IN ('worktree-write:'||b.slug,'finalize:'||b.slug)))"
         )?.exists(params![build,now_rfc3339()])?;
     ensure!(available, "finished build or active writer/landing");
 
@@ -716,6 +719,124 @@ impl Board {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         anyhow::bail!("worktree busy")
+    }
+}
+
+pub(crate) fn by_id(db: &Connection, id: &str) -> Result<Change> {
+    Ok(db.query_row("SELECT * FROM changes WHERE id=?", [id], row)?)
+}
+pub(crate) fn source_fence(repo: &str, branch: &str) -> String {
+    format!("landing-source:{}:{repo}:{branch}", repo.len())
+}
+impl Change {
+    pub(crate) fn project(&self, mut b: super::Build) -> super::Build {
+        debug_assert_eq!(b.id, self.build_id);
+        b.repository_id = Some(self.repository_id.clone());
+        b.branch = Some(self.branch.clone());
+        b.target_branch = Some(self.target_branch.clone());
+        b.worktree_path = Some(self.worktree_path.clone());
+        b.verify_status = Some(self.verify_status.clone());
+        b.head_sha = self.head_sha.clone();
+        b.verify_sha = self.verify_sha.clone();
+        b.verify_receipt_id = self.verify_receipt_id.clone();
+        b.pr_url = self.pr_url.clone();
+        b.pr_number = self.pr_number;
+        b.pr_state = self.pr_state.clone();
+        b.pr_head_sha = self.pr_head_sha.clone();
+        b.merge_approved_by = self.merge_approved_by.clone();
+        b.merge_approved_at = self.merge_approved_at.clone();
+        b.merge_approved_sha = self.merge_approved_sha.clone();
+        b
+    }
+    pub(crate) fn target_lease(&self, db: &Connection) -> Result<String> {
+        Ok(
+            if super::read_identity(db)?
+                .is_some_and(|i| i.profile.is_some() || i.checkouts.len() > 1)
+            {
+                format!(
+                    "target:{}:{}:{}",
+                    self.repository_id.len(),
+                    self.repository_id,
+                    self.target_branch
+                )
+            } else {
+                format!("merge:{}", self.target_branch)
+            },
+        )
+    }
+    pub(crate) fn consumers(&self, db: &Connection) -> Result<Vec<String>> {
+        Ok(db
+            .prepare(
+                "SELECT CASE WHEN b.change_count=1 THEN b.slug ELSE b.slug||'/'||c.name END
+             FROM changes c JOIN build_compat b ON b.id=c.build_id
+             WHERE c.repository_id=? AND c.target_branch=? AND c.id<>?
+               AND c.landing_state IN ('active','queued') AND b.status NOT IN ('merged','aborted')
+             ORDER BY b.slug,c.name",
+            )?
+            .query_map(params![self.repository_id, self.branch, self.id], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn current(&self, db: &Connection) -> Result<Change> {
+        let c = by_id(db, &self.id)?;
+        ensure!(
+            c.build_id == self.build_id
+                && c.integration_change_id == self.integration_change_id
+                && c.worktree_path == self.worktree_path
+                && c.landing_state == self.landing_state
+                && c.pr_number == self.pr_number
+                && c.pr_url == self.pr_url
+                && c.pr_head_sha == self.pr_head_sha,
+            "change or PR binding changed"
+        );
+        Ok(c)
+    }
+}
+
+/// An independent connection keeps release possible on every early return.
+pub(crate) struct LandingLease {
+    board: Board,
+    resource: String,
+    holder: String,
+}
+impl LandingLease {
+    pub(crate) fn take(
+        board: &Board,
+        resource: String,
+        holder: &str,
+        ttl: i64,
+    ) -> Result<Option<Self>> {
+        let mut db = Board::open(board.path())?;
+        if !db.acquire_lease(&resource, holder, ttl)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            board: db,
+            resource,
+            holder: holder.into(),
+        }))
+    }
+}
+impl Drop for LandingLease {
+    fn drop(&mut self) {
+        let _ = self.board.release_lease(&self.resource, Some(&self.holder));
+    }
+}
+
+impl Change {
+    pub(crate) fn validate_pr(&self, p: &ab_forge_protocol::WirePullRequest) -> Result<()> {
+        ensure!(
+            self.pr_number
+                .is_none_or(|n| u64::try_from(n) == Ok(p.number))
+                && self.pr_url.as_ref().is_none_or(|s| s == &p.url)
+                && p.head_branch == self.branch
+                && p.base_branch == self.target_branch
+                && !p.head_sha.is_empty()
+                && self.pr_head_sha.as_ref().is_none_or(|s| s == &p.head_sha),
+            "PR identity, branches or revision mismatch"
+        );
+        Ok(())
     }
 }
 

@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Landing a named change
+
+The assigned Project Lead or user approves each change independently. Apply the selected repository’s policy and hand human-policy PRs to the user. Use neutral ticket references on intermediate PRs. Check all live consumers of the selected source in its repository, including unrelated tickets. A node needs no branch. A sibling targeting base does not block a separate integration branch. Only automatic completion with exactly one change finishes a Build on landing.
+
 ### Parallel assignments
 
 Assign independent specialists to named changes in the same ticket channel. Use `--change` again for retries and reviews. While the job runs, its own Build-channel updates including `@lead` stay quiet. Other authors and escalations retain normal routing. Each terminal job wakes the Lead independently, so check peer status before proceeding.
@@ -10,7 +14,7 @@ Assign independent specialists to named changes in the same ticket channel. Use 
 
 The user, assigned Project Lead with builds authority or active Build Lead can add a named change. Keep the original ticket claim, channel, Lead home, completion mode and existing evidence. Select a local target distinct from the change branch. Creation defaults the base to the target. Registration accepts an attached linked worktree even when dirty or diverged. An explicit base records a resolved commit without an ancestry requirement. An omitted registration base stays unknown. Registration runs no setup. Only initial `--take-ownership` opts into later Git cleanup.
 
-Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort and merge.
+Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort.
 
 ### Choosing the intake recipe
 

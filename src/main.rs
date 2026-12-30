@@ -1504,6 +1504,29 @@ fn ticket_json(svc: &Service, value: &impl Serialize) -> Result<()> {
     print_json(&v)
 }
 
+fn landing_args(cmd: &Commands) -> Result<Option<(Option<&str>, Option<&str>)>> {
+    match cmd {
+        Commands::Merge {
+            cmd: MergeCmd::Approve { slug, change, .. } | MergeCmd::Complete { slug, change, .. },
+        } => Ok(Some((Some(slug), change.as_deref()))),
+        Commands::Build {
+            cmd:
+                BuildCmd::Update {
+                    build,
+                    change,
+                    pr,
+                    pr_number,
+                    clear_pr,
+                    ..
+                },
+        } => {
+            let linked = pr.is_some() || pr_number.is_some() || *clear_pr;
+            anyhow::ensure!(linked || change.is_none(), "--change requires a PR update");
+            Ok(linked.then_some((build.as_deref(), change.as_deref())))
+        }
+        _ => Ok(None),
+    }
+}
 fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     use Commands::*;
     let as_flag = match &cli.command {
@@ -1519,6 +1542,10 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         Up { .. }
         | Worktree { .. }
         | Verify { .. }
+        | Merge { .. }
+        | Build {
+            cmd: BuildCmd::Update { .. },
+        }
         | Status { .. }
         | Msg {
             cmd: MsgCmd::Read { .. },
@@ -1554,7 +1581,6 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         | Runner { .. }
         | Upgrade { .. }
         | Skills { .. }
-        | Merge { .. }
         | Tail { .. } => bail!("command unavailable for a profile Board"),
     };
     let actor = match as_flag {
@@ -1578,6 +1604,25 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     }
     let mut ctx = RuntimeContext::profile(path)?;
     let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
+    if let Some((slug, name)) = landing_args(&cli.command)? {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        let svc = Service::for_profile_spawn(&ctx, actor).select_landing(
+            Some(&ctx),
+            slug,
+            name,
+            cli.repo.as_deref(),
+        )?;
+        return run_repo_command(cli.command, cli.json, svc, None);
+    }
+    if matches!(
+        cli.command,
+        Build {
+            cmd: BuildCmd::Update { .. }
+        }
+    ) {
+        bail!("profile build update requires a PR update")
+    }
     if let Verify { build, change } = cli.command {
         ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
         let _guard = ctx.writer()?;
@@ -1996,11 +2041,14 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = parse_cli();
-    let worktree = matches!(
-        cli.command,
-        Commands::Worktree { .. } | Commands::Verify { .. }
-    );
+    let landing = landing_args(&cli.command)?.is_some();
+    let worktree = landing
+        || matches!(
+            cli.command,
+            Commands::Worktree { .. } | Commands::Verify { .. }
+        );
     if cli.repo.is_some()
+        && !landing
         && !matches!(
             cli.command,
             Commands::Status { .. }
@@ -2012,7 +2060,9 @@ fn main() -> Result<()> {
                 }
         )
     {
-        bail!("--repo requires status or worktree list/create/register or verify")
+        bail!(
+            "--repo requires status or worktree list/create/register or verify, merge or a PR update"
+        )
     }
     if cli.source.is_some()
         && !matches!(
@@ -2384,6 +2434,11 @@ fn main() -> Result<()> {
                     cli.json,
                 );
             }
+            let svc = if let Some((slug, name)) = landing_args(&other)? {
+                svc.select_landing(None, slug, name, cli.repo.as_deref())?
+            } else {
+                svc
+            };
             run_repo_command(other, cli.json, svc, admission)?;
         }
     }
@@ -3355,6 +3410,7 @@ fn run_repo_command(
                 pr,
                 pr_number,
                 clear_pr,
+                change: _,
             } => {
                 let blocked_arg = if unblock {
                     Some(None)
@@ -3381,7 +3437,7 @@ fn run_repo_command(
                     pr_arg,
                 )?;
                 if cli_json {
-                    print_json(&b)?;
+                    print_json(&svc.landing_json(&b)?)?;
                 } else {
                     println!(
                         "Updated `{}` -> [{} | {}] {}",
@@ -3926,6 +3982,7 @@ fn run_repo_command(
             MergeCmd::Approve {
                 slug,
                 waive_verify,
+                change: _,
                 allow_active_children,
                 local,
                 method,
@@ -3940,7 +3997,7 @@ fn run_repo_command(
                 };
                 let res = svc.merge_approve_with(&slug, &opts)?;
                 if cli_json {
-                    print_json(&res)?;
+                    print_json(&svc.landing_json(&res)?)?;
                 } else {
                     let pr = res
                         .pr_number
@@ -3949,14 +4006,18 @@ fn run_repo_command(
                     match res.outcome.as_str() {
                         "queued" => println!(
                             "Queued{pr} `{}` for merge into `{}`; finalization runs when the forge reports the merge",
-                            res.build.slug, res.target_branch
+                            svc.landing_label(&res.build),
+                            res.target_branch
                         ),
                         "already_merged" if !res.resumed => {
-                            println!("`{}` is already merged and finalized", res.build.slug)
+                            println!(
+                                "`{}` is already merged and finalized",
+                                svc.landing_label(&res.build)
+                            )
                         }
                         _ => println!(
                             "Merged `{}`{pr} into `{}` at {}",
-                            res.build.slug,
+                            svc.landing_label(&res.build),
                             res.target_branch,
                             res.merged_sha.as_deref().unwrap_or("(pending)")
                         ),
@@ -3981,13 +4042,20 @@ fn run_repo_command(
                     }
                 }
             }
-            MergeCmd::Complete { slug, force } => {
+            MergeCmd::Complete {
+                slug,
+                force,
+                change: _,
+            } => {
                 let res = svc.merge_complete(&slug, force)?;
                 if cli_json {
-                    print_json(&res)?;
+                    print_json(&svc.landing_json(&res)?)?;
                 } else {
                     if res.already_finalized {
-                        println!("`{}` is already merged and finalized", res.build.slug);
+                        println!(
+                            "`{}` is already merged and finalized",
+                            svc.landing_label(&res.build)
+                        );
                     } else {
                         println!(
                             "{} `{}` merged at {} ({})",
@@ -3996,7 +4064,7 @@ fn run_repo_command(
                             } else {
                                 "Completed:"
                             },
-                            res.build.slug,
+                            svc.landing_label(&res.build),
                             res.merged_sha.as_deref().unwrap_or("(unknown)"),
                             res.merged_sha_kind.as_deref().unwrap_or("-")
                         );

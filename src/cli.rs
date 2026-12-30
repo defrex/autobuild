@@ -700,6 +700,8 @@ pub enum BuildCmd {
         /// Clear the linked pull request
         #[arg(long = "clear-pr")]
         clear_pr: bool,
+        #[arg(long)]
+        change: Option<String>,
     },
     /// Grant additional turns to a build (Director / User)
     Budget {
@@ -923,6 +925,8 @@ pub enum MergeCmd {
     /// Authorize and execute a local merge for a verified build (Director / User only)
     Approve {
         slug: String,
+        #[arg(long)]
+        change: Option<String>,
         /// Explicitly waive the clean passing Verify Receipt check with a logged reason
         #[arg(long)]
         waive_verify: Option<String>,
@@ -942,6 +946,8 @@ pub enum MergeCmd {
     /// Finalize a build whose PR already merged upstream (or resume an incomplete finalization)
     Complete {
         slug: String,
+        #[arg(long)]
+        change: Option<String>,
         /// Finalize without confirming the landing with the forge (landing SHA unknown)
         #[arg(long)]
         force: bool,
@@ -1359,7 +1365,7 @@ mod tests {
             .command
         {
             Commands::Merge {
-                cmd: MergeCmd::Complete { slug, force },
+                cmd: MergeCmd::Complete { slug, force, .. },
             } => {
                 assert_eq!(slug, "foo");
                 assert!(force);

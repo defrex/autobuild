@@ -72,6 +72,9 @@ fn payload(
         "queue" => {
             "SELECT json_array(id,build_id,repository_id,branch,target_branch,merge_approved_by,merge_approved_sha,merge_approved_at,merge_approval_json) FROM changes WHERE id=?"
         }
+        "journal" if version == 2 => {
+            "SELECT json_array(c.id,c.build_id,c.repository_id,c.branch,c.target_branch,c.merge_approved_by,c.merge_approved_sha,c.merge_approved_at,j.approval_context_json,j.actor,j.source,j.merged_sha,j.sha_kind,j.pr_number,j.created_at,j.target_branch,j.parent_change_id,j.parent_build_id,c.pr_url,c.pr_number) FROM changes c JOIN build_finalizations j ON j.change_id=c.id AND j.build_id=c.build_id WHERE c.id=?"
+        }
         "journal" => {
             "SELECT json_array(c.id,c.build_id,c.repository_id,c.branch,c.target_branch,c.merge_approved_by,c.merge_approved_sha,c.merge_approved_at,j.approval_context_json,j.actor,j.source,j.merged_sha,j.sha_kind,j.pr_number,j.created_at,j.target_branch) FROM changes c JOIN build_finalizations j ON j.change_id=c.id AND j.build_id=c.build_id WHERE c.id=?"
         }
@@ -93,7 +96,7 @@ fn sign(db: &Connection, kind: &str, id: &str, version: i64, tree: Option<&str>)
     Ok(())
 }
 pub(super) fn seal(db: &Connection, kind: &str, id: &str, tree: Option<&str>) -> Result<()> {
-    sign(db, kind, id, 1, tree)
+    sign(db, kind, id, if kind == "journal" { 2 } else { 1 }, tree)
 }
 pub(super) fn check(db: &Connection, kind: &str, id: &str) -> Result<Option<String>> {
     let (version, tree, tag): (i64, Option<String>, Vec<u8>) = db
@@ -103,7 +106,10 @@ pub(super) fn check(db: &Connection, kind: &str, id: &str) -> Result<Option<Stri
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .context("missing evidence signature")?;
-    ensure!(matches!(version, 0 | 1), "unknown evidence version");
+    ensure!(
+        matches!(version, 0 | 1) || (version == 2 && kind == "journal"),
+        "unknown evidence version"
+    );
     hmac::verify(
         &key(db, false)?,
         &payload(db, kind, id, version, tree.as_deref())?,

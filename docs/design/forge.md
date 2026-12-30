@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Landing a named change
+
+Run one watch per enabled checkout. Use opaque change IDs for multi-change watches. Check supplied PR identity, source and destination together. `pr.merge` carries optional `expected_head_branch` and `expected_base_branch` alongside the approved SHA. `event.pr_merged.head_sha` identifies the source. For legacy queued events look up the PR to confirm the source before transferring approval. A merge commit or cached Build head cannot authorize a revision. Release the submission lease before remote refresh. For intermediate remote landings invalidate the parent evidence without claiming a local HEAD and instruct its Lead to fast-forward.
+
 ### Approval evidence
 
 Before approval, check the registered worktree, attached branch, clean status, commit and tree. Accept a signed clean pass for this change and repository at that exact revision, or a nonblank explicit waiver by the approver. Bind the source revision, branches, actor, overrides, receipt or waiver and queued PR identity to the approval. A queued response confirms the requested source head unless a conflicting observation arrived during the RPC. Clear approval on replacement, unlink or changed head. Transfer verified matching evidence to the signed journal independently of the merge commit. External completion without matching approval records an empty approval context. A forced completion cannot borrow a queued waiver.
@@ -10,7 +14,7 @@ Before approval, check the registered worktree, attached branch, clean status, c
 
 The storage upgrade keys `verify_receipts` by receipt ID with a foreign key to the change, Build and repository. The change owns its current receipt pointer. `forge_events_seen` deduplicates by change ID and event key. A queued PR marker sets the change’s landing state to `queued`. Clearing or replacing that identity restores `active`. Terminal states are `merged` and `aborted`.
 
-Each `build_finalizations` row records its change ID and any parent change ID at commit. Retries reuse that binding, including an absent parent, and skip finished effects. External worktrees and their branches are retained. Build-only execution still requires a single change. Multi-change landing and completion remain separate work.
+Each `build_finalizations` row records its change ID and any parent change ID at commit. Retries reuse that binding, including an absent parent, and skip finished effects. External worktrees and their branches are retained. Build-only execution still requires a single change. Individual landing is independent of overall completion.
 
 Apply the pipeline below separately to each change. Resolve a unique change from assignment context or explicit selection. Allow legacy Build-only commands for an unambiguous single change. Fail before side effects on ambiguity.
 

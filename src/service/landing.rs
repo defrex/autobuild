@@ -1,0 +1,113 @@
+//! Resolve Git actions against the pinned assignment and checkout before effects.
+use super::*;
+use crate::board::Change;
+use anyhow::ensure;
+
+impl Service {
+    pub(super) fn require_landing_authority(&self, slug: &str, action: &str) -> Result<()> {
+        self.require_capability("merge", action, false)?;
+        self.require_owner(slug, false)?;
+        self.require_pinned_grant("merge")
+    }
+    pub(super) fn require_pinned_grant(&self, grant: &str) -> Result<()> {
+        if self.human() || self.config.roster.is_none() {
+            return Ok(());
+        }
+        let instance = self.verified_instance()?;
+        if instance.kind != "director" {
+            return Ok(());
+        }
+        let Some(turn) = self.turn_id.as_deref() else {
+            ensure!(
+                self.interactive_holder.is_some(),
+                "permission denied: managed turn required"
+            );
+            return Ok(());
+        };
+        let b = self.open_board()?;
+        ensure!(b.conn().prepare("SELECT 1 FROM turn_bindings,json_each(grants)
+            WHERE turn_id=?1 AND value IN (?2,'*')
+            UNION ALL SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM instance_home_pins WHERE instance_id=?3)
+            AND NOT EXISTS(SELECT 1 FROM turn_bindings WHERE turn_id=?1)")?
+            .exists(rusqlite::params![turn,grant,instance.id])?,"permission denied: {grant} grant required");
+        Ok(())
+    }
+
+    pub fn select_landing(
+        mut self,
+        ctx: Option<&crate::context::RuntimeContext>,
+        slug: Option<&str>,
+        name: Option<&str>,
+        repo: Option<&str>,
+    ) -> Result<Self> {
+        let slug = self.resolve_build_slug(slug)?;
+        let b = self.open_board()?;
+        let build = b
+            .get_build_by_slug(&slug)?
+            .with_context(|| format!("build not found: {slug}"))?;
+        let c = verification::select(&b, &self.actor, self.turn_id.as_deref(), &build, name)?;
+        if let Some(ctx) = ctx {
+            let (key, binding) = ctx
+                .identity
+                .checkouts
+                .iter()
+                .find(|(_, v)| {
+                    v.main_root == Path::new(&c.checkout_path)
+                        && v.common_dir == Path::new(&c.repository_id)
+                })
+                .context("foreign checkout")?;
+            ensure!(
+                repo.is_none_or(|r| r == key),
+                "repository does not match change"
+            );
+            let cfg = ctx.current().repo(key)?;
+            self.repo_root = binding.main_root.clone();
+            self.config.base_branch = cfg.base_branch.clone();
+            self.config.forge = cfg.forge.clone();
+            self.config.verify = cfg.verify.clone();
+            self.config.commands = cfg.commands.clone();
+        } else {
+            ensure!(repo.is_none_or(|r| r == "default"), "unknown repository");
+        }
+        c.check_root(&self.repo_root)?;
+        self.selected = Some(c);
+        Ok(self)
+    }
+    pub fn landing_label(&self, build: &Build) -> String {
+        match &self.selected {
+            Some(c) if build.change_count > 1 || build.completion_mode == "explicit" => {
+                format!("{}/{}", build.slug, c.name)
+            }
+            _ => build.slug.clone(),
+        }
+    }
+    pub fn landing_json(&self, value: &impl Serialize) -> Result<serde_json::Value> {
+        let mut out = serde_json::to_value(value)?;
+        if let Some(c) = &self.selected {
+            let b = self.open_board()?;
+            let live = crate::board::changes::by_id(b.conn(), &c.id)?;
+            out["change"] = serde_json::json!(c.name);
+            out["change_id"] = serde_json::json!(c.id);
+            out["repository_id"] = serde_json::json!(c.repository_id);
+            out["target_branch"] = serde_json::json!(c.target_branch);
+            out["landing_state"] = serde_json::json!(live.landing_state);
+            out["approved_sha"] = serde_json::json!(live.merge_approved_sha);
+        }
+        Ok(out)
+    }
+    pub(super) fn selected_change(&self, b: &Board, build: &Build) -> Result<Change> {
+        let c = verification::select(
+            b,
+            &self.actor,
+            self.turn_id.as_deref(),
+            build,
+            self.selected.as_ref().map(|c| c.name.as_str()),
+        )?;
+        ensure!(
+            self.selected.as_ref().is_none_or(|old| old.id == c.id),
+            "changed selection"
+        );
+        c.check_root(&self.repo_root)?;
+        Ok(c)
+    }
+}

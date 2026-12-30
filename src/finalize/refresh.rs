@@ -21,7 +21,16 @@ pub(super) fn refresh_target(run: &mut Run<'_, '_>) -> Result<RefreshStep> {
         return Ok(RefreshStep::Interrupted(RunStatus::Interrupted));
     }
     let repo_root = run.env.repo_root.to_path_buf();
-    let target = run.board.single_change(&run.build.id)?.target_branch;
+    let change = run.board.single_change(&run.build.id)?;
+    let key = change.target_lease(run.board.conn())?;
+    let Some(_lease) =
+        crate::board::changes::LandingLease::take(run.board, key, &run.claim.token, 300)?
+    else {
+        return Ok(RefreshStep::Done {
+            warning: Some("target busy, run git pull --ff-only".into()),
+        });
+    };
+    let target = change.target_branch;
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(TARGET_SYNC_TIMEOUT).with_stop(stop.as_deref());
     match git::branch_exists_bounded(

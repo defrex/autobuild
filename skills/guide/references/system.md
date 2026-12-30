@@ -351,3 +351,7 @@ Use the [offline profile preview](cookbook.md#preview-shop-and-private-docs-toge
 ## Board ownership
 
 One supervisor owns each Board and selected Git common directory. A linked worktree shares its checkout claim. Recover a crashed owner using the same setup. For deliberate transfer, resolve active work and holds, stop the owner and follow the [handoff recipe](cookbook.md#run-a-board-outside-git). Each Board retains its messages. Never remove locks or owner records to force takeover.
+
+## Landing named changes
+
+Only an automatic singleton completes on landing. The assigned Project Lead sequences named changes. Each successful landing survives a failure in another checkout. Leave the ticket open and use neutral PR references. Integration guards follow actual repository and target, independent of ticket ancestry.

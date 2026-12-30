@@ -223,6 +223,9 @@ fn service_keeps_external_worktrees_and_rolls_back_mixed_updates() -> anyhow::Re
     assert!(!out.branch_deleted && !out.worktree_removed && out.warnings.is_empty());
     let landed = db.create_build_with_changes(coord("land", home), &[change("a", &binding)])?;
     svc.merge_complete("land", true)?;
+    assert_eq!(db.get_build_by_slug("land")?.unwrap().status, "active");
+    assert_eq!(db.single_change(&landed.id)?.landing_state, "merged");
+    assert!(db.list_incomplete_finalizations(false)?.is_empty());
     assert_eq!(
         db.get_build_finalization(&landed.id)?
             .unwrap()
@@ -365,7 +368,16 @@ fn incomplete_finalization_blocks_reuse_until_settled() -> anyhow::Result<()> {
     let home = d.path();
     let binding = checkout(&home.join("repo"));
     let mut board = Board::open_and_init(&home.join("board.db"))?;
-    let old = board.create_build_with_changes(coord("old", home), &[change("first", &binding)])?;
+    // Only automatic singletons schedule asynchronous cleanup.
+    let old = board.create_build(
+        "old",
+        None,
+        "main",
+        "feature",
+        binding.main_root.to_str().unwrap(),
+        None,
+        10,
+    )?;
     let next = board.create_build_with_changes(coord("next", home), &[])?;
     board.commit_build_finalization(
         None,
@@ -805,6 +817,72 @@ commands=['echo web-sentinel; exit 12']
             .get_receipt(m["id"].as_str().unwrap())
             .is_err()
     );
+    run(&["merge", "approve", "shop"], false);
+    run(
+        &["build", "update", "--build", "shop", "--change", "api"],
+        false,
+    );
+    run(
+        &[
+            "--repo", "web", "merge", "complete", "shop", "--change", "api", "--force",
+        ],
+        false,
+    );
+    for name in ["api", "web"] {
+        run(
+            &[
+                "build",
+                "update",
+                "--build",
+                "shop",
+                "--change",
+                name,
+                "--pr-number",
+                "42",
+            ],
+            true,
+        );
+    }
+    run(&["merge", "approve", "shop", "--change", "web"], false);
+    run(&["merge", "approve", "shop", "--change", "mobile"], false);
+    let fresh = verify("api", true);
+    let approve = || -> Value {
+        serde_json::from_str(&run(
+            &["--json", "merge", "approve", "shop", "--change", "api"],
+            true,
+        ))
+        .unwrap()
+    };
+    let first = approve();
+    assert_eq!(first["receipt_id"], fresh["id"]);
+    assert_eq!(first["change_id"], a["change_id"]);
+    assert_eq!(first["landing_state"], "merged");
+    assert_eq!(approve()["outcome"], "already_merged");
+    assert_eq!(
+        db.get_change(&b.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    assert_eq!(db.get_change(&b.id, "web")?.unwrap().pr_number, Some(42));
+    assert_eq!(
+        fixture_git(&api, &["rev-parse", "main"]).trim(),
+        fresh["commit_sha"]
+    );
+    assert_eq!(
+        fixture_git(&web, &["rev-parse", "main"]).trim(),
+        w["commit_sha"]
+    );
+    run(
+        &["merge", "complete", "shop", "--change", "web", "--force"],
+        true,
+    );
+    run(
+        &["merge", "complete", "shop", "--change", "mobile", "--force"],
+        true,
+    );
+    assert_eq!(db.get_build_by_slug("shop")?.unwrap().status, "active");
+    assert!(db.get_build_finalization(&b.id)?.is_none());
+    assert!(db.list_incomplete_finalizations(false)?.is_empty());
+    assert_eq!(db.conn().query_row("SELECT count(*) FROM build_finalizations WHERE build_id=? AND cleanup_state='not_applicable'",[&b.id],|r|r.get::<_,i64>(0))?,3);
     fs::remove_file(root.join("state/evidence.key"))?;
     assert_eq!(list()["changes"][0]["evidence"]["integrity"], "invalid");
     run(&["verify", "--change", "api", "--build", "shop"], false);

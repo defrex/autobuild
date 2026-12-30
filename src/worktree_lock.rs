@@ -145,10 +145,22 @@ impl WorktreeLock {
         Ok(physical)
     }
 
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            compatibility: self
+                .compatibility
+                .as_ref()
+                .map(|l| l.duplicate().map(Box::new))
+                .transpose()?,
+            path: self.path.clone(),
+        })
+    }
     pub(crate) fn parent(
         board: &crate::board::Board,
         root: &Path,
         parent: &crate::board::Build,
+        holder: &str,
     ) -> Result<Option<Self>> {
         let path = parent
             .worktree_path
@@ -159,13 +171,15 @@ impl WorktreeLock {
         let lock = Self::writer(
             board.path().parent().context("missing Board directory")?,
             Some(&key),
-            Some((root, &parent.slug)),
+            (parent.change_count == 1).then_some((root, &parent.slug)),
             FORK_WINDOW_GRACE,
         )?;
         if lock.is_some() {
             pin.check()?;
             if crate::board::specialists::busy(board.conn(), &key)?
-                || board.get_active_lease(&key)?.is_some()
+                || board
+                    .get_active_lease(&key)?
+                    .is_some_and(|l| l.holder != holder)
             {
                 return Ok(None);
             }

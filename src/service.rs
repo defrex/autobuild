@@ -1,6 +1,8 @@
+mod landing;
 mod start;
 pub mod verification;
 pub mod worktree;
+use crate::board::changes::LandingLease;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +46,7 @@ const BUILD_SHOW_RECENT_TURNS: i64 = 20;
 /// Structured, transport-neutral service layer.
 /// Both the `ab` CLI and any future MCP server facade delegate to `Service`.
 pub struct Service {
+    selected: Option<crate::board::Change>,
     briefing_channel: String,
     turn_id: Option<String>,
     // Environment-derived entry points hold shared transfer gates through effects.
@@ -67,9 +70,7 @@ pub struct Service {
 }
 
 /// TTL of the forge path's `merge:<target>` lease: the `pr.merge` RPC bound plus 300s for the
-/// handshake, teardown and finalization, so another build's `acquire_lease` does not treat a
-/// live merge's lease as expired mid-RPC. This is not strict fencing: the same holder renews,
-/// and `event.pr_merged` finalization may release the lease while the RPC is still outstanding.
+/// handshake and teardown. Each submission has a unique holder token.
 const FORGE_MERGE_LEASE_TTL_SECS: i64 =
     crate::forge::client::PR_MERGE_RPC_TIMEOUT.as_secs() as i64 + 300;
 const _: () = assert!(
@@ -872,6 +873,7 @@ impl Service {
             interactive_holder: env_nonempty("AB_INTERACTIVE_TOKEN")
                 .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
+            selected: None,
             state_home: None,
         })
     }
@@ -920,6 +922,7 @@ impl Service {
             interactive_holder: None,
             briefing_channel: "general".into(),
             forge_rpc_timeouts: None,
+            selected: None,
             state_home: None,
         }
     }
@@ -956,6 +959,7 @@ impl Service {
                 .filter(|_| local)
                 .map(|s| crate::runner::interactive_holder(&s)),
             forge_rpc_timeouts: None,
+            selected: None,
             state_home: None,
         })
     }
@@ -3245,7 +3249,7 @@ impl Service {
             status.is_some() || stage.is_some() || summary.is_some() || blocked_reason.is_some();
         let job = if pr.is_some()
             && self.actor.contains(':')
-            && board_db_path(&self.repo_root).exists()
+            && (self.profile_tracker() || board_db_path(&self.repo_root).exists())
         {
             let board = self.open_board()?;
             crate::board::instances::running_job(
@@ -3302,12 +3306,21 @@ impl Service {
             .get_build_by_slug(&resolved)?
             .with_context(|| format!("build not found: {resolved}"))?;
         let pr_only = pr.is_some() && !protected;
+        if pr.is_some() {
+            anyhow::ensure!(
+                job.is_none() || (pr_only && write_specialist.as_ref() == Some(&resolved)),
+                "permission denied: a running writer may only update PR linkage on its own build"
+            );
+            self.require_pinned_grant("builds")?;
+        }
         if pr_only && write_specialist.as_ref() == Some(&resolved) {
             self.verified_role()?;
-        } else if !self.legacy_specialist_grant("builds") {
+        } else if pr.is_some() || !self.legacy_specialist_grant("builds") {
             self.require_owner(&resolved, true)?;
         }
-        let change = if existing.worktree_path.is_some() {
+        let change = if pr.is_some() {
+            Some(self.selected_change(&board, &existing)?)
+        } else if existing.worktree_path.is_some() {
             Some(board.single_change(&existing.id)?)
         } else {
             None
@@ -3345,6 +3358,22 @@ impl Service {
                     {
                         bail!("--pr-number must be a positive integer (got {n})");
                     }
+                    // Legacy callers can override URL parsing by number. Never store
+                    // a contradictory URL alongside that number.
+                    let url = if number.is_some()
+                        && url
+                            .as_deref()
+                            .and_then(parse_pr_number)
+                            .is_some_and(|n| Some(n) != number)
+                    {
+                        anyhow::ensure!(
+                            self.selected.is_none() && existing.change_count == 1,
+                            "conflicting PR identifiers"
+                        );
+                        None
+                    } else {
+                        url
+                    };
                     let number = number.or_else(|| url.as_deref().and_then(parse_pr_number));
                     PrLinkUpdate::Set { url, number }
                 }
@@ -3360,6 +3389,7 @@ impl Service {
                         j.instance.as_str(),
                     )
                 }),
+                change.as_ref(),
             )?;
         }
         if !pr_only {
@@ -3378,6 +3408,11 @@ impl Service {
             [existing.id],
             crate::board::queries::row_to_build,
         )?;
+        let current = if let Some(c) = change {
+            crate::board::changes::by_id(&tx, &c.id)?.project(current)
+        } else {
+            current
+        };
         tx.commit()?;
         Ok(current)
     }
@@ -4898,18 +4933,17 @@ impl Service {
     ) -> Result<MergeApproveResponse> {
         let waive_verify = opts.waive_verify.as_deref();
         let allow_active_children = opts.allow_active_children;
-        self.require_capability("merge", "approve and execute a merge", false)?;
-        self.require_owner(slug, false)?;
+        self.require_landing_authority(slug, "approve and execute a merge")?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
         crate::board::coordination::no_pending(board.conn(), &build.id)?;
-        let change = board.single_change(&build.id)?;
-        change.check_root(&self.repo_root)?;
-        if build.status == "merged" {
+        let change = self.selected_change(&board, &build)?;
+        let build = change.project(build);
+        if build.status == "merged" || change.landing_state == "merged" {
             // A4: a retry of an approval whose finalization is still owed resumes it.
-            if let Some(j) = board.get_build_finalization(&build.id)?
+            if let Some(j) = Board::journal_for(board.conn(), &change.id)?
                 && !j.is_complete()
             {
                 let gate = crate::finalize::CliGate;
@@ -4941,24 +4975,39 @@ impl Service {
             }
             // Already merged and finalized: a successful no-op (no posts, lease or
             // finalization), matching `ab merge complete` (forge.md §5.2).
-            let journal = board.get_build_finalization(&build.id)?;
+            let journal = Board::journal_for(board.conn(), &change.id)?;
             return Ok(Self::already_finalized_response(build, journal));
         }
         if build.status == "aborted" {
             bail!("cannot merge `{}`: build is aborted", build.slug);
         }
-        Self::refuse_held_turns(&board, &build)?;
-
         // Preflight active-children guard runs before worktree/receipt checks so parents
         // with stale verify receipts still report the actionable active-children error first.
-        let active_children =
-            board.list_active_children_for_branch(change.branch.as_str(), &build.id)?;
+        let holder = format!("landing:{}:{}", build.id, uuid::Uuid::new_v4());
+        let target = change.target_lease(board.conn())?;
+        let lease =
+            LandingLease::take(&board, target.clone(), &holder, FORGE_MERGE_LEASE_TTL_SECS)?
+                .with_context(|| {
+                    format!("merge lock `{target}` is currently held by another merge in progress")
+                })?;
+        let _source = LandingLease::take(
+            &board,
+            crate::board::changes::source_fence(&change.repository_id, &change.branch),
+            &holder,
+            FORGE_MERGE_LEASE_TTL_SECS,
+        )?
+        .context("merge already in progress")?;
+        self.require_landing_authority(slug, "approve and execute a merge")?;
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
+        change.current(board.conn())?;
+        Self::refuse_held_turns(&board, &build)?;
+        let parent_build = board.bound_parent(&change)?;
+        if let Some(p) = &parent_build {
+            Self::refuse_held_turns(&board, p)?;
+        }
+        let active_children = change.consumers(board.conn())?;
         if !active_children.is_empty() && !allow_active_children {
-            let listing = active_children
-                .iter()
-                .map(|c| format!("{} ({}/{})", c.slug, c.status, c.stage))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let listing = active_children.join(", ");
             bail!(
                 "refusing to merge `{}`: {} active child build(s) still target `{}`: {}. Wait for them to merge or abort, or pass `--allow-active-children` to override.",
                 build.slug,
@@ -4977,7 +5026,7 @@ impl Service {
             allow_active_children: (allow_active_children && !active_children.is_empty()).then(
                 || crate::board::finalize::AllowActiveChildren {
                     actor: self.actor.clone(),
-                    remaining: active_children.iter().map(|c| c.slug.clone()).collect(),
+                    remaining: active_children,
                 },
             ),
         };
@@ -4988,86 +5037,78 @@ impl Service {
             path_warnings.push("`--method/--auto` ignored: local merge path".to_string());
         }
         if forge_path {
-            return self.merge_via_forge(&mut board, &build, &head_sha, approval, opts, hooks);
+            if build.change_count > 1 || build.completion_mode == "explicit" {
+                let got = self
+                    .forge_merge_client()?
+                    .pr_get(&ab_forge_protocol::PrGetParams {
+                        branch: Some(change.branch.clone()),
+                        pr_number: change.pr_number.map(u64::try_from).transpose()?,
+                        pr_url: change.pr_url.clone(),
+                        include_merge_status: false,
+                    })?;
+                let pr = got.pr.context("linked PR not found")?;
+                anyhow::ensure!(
+                    pr.head_sha == head_sha,
+                    "remote head differs from approved revision"
+                );
+                let mut expected = change.clone();
+                expected.pr_head_sha = Some(head_sha.clone());
+                expected.validate_pr(&pr)?;
+                change.current(board.conn())?;
+                self.require_landing_authority(slug, "approve and execute a merge")?;
+            }
+            return self.merge_via_forge(
+                &mut board, &build, &change, &head_sha, approval, opts, hooks, lease,
+            );
         }
 
-        let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", change.target_branch.as_str());
-        if !board.acquire_lease(&merge_lease, &lease_holder, 300)? {
-            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
-        }
-
-        let parent_build = match board
-            .single_change(&build.id)
-            .and_then(|_| board.bound_parent(&change))
-        {
-            Ok(parent) => parent,
-            Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                return Err(err);
-            }
-        };
-
-        let parent_write_lease = if let Some(parent) = &parent_build {
-            let pw_lease = format!("worktree-write:{}", parent.slug);
-            match board.acquire_lease(&pw_lease, &lease_holder, 300) {
-                Ok(true) => Some(pw_lease),
-                Ok(false) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    bail!(
-                        "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held by another specialist or merge",
-                        build.slug,
-                        change.target_branch.as_str(),
-                        parent.slug
-                    );
-                }
-                Err(err) => {
-                    let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-
-        // Parent worktree lock (forge.md §5.1.6): every parent writer also holds the `flock`, so
-        // a finalizer Git child that outlived its executor keeps this merge out. Refusal releases
-        // the merge and parent leases this call just acquired. Held in-process for the duration of
-        // the local merge and **shared** with every Git child of the merge (T-72), so a SIGKILLed
-        // CLI still excludes parent writers until its in-flight Git child exits.
-        // Unix only; elsewhere behaviour is unchanged.
+        let mut writers = Vec::new();
         #[cfg(unix)]
-        let _parent_lock = match (&parent_build, &parent_write_lease) {
-            (Some(parent), Some(pw_lease)) => {
-                match crate::worktree_lock::WorktreeLock::parent(&board, &self.repo_root, parent) {
-                    Ok(Some(lock)) => {
-                        lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
-                        Some(lock)
-                    }
-                    Ok(None) => {
-                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
-                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                        bail!(
-                            "cannot merge `{}` into `{}`: parent build `{}` worktree write lease (`{pw_lease}`) is currently held: its worktree lock is held by {}",
-                            build.slug,
-                            change.target_branch.as_str(),
-                            parent.slug,
-                            crate::worktree_lock::WorktreeLock::holder_description(
-                                &self.repo_root,
-                                &parent.slug
-                            )
-                        );
-                    }
-                    Err(err) => {
-                        let _ = board.release_lease(pw_lease, Some(&lease_holder));
-                        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-                        return Err(err);
-                    }
-                }
+        let mut _parent_lock = None;
+        if let Some(parent) = &parent_build {
+            let c = crate::board::changes::by_id(
+                board.conn(),
+                change
+                    .integration_change_id
+                    .as_deref()
+                    .context("missing parent")?,
+            )?;
+            let key =
+                crate::board::assignments::Pin::resolve(Path::new(&c.worktree_path))?.resource();
+            let legacy = format!("worktree-write:{}", parent.slug);
+            let busy = format!(
+                "parent build `{}` worktree write lease (`{legacy}`) is currently held",
+                parent.slug
+            );
+            if parent.change_count == 1 {
+                writers
+                    .push(LandingLease::take(&board, legacy, &holder, 300)?.context(busy.clone())?);
             }
-            _ => None,
-        };
-
+            #[cfg(unix)]
+            {
+                let lock = crate::worktree_lock::WorktreeLock::parent(
+                    &board,
+                    &self.repo_root,
+                    parent,
+                    &holder,
+                )?
+                .with_context(|| {
+                    let description = crate::worktree_lock::WorktreeLock::holder_description(
+                        &self.repo_root,
+                        &parent.slug,
+                    );
+                    format!("{busy}: its worktree lock is held by {description}")
+                })?;
+                lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
+                _parent_lock = Some(lock);
+            }
+            writers.push(
+                LandingLease::take(&board, key, &holder, 300)?
+                    .context("parent worktree write lease held")?,
+            );
+            c.check_live(board.conn())?;
+            crate::board::coordination::no_pending(board.conn(), &parent.id)?;
+        }
         let commit_msg = format!(
             "Merge build {} ({})",
             build.slug,
@@ -5078,10 +5119,11 @@ impl Service {
         let merge_lock = _parent_lock.as_ref();
         #[cfg(not(unix))]
         let merge_lock = None;
-        let merge_result = git::merge_branch_locally_with_lock(
+        let merge_result = git::merge_approved(
             &self.repo_root,
             change.target_branch.as_str(),
             change.branch.as_str(),
+            &head_sha,
             &commit_msg,
             merge_lock,
             // Lazy: only a target checked out nowhere (Case 3) needs a temporary worktree, and
@@ -5089,16 +5131,9 @@ impl Service {
             &|| self.build_worktrees_root(),
         );
 
-        #[cfg(unix)]
-        drop(_parent_lock);
-        if let Some(pw_lease) = &parent_write_lease {
-            let _ = board.release_lease(pw_lease, Some(&lease_holder));
-        }
-
         let merged_sha = match merge_result {
             Ok(sha) => sha,
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 if err
                     .downcast_ref::<git::DirtyTargetWorktreeError>()
                     .is_some()
@@ -5158,21 +5193,21 @@ impl Service {
         let gate = crate::finalize::CliGate;
         let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
         ctx.hooks = hooks;
-        let outcome = match crate::finalize::finalize_merged_build(
+        let outcome = match crate::finalize::finalize_change(
             &mut board,
             self.finalize_env(),
             &build.slug,
+            &change,
             &request,
             &ctx,
         ) {
             Ok(crate::board::forge::Guarded::Done(o)) => o,
             Ok(crate::board::forge::Guarded::Fenced) => unreachable!("unguarded finalization"),
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 return Err(err);
             }
         };
-        let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
         let mut res = self.merge_response_from_outcome(
             outcome,
             change.target_branch.as_str(),
@@ -5185,26 +5220,19 @@ impl Service {
 
     /// The forge path of `ab merge approve` (forge.md §4): `pr.merge` at the verified HEAD,
     /// then finalize (`merged`/`already_merged`) or record the queued approval (`queued`).
+    #[allow(clippy::too_many_arguments)]
     fn merge_via_forge(
         &self,
         board: &mut Board,
         build: &Build,
+        change: &crate::board::Change,
         head_sha: &str,
         approval: crate::board::finalize::ApprovalContext,
         opts: &MergeApproveOptions,
         hooks: Option<crate::finalize::FinalizeHooks>,
+        lease: LandingLease,
     ) -> Result<MergeApproveResponse> {
         use ab_forge_protocol::{PrMergeParams, PrMergeStatus};
-        let change = board.single_change(&build.id)?;
-        let lease_holder = format!("merge:{}", build.slug);
-        let merge_lease = format!("merge:{}", change.target_branch.as_str());
-        if !board.acquire_lease(&merge_lease, &lease_holder, FORGE_MERGE_LEASE_TTL_SECS)? {
-            bail!("merge lock `{merge_lease}` is currently held by another merge in progress");
-        }
-        if let Err(err) = board.single_change(&build.id) {
-            let _ = board.release_lease(&merge_lease, Some(&lease_holder));
-            return Err(err);
-        }
         let gh = &self.config.forge.github;
         let method = opts
             .method
@@ -5214,6 +5242,8 @@ impl Service {
             pr_number: build.pr_number.and_then(|n| u64::try_from(n).ok()),
             pr_url: build.pr_url.clone(),
             head_sha: head_sha.to_string(),
+            expected_head_branch: Some(change.branch.clone()),
+            expected_base_branch: Some(change.target_branch.clone()),
             method,
             auto_merge: Some(opts.auto || gh.auto_merge),
             delete_branch: Some(gh.delete_branch_on_merge),
@@ -5229,7 +5259,6 @@ impl Service {
         let res = match res {
             Ok(r) => r,
             Err(err) => {
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 return Err(forge_merge_failure(
                     build,
                     head_sha,
@@ -5239,10 +5268,11 @@ impl Service {
                 ));
             }
         };
+        self.require_landing_authority(&build.slug, "approve and execute a merge")?;
         match res.status {
             PrMergeStatus::Unknown => {
                 // Fail closed: only an explicit `merged` / `already_merged` confirms a landing.
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
                 bail!(
                     "forge adapter returned an unrecognized or missing `pr.merge` status for `{}` ({pr_label}); the merge was NOT confirmed and the build was left active. Check the PR on the forge, then use `ab merge complete {}` once it has landed.",
                     build.slug,
@@ -5256,6 +5286,15 @@ impl Service {
                     "{pr_label} for `{}` queued for merge (auto-merge/merge queue) at `{sha7}`; finalization runs when the forge reports the merge.",
                     build.slug,
                 );
+                let notice = if build.change_count > 1 {
+                    format!(
+                        "{notice} Change {} targets {}.",
+                        crate::forge::ForgeText(&change.name),
+                        crate::forge::ForgeText(&change.target_branch)
+                    )
+                } else {
+                    notice
+                };
                 let quiet = PostOptions {
                     suppress_lead_wake: true,
                     ..PostOptions::default()
@@ -5282,7 +5321,7 @@ impl Service {
                         ));
                     }
                 }
-                let recorded = board.record_merge_queued_observed(
+                let recorded = board.queue_change(
                     &QueuedMergeRequest {
                         build_id: &build.id,
                         actor: &self.actor,
@@ -5292,8 +5331,9 @@ impl Service {
                         notices: &notices,
                     },
                     build.pr_head_sha.as_deref(),
+                    Some(change),
                 );
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
                 let mut warnings: Vec<String> = res
                     .diagnostics
                     .iter()
@@ -5374,14 +5414,16 @@ impl Service {
                 let gate = crate::finalize::CliGate;
                 let mut ctx = crate::finalize::FinalizeCtx::cli(&gate);
                 ctx.hooks = hooks;
-                let out = crate::finalize::finalize_merged_build(
+                drop(lease);
+                let out = crate::finalize::finalize_change(
                     board,
                     self.finalize_env(),
                     &build.slug,
+                    change,
                     &request,
                     &ctx,
                 );
-                let _ = board.release_lease(&merge_lease, Some(&lease_holder));
+
                 let outcome = match out? {
                     crate::board::forge::Guarded::Done(o) => o,
                     crate::board::forge::Guarded::Fenced => unreachable!("unguarded finalization"),
@@ -5419,14 +5461,13 @@ impl Service {
         hooks: Option<crate::finalize::FinalizeHooks>,
     ) -> Result<MergeCompleteResponse> {
         use crate::board::finalize::{FinalizeSource, ShaKind};
-        self.require_capability("merge", "complete a merge", false)?;
-        self.require_owner(slug, false)?;
+        self.require_landing_authority(slug, "complete a merge")?;
         let mut board = self.open_board()?;
         let build = board
             .get_build_by_slug(slug)?
             .with_context(|| format!("build not found: {slug}"))?;
-        let change = board.single_change(&build.id)?;
-        change.check_root(&self.repo_root)?;
+        let change = self.selected_change(&board, &build)?;
+        let build = change.project(build);
         if build.status == "aborted" {
             bail!(
                 "cannot complete merge of `{}`: build is aborted",
@@ -5449,6 +5490,15 @@ impl Service {
             out.already_finalized = !was_incomplete;
             return self.merge_complete_response(out, was_incomplete);
         }
+        crate::board::coordination::no_pending(board.conn(), &build.id)?;
+        if change.landing_state == "merged" {
+            let journal = Board::journal_for(board.conn(), &change.id)?;
+            return self.merge_complete_response(
+                crate::finalize::already_finalized_outcome(build, journal),
+                false,
+            );
+        }
+        board.bound_parent(&change)?;
         let shas = if force {
             crate::finalize::FinalizeShas {
                 merged_sha: None,
@@ -5485,8 +5535,10 @@ impl Service {
                     crate::forge::ForgeText(state)
                 );
             }
+            change.validate_pr(&pr)?;
             crate::finalize::FinalizeShas::from_pr(&pr, build.head_sha.as_deref())
         };
+        self.require_landing_authority(slug, "complete a merge")?;
         let pr_number = build.pr_number;
         let request = crate::finalize::FinalizeRequest {
             source: FinalizeSource::MergeComplete,
@@ -5498,10 +5550,11 @@ impl Service {
             merged_by: None,
             approval: Default::default(),
         };
-        let out = crate::finalize::finalize_merged_build(
+        let out = crate::finalize::finalize_change(
             &mut board,
             self.finalize_env(),
             &build.slug,
+            &change,
             &request,
             &ctx,
         )?;
@@ -5542,23 +5595,18 @@ impl Service {
     /// A12 held-turn guard: refuses a merge while the build, or the active parent whose
     /// worktree the landing writes or syncs, has an unreconciled orphaned turn.
     pub(crate) fn refuse_held_turns(board: &Board, build: &Build) -> Result<()> {
-        let mut scoped = vec![build.clone()];
-        if let Some(parent) = board.bound_parent(&board.single_change(&build.id)?)? {
-            scoped.push(parent);
-        }
-        for b in scoped {
-            if let Some(t) = board
-                .held_turns(crate::board::lifecycle::HoldScope::Build(&b.id))?
-                .into_iter()
-                .next()
-            {
-                bail!(
-                    "unreconciled orphaned turn {} ({}) on `{}`; see #escalations or run `ab build reconcile`",
-                    t.id,
-                    t.actor,
-                    b.slug
-                );
-            }
+        let b = build;
+        if let Some(t) = board
+            .held_turns(crate::board::lifecycle::HoldScope::Build(&b.id))?
+            .into_iter()
+            .next()
+        {
+            bail!(
+                "unreconciled orphaned turn {} ({}) on `{}`; see #escalations or run `ab build reconcile`",
+                t.id,
+                t.actor,
+                b.slug
+            );
         }
         Ok(())
     }

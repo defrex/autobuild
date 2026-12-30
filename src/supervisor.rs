@@ -430,7 +430,7 @@ pub struct Supervisor {
     skill_home: Option<PathBuf>,
     retry_upgrade: bool,
     upgrades: Option<mechanical_upgrade::Worker>,
-    forge_watch: Option<forge_watch::ForgeWatchWorker>,
+    forge_watch: Vec<forge_watch::ForgeWatchWorker>,
     watch_backoff_bounds: (Duration, Duration),
     watch_backoff_reset_after: Duration,
     /// Test-only `[forge].poll_interval_seconds` override applied to the forge watch worker's
@@ -562,7 +562,7 @@ impl Supervisor {
             skill_home: std::env::var_os("HOME").map(PathBuf::from),
             retry_upgrade: false,
             upgrades: None,
-            forge_watch: None,
+            forge_watch: Vec::new(),
             watch_backoff_bounds: (DEFAULT_WATCH_MIN_BACKOFF, DEFAULT_WATCH_MAX_BACKOFF),
             watch_backoff_reset_after: DEFAULT_WATCH_BACKOFF_RESET_AFTER,
             forge_poll_interval_override: None,
@@ -667,48 +667,60 @@ impl Supervisor {
 
     /// Stops and joins the forge watch worker, if running.
     pub fn stop_forge_watch(&mut self) {
-        if let Some(mut worker) = self.forge_watch.take() {
+        for mut worker in self.forge_watch.drain(..) {
             worker.stop_and_join();
         }
     }
 
     /// Starts, restarts (config change) or stops (provider = local) the forge watch.
     fn sync_forge_watch(&mut self) {
-        if !self.config.forge.is_enabled() {
-            if self.forge_watch.is_some() {
-                self.stop_forge_watch();
-                self.log_sink
-                    .log("[ab up] stopped forge adapter watch (forge.provider switched to local)");
-            }
+        if self.is_fenced() {
+            self.stop_forge_watch();
             return;
         }
+        let mut desired = Vec::new();
+        if let Some(ctx) = &self.profile {
+            for (name, b) in &ctx.identity.checkouts {
+                if let Ok(repo) = ctx.current().repo(name)
+                    && repo.forge.is_enabled()
+                {
+                    desired.push(forge_watch::ForgeWatchConfigKey {
+                        root: b.main_root.clone(),
+                        base_branch: repo.base_branch.clone(),
+                        forge: repo.forge.clone(),
+                    });
+                }
+            }
+        } else if self.config.forge.is_enabled() {
+            desired.push(forge_watch::ForgeWatchConfigKey {
+                root: self.repo_root.clone(),
+                base_branch: self.config.base_branch.clone(),
+                forge: self.config.forge.clone(),
+            });
+        }
+        if self.forge_watch.iter().map(|w| &w.config_key).eq(&desired) {
+            return;
+        }
+        self.stop_forge_watch();
+        for key in desired {
+            self.start_forge_watch(key);
+        }
+    }
+    fn start_forge_watch(&mut self, desired_key: forge_watch::ForgeWatchConfigKey) {
         let Some(holder) = self.holder.clone() else {
             return;
         };
-        let desired_key = forge_watch::ForgeWatchConfigKey {
-            base_branch: self.config.base_branch.clone(),
-            forge: self.config.forge.clone(),
-        };
-        if self
-            .forge_watch
-            .as_ref()
-            .is_some_and(|w| w.config_key == desired_key)
-        {
-            return;
-        }
-        if self.forge_watch.is_some() {
-            self.stop_forge_watch();
-            self.log_sink
-                .log("[ab up] restarting forge adapter watch after config change");
-        }
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut worker_config = self.config.clone();
+        worker_config.forge = desired_key.forge.clone();
+        worker_config.base_branch = desired_key.base_branch.clone();
         if let Some(secs) = self.forge_poll_interval_override {
             worker_config.forge.poll_interval_seconds = secs;
         }
         let params = forge_watch::ForgeWatchParams {
-            repo_root: self.repo_root.clone(),
+            db: self.db.clone(),
+            repo_root: desired_key.root.clone(),
             config: worker_config,
             log_sink: self.log_sink.clone(),
             stop_signal: Arc::clone(&stop_signal),
@@ -724,7 +736,7 @@ impl Supervisor {
             .spawn(move || forge_watch::run_forge_watch_loop(params))
         {
             Ok(handle) => {
-                self.forge_watch = Some(forge_watch::ForgeWatchWorker {
+                self.forge_watch.push(forge_watch::ForgeWatchWorker {
                     config_key: desired_key,
                     stop_signal,
                     stop_flag,
@@ -1493,7 +1505,7 @@ impl Supervisor {
         for w in &self.ticket_watch {
             w.request_stop();
         }
-        if let Some(w) = &self.forge_watch {
+        for w in &self.forge_watch {
             w.request_stop();
         }
         if let Some(f) = &self.finalizer {
@@ -1620,6 +1632,7 @@ impl Supervisor {
     pub fn tick_once(&mut self) -> Result<usize> {
         if self.is_fenced() {
             self.stop_ticket_watch();
+            self.stop_forge_watch();
             return Ok(0);
         }
         if let Some(ctx) = &mut self.profile {
@@ -1632,6 +1645,7 @@ impl Supervisor {
                     let p = ctx.current();
                     if self.fenced.load(Ordering::SeqCst) {
                         self.stop_ticket_watch();
+                        self.stop_forge_watch();
                         return Ok(0);
                     }
                     let fence = self.fenced.clone();
@@ -1652,6 +1666,7 @@ impl Supervisor {
                 Ok(false) => {}
             }
             self.sync_ticket_watch();
+            self.sync_forge_watch();
             self.hooks
                 .sync(&self.config, self.holder.as_deref(), self.is_fenced());
             if self.is_fenced() {
@@ -1723,7 +1738,7 @@ impl Supervisor {
             self.start_finalizer();
             // The forge watch holds the old finalizer's nudge sender: restart it too
             // (`sync_forge_watch` respawns it unless the provider switched to local).
-            if self.forge_watch.is_some() {
+            if !self.forge_watch.is_empty() {
                 self.stop_forge_watch();
                 if !self.config.forge.is_enabled() {
                     self.log_sink.log(
@@ -2636,7 +2651,32 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
-        let evidence = crate::runner::evidence_prompt(board, &build);
+        let mut evidence = crate::runner::evidence_prompt(board, &build);
+        if profile.is_some() || build.change_count > 1 {
+            for c in board.list_changes(&build.id)? {
+                let (repo, forge) = if let Some(ctx) = &self.profile {
+                    let (key, _) = ctx
+                        .identity
+                        .checkouts
+                        .iter()
+                        .find(|(_, v)| v.common_dir == std::path::Path::new(&c.repository_id))
+                        .context("missing change checkout")?;
+                    (key.as_str(), &ctx.current().repo(key)?.forge)
+                } else {
+                    ("default", &self.config.forge)
+                };
+                evidence.push_str(&format!(
+                    "\n--change {} --repo {} | {} -> {} | {} | forge {} | merge_policy {}",
+                    c.name,
+                    repo,
+                    c.branch,
+                    c.target_branch,
+                    c.landing_state,
+                    forge.provider,
+                    forge.merge_policy
+                ));
+            }
+        }
         let completed = claimed
             .iter()
             .filter_map(|w| w.specialist_job_id.as_deref())

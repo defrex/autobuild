@@ -1459,6 +1459,45 @@ fn merge_branch_locally_with(
     commit_message: &str,
     temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
 ) -> Result<String> {
+    merge_revision(
+        git,
+        repo_root,
+        target_branch,
+        source_branch,
+        None,
+        commit_message,
+        temp_worktree_root,
+    )
+}
+
+pub(crate) fn merge_approved(
+    root: &Path,
+    target: &str,
+    source: &str,
+    oid: &str,
+    message: &str,
+    lock: Option<&crate::worktree_lock::WorktreeLock>,
+    temp: &dyn Fn() -> Result<PathBuf>,
+) -> Result<String> {
+    merge_revision(
+        LocalGit::new(lock),
+        root,
+        target,
+        source,
+        Some(oid),
+        message,
+        temp,
+    )
+}
+fn merge_revision(
+    git: LocalGit<'_>,
+    repo_root: &Path,
+    target_branch: &str,
+    source_branch: &str,
+    expected: Option<&str>,
+    commit_message: &str,
+    temp_worktree_root: &dyn Fn() -> Result<PathBuf>,
+) -> Result<String> {
     if target_branch == source_branch {
         bail!("cannot merge branch `{source_branch}` into itself");
     }
@@ -1469,6 +1508,23 @@ fn merge_branch_locally_with(
         bail!("source branch `{source_branch}` does not exist locally");
     }
 
+    let source_branch = if let Some(oid) = expected {
+        anyhow::ensure!(
+            git_stdout_with(
+                git,
+                repo_root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{source_branch}")
+                ]
+            )? == oid,
+            "source revision changed"
+        );
+        oid
+    } else {
+        source_branch
+    };
     // Case 1: target_branch is checked out directly in repo_root.
     if current_branch_opt_with(git, repo_root)?.as_deref() == Some(target_branch) {
         return merge_in_existing_worktree_with(

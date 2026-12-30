@@ -4703,3 +4703,157 @@ fn pending_change_blocks_writer_admission_launch_and_finalization() -> anyhow::R
     assert!(b.get_build_finalization(&id)?.is_none());
     Ok(())
 }
+
+#[test]
+fn extending_automatic_build_preserves_ticket_and_sibling_across_forge_landings()
+-> anyhow::Result<()> {
+    use autobuild::{board::NewChange, context::CheckoutBinding};
+    for queued in [false, true] {
+        let (_tmp, root, state, trace, head) = forge_build_with_pr(if queued {
+            &["--merge-mode", "queued"]
+        } else {
+            &[]
+        });
+        let mut db = board(&root);
+        let b = db.get_build_by_slug("feat")?.unwrap();
+        let api = db.single_change(&b.id)?;
+        let sibling = root.join("web");
+        run_git(&root, &["worktree", "add", "-qb", "web", "web", "main"]);
+        let checkout = CheckoutBinding::new(&root)?;
+        db.add_change(
+            &b.id,
+            NewChange {
+                name: "web",
+                checkout: &checkout,
+                worktree_path: &sibling,
+                owns_worktree: false,
+                branch: "web",
+                target_branch: "main",
+                head_sha: None,
+                integration_change_id: None,
+            },
+        )?;
+        let user = svc(&root, "user", None);
+        assert!(user.merge_approve("feat", None, false).is_err());
+        let selected =
+            svc(&root, "user", None).select_landing(None, Some("feat"), Some(&api.name), None)?;
+        let result = selected.merge_approve("feat", None, false)?;
+        if queued {
+            assert_eq!(result.outcome, "queued");
+            let mut data: Value = serde_json::from_str(&fs::read_to_string(&state)?)?;
+            data["prs"]["42"]["merged"] = json!(true);
+            data["prs"]["42"]["base_branch"] = json!("wrong");
+            fs::write(&state, data.to_string())?;
+            assert!(selected.merge_complete("feat", false).is_err());
+            assert_eq!(
+                db.get_change(&b.id, &api.name)?.unwrap().landing_state,
+                "queued"
+            );
+            data["prs"]["42"]["base_branch"] = json!("main");
+            fs::write(&state, data.to_string())?;
+            selected.merge_complete("feat", false)?;
+        }
+        assert_eq!(
+            selected.merge_approve("feat", None, false)?.outcome,
+            "already_merged"
+        );
+        let calls = traced_requests(&trace, "pr.merge");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["params"]["expected_base_branch"], "main");
+        assert_eq!(calls[0]["params"]["expected_head_branch"], api.branch);
+        assert_eq!(
+            db.get_change(&b.id, &api.name)?.unwrap().merge_approved_sha,
+            Some(head)
+        );
+        assert_eq!(
+            db.get_change(&b.id, "web")?.unwrap().landing_state,
+            "active"
+        );
+        assert!(Path::new(&api.worktree_path).exists() && sibling.exists());
+        let ticket = b.ticket_id.unwrap();
+        assert_ne!(db.get_ticket(&ticket)?.unwrap().status, "done");
+        assert!(db.get_active_lease(&format!("ticket:{ticket}"))?.is_some());
+        assert!(db.list_incomplete_finalizations(false)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_child_invalidates_only_its_bound_parent_change() -> anyhow::Result<()> {
+    use autobuild::{board::NewChange, context::CheckoutBinding};
+    let (_tmp, root) = parent_child_repo();
+    let mut db = board(&root);
+    let parent = db.get_build_by_slug("parent")?.unwrap();
+    let api = db.single_change(&parent.id)?;
+    let web = root.join(".autobuild/web");
+    run_git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "integration-web",
+            ".autobuild/web",
+            "main",
+        ],
+    );
+    let checkout = CheckoutBinding::new(&root)?;
+    db.add_change(
+        &parent.id,
+        NewChange {
+            name: "web",
+            checkout: &checkout,
+            worktree_path: &web,
+            owns_worktree: false,
+            branch: "integration-web",
+            target_branch: "main",
+            head_sha: None,
+            integration_change_id: None,
+        },
+    )?;
+    let user = svc(&root, "user", None);
+    let verify = |name| user.verify_selected(Some("parent"), None, Some(name), None);
+    verify(&api.name)?;
+    let sibling = verify("web")?.receipt.id;
+    let select =
+        |name| svc(&root, "user", None).select_landing(None, Some("parent"), Some(name), None);
+    let err = select(&api.name)?
+        .merge_approve("parent", None, false)
+        .unwrap_err();
+    assert!(err.to_string().contains("active child"), "{err}");
+    let tic = user.ticket_create("Other consumer", "Body", "ready", Some("integration-web"))?;
+    user.build_start(&tic.id, Some("other"), Some("integration-web"))?;
+    let direct = user.ticket_create("Direct", "Body", "ready", Some("main"))?;
+    user.build_start(&direct.id, Some("direct"), Some("main"))?;
+    let err = select("web")?
+        .merge_approve("parent", None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("other") && !err.contains("direct") && !err.contains("child,"),
+        "{err}"
+    );
+    let before = wake_count(&root, "lead:parent");
+    let outcome = user.merge_approve("child", None, false)?;
+    assert!(outcome.parent_verify_invalidated);
+    assert_eq!(outcome.parent_build_slug.as_deref(), Some("parent"));
+    assert_eq!(
+        db.get_change(&parent.id, &api.name)?
+            .unwrap()
+            .verify_receipt_id,
+        None
+    );
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().verify_receipt_id,
+        Some(sibling)
+    );
+    user.merge_approve("child", None, false)?;
+    assert_eq!(wake_count(&root, "lead:parent"), before + 1);
+    verify(&api.name)?;
+    select(&api.name)?.merge_approve("parent", None, false)?;
+    assert_eq!(
+        db.get_change(&parent.id, "web")?.unwrap().landing_state,
+        "active"
+    );
+    Ok(())
+}

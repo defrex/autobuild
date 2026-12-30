@@ -400,3 +400,7 @@ Use `dm open ADDRESS`, `dm new RUNNER --dir DIR`, `dm list` and `dm archive ADDR
 Use `ab build start <id> --project-lead <address>` for explicit delegation. Check `ab build show <slug>` or the JSON Build field `project_lead_instance_id`. Subtickets inherit the parent assignment unless overridden. Open one session with `ab director --project-lead <address>`. Target a named runner with `ab runner clear <address>`. Inspect held turns before using `ab build reconcile --role <address> --assume-dead --reason "…"`. Select a responder pin with `ab briefing show --channel <channel>` or `ab briefing set --channel <channel> --clear`.
 
 Use `--source NAME` on ticket operations to select a tracker. A checkout accepts `--source default` on ticket commands and build start. See the [tested two-tracker recipe](cookbook.md#select-one-of-two-trackers).
+
+## Landing named changes
+
+Use `--change NAME` on merge approve, merge complete and PR linkage. An optional global `--repo KEY` must match. A bound assignment selects only its own change.

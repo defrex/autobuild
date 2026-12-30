@@ -235,6 +235,10 @@ pub struct PrGetResult {
 #[serde(default)]
 pub struct PrMergeParams {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_head_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
@@ -417,6 +421,7 @@ pub struct EventPrReview {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventPrMerged {
+    pub head_sha: Option<String>,
     pub build_id: Option<String>,
     pub branch: String,
     pub target_branch: String,
@@ -616,6 +621,8 @@ mod tests {
         round_trip_request(
             METHOD_PR_MERGE,
             &PrMergeParams {
+                expected_base_branch: None,
+                expected_head_branch: None,
                 pr_number: Some(42),
                 pr_url: Some("https://github.com/o/r/pull/42".to_string()),
                 head_sha: "abc".to_string(),

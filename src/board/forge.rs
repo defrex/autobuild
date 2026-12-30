@@ -167,22 +167,13 @@ pub enum QueuedMergeOutcome {
     Stale { current: PrIdentity },
 }
 
-/// `changes.merge_approval_json` for `build_id` (`None` when unset or the row is missing).
-fn approval_json_tx(tx: &Transaction<'_>, build_id: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row(
-            "SELECT merge_approval_json FROM build_compat WHERE id = ?1",
-            params![build_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 /// A different PR cannot inherit either the marker or the approval.
-fn invalidate_queued_marker_tx(tx: &Transaction<'_>, build: &Build) -> Result<()> {
-    tx.execute("DELETE FROM evidence WHERE kind='queue' AND subject IN(SELECT id FROM changes WHERE build_id=?)",[&build.id])?;
-    tx.execute("UPDATE changes SET merge_approval_json=NULL,merge_approved_by=NULL,merge_approved_at=NULL,merge_approved_sha=NULL,landing_state='active' WHERE build_id=? AND landing_state='queued'",[&build.id])?;
+pub(crate) fn invalidate_queued_marker_tx(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM evidence WHERE kind='queue' AND subject=?",
+        [id],
+    )?;
+    tx.execute("UPDATE changes SET merge_approval_json=NULL,merge_approved_by=NULL,merge_approved_at=NULL,merge_approved_sha=NULL,landing_state='active' WHERE id=? AND landing_state='queued'",[id])?;
     Ok(())
 }
 
@@ -201,7 +192,7 @@ impl Board {
         writer: Option<(&str, Option<&str>, &str)>,
     ) -> Result<Build> {
         let tx = self.write_tx()?;
-        let result = Self::pr_tx(&tx, slug, update, writer)?;
+        let result = Self::pr_tx(&tx, slug, update, writer, None)?;
         tx.commit()?;
         Ok(result)
     }
@@ -210,6 +201,7 @@ impl Board {
         slug: &str,
         update: PrLinkUpdate,
         writer: Option<(&str, Option<&str>, &str)>,
+        selected: Option<&super::Change>,
     ) -> Result<Build> {
         let now = now_rfc3339();
         let existing = tx
@@ -220,14 +212,26 @@ impl Board {
             )
             .optional()?
             .with_context(|| format!("build not found: {slug}"))?;
+        let c = match selected {
+            Some(c) => c.current(tx)?,
+            None => super::require_single_change_tx(tx, &existing.id)?,
+        };
+        anyhow::ensure!(
+            c.build_id == existing.id && matches!(c.landing_state.as_str(), "active" | "queued"),
+            "inactive or foreign PR change"
+        );
+        let existing = c.project(existing);
         if let Some((actor, turn, instance)) = writer {
             anyhow::ensure!(
-                super::instances::running_job(tx, actor, turn)?
-                    .is_some_and(|j| j.instance == instance && j.write && j.slug == existing.slug),
+                super::instances::running_job(tx, actor, turn)?.is_some_and(|j| j.instance
+                    == instance
+                    && j.write
+                    && j.slug == existing.slug
+                    && j.change_id.as_ref() == Some(&c.id)),
                 "permission denied: stale specialist writer"
             );
         }
-        super::require_single_change_tx(tx, &existing.id)?;
+
         tx.execute(
             "UPDATE builds SET updated_at=? WHERE id=?",
             params![now, existing.id],
@@ -236,10 +240,10 @@ impl Board {
             PrLinkUpdate::Clear => {
                 tx.execute(
                     "UPDATE changes
-                     SET pr_url = NULL, pr_number = NULL, pr_state = NULL, pr_head_sha = NULL WHERE build_id = ?1",
-                    params![existing.id],
+                     SET pr_url = NULL, pr_number = NULL, pr_state = NULL, pr_head_sha = NULL WHERE id = ?1",
+                    params![c.id],
                 )?;
-                invalidate_queued_marker_tx(tx, &existing)?;
+                invalidate_queued_marker_tx(tx, &c.id)?;
             }
             PrLinkUpdate::Set { url, number } => {
                 if url.is_none() && number.is_none() {
@@ -271,26 +275,26 @@ impl Board {
                 if changed {
                     tx.execute(
                         "UPDATE changes
-                         SET pr_url = ?2, pr_number = ?3, pr_state = 'open', pr_head_sha = NULL WHERE build_id = ?1",
-                        params![existing.id, new_url, new_number],
+                         SET pr_url = ?2, pr_number = ?3, pr_state = 'open', pr_head_sha = NULL WHERE id = ?1",
+                        params![c.id, new_url, new_number],
                     )?;
-                    invalidate_queued_marker_tx(tx, &existing)?;
+                    invalidate_queued_marker_tx(tx, &c.id)?;
                 } else {
                     tx.execute(
                         "UPDATE changes
-                         SET pr_state = COALESCE(pr_state, 'open') WHERE build_id = ?1",
-                        params![existing.id],
+                         SET pr_state = COALESCE(pr_state, 'open') WHERE id = ?1",
+                        params![c.id],
                     )?;
                 }
             }
         }
         let build = tx.query_row(
-            "SELECT * FROM build_compat WHERE id = ?1",
-            params![existing.id],
+            "SELECT * FROM build_compat WHERE id = (SELECT build_id FROM changes WHERE id=?1)",
+            params![c.id],
             row_to_build,
         )?;
 
-        Ok(build)
+        Ok(super::changes::by_id(tx, &c.id)?.project(build))
     }
 
     /// Applies a forge-observed PR snapshot (auto-attach URL/number, cache state and head).
@@ -300,6 +304,15 @@ impl Board {
         guard: Option<&str>,
         build_id: &str,
         obs: &PrObservation<'_>,
+    ) -> Result<Guarded<PrObservationOutcome>> {
+        self.observe(guard, build_id, obs, None)
+    }
+    pub(crate) fn observe(
+        &mut self,
+        guard: Option<&str>,
+        build_id: &str,
+        obs: &PrObservation<'_>,
+        selected: Option<&super::Change>,
     ) -> Result<Guarded<PrObservationOutcome>> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
@@ -322,7 +335,8 @@ impl Board {
                 ..PrObservationOutcome::default()
             }));
         }
-        super::require_single_change_tx(&tx, build_id)?;
+        let c = event_change(&tx, build_id, selected)?;
+        let build = c.project(build);
         let had_pr = build.has_pr();
         let new_url = obs.url.map(str::to_string).or(build.pr_url.clone());
         let new_number = obs.number.or(build.pr_number);
@@ -353,8 +367,8 @@ impl Board {
             };
             tx.execute(
                 "UPDATE changes
-                 SET pr_url = ?2, pr_number = ?3, pr_state = ?4, pr_head_sha = ?5 WHERE build_id = ?1 AND landing_state NOT IN ('merged','aborted')",
-                params![build.id, new_url, new_number, next_state, next_head],
+                 SET pr_url = ?2, pr_number = ?3, pr_state = ?4, pr_head_sha = ?5 WHERE id = ?1 AND landing_state NOT IN ('merged','aborted')",
+                params![c.id, new_url, new_number, next_state, next_head],
             )?;
         }
         if head_changed
@@ -364,7 +378,7 @@ impl Board {
                     number: new_number,
                 })
         {
-            invalidate_queued_marker_tx(&tx, &build)?;
+            invalidate_queued_marker_tx(&tx, &c.id)?;
         }
         tx.commit()?;
         Ok(Guarded::Done(PrObservationOutcome {
@@ -384,12 +398,22 @@ impl Board {
         build_id: &str,
         posts: &[ForgePost],
     ) -> Result<Guarded<bool>> {
+        self.record_event(guard, dedupe_key, build_id, posts, None)
+    }
+    pub(crate) fn record_event(
+        &mut self,
+        guard: Option<&str>,
+        dedupe_key: &str,
+        build_id: &str,
+        posts: &[ForgePost],
+        selected: Option<&super::Change>,
+    ) -> Result<Guarded<bool>> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(Guarded::Fenced);
         }
-        let c = super::require_single_change_tx(&tx, build_id)?;
+        let c = event_change(&tx, build_id, selected)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO forge_events_seen (dedupe_key, change_id, seen_at)
              VALUES (?1, ?2, ?3)",
@@ -490,16 +514,24 @@ impl Board {
         guard: Option<&str>,
         build_id: &str,
     ) -> Result<Guarded<bool>> {
+        self.close_pr(guard, build_id, None)
+    }
+    pub(crate) fn close_pr(
+        &mut self,
+        guard: Option<&str>,
+        build_id: &str,
+        selected: Option<&super::Change>,
+    ) -> Result<Guarded<bool>> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, guard)? {
             return Ok(Guarded::Fenced);
         }
-        super::require_single_change_tx(&tx, build_id)?;
+        let c = event_change(&tx, build_id, selected)?;
         let n = tx.execute(
-            "UPDATE changes SET pr_state = 'closed' WHERE build_id = ?1 AND landing_state NOT IN ('merged','aborted')
+            "UPDATE changes SET pr_state = 'closed' WHERE id = ?1 AND landing_state NOT IN ('merged','aborted')
                AND (pr_state IS NULL OR pr_state != 'closed')",
-            params![build_id],
+            params![c.id],
         )?;
         if n > 0 {
             tx.execute(
@@ -557,6 +589,14 @@ impl Board {
         req: &QueuedMergeRequest<'_>,
         before: Option<&str>,
     ) -> Result<QueuedMergeOutcome> {
+        self.queue_change(req, before, None)
+    }
+    pub(crate) fn queue_change(
+        &mut self,
+        req: &QueuedMergeRequest<'_>,
+        before: Option<&str>,
+        selected: Option<&super::Change>,
+    ) -> Result<QueuedMergeOutcome> {
         let tx = self.write_tx()?;
         let now = now_rfc3339();
         let row = tx
@@ -574,7 +614,16 @@ impl Board {
             );
         };
         super::coordination::no_pending(&tx, &row.id)?;
-        let change = super::require_single_change_tx(&tx, &row.id)?;
+        let change = match selected {
+            Some(c) => super::changes::by_id(&tx, &c.id)?,
+            None => super::require_single_change_tx(&tx, &row.id)?,
+        };
+        anyhow::ensure!(
+            change.build_id == row.id
+                && matches!(change.landing_state.as_str(), "active" | "queued"),
+            "inactive change"
+        );
+        let row = change.project(row);
         let current = PrIdentity::of(&row);
         if !req.requested.still_names(&current)
             || (row.pr_head_sha.as_deref() != before
@@ -584,12 +633,14 @@ impl Board {
             return Ok(QueuedMergeOutcome::Stale { current });
         }
         let tree = change.check_approval(&tx, req.approval, req.actor, Some(req.head_sha))?;
-        let stored = approval_json_tx(&tx, &row.id)?;
+        let stored = change.merge_approval_json;
         let already_queued = super::evidence::check(&tx, "queue", &change.id).is_ok()
             && QueuedApprovalRecord::parse(stored.as_deref())
                 .is_some_and(|rec| rec.queued_pr.as_ref() == Some(&current))
             && row.merge_approved_sha.as_deref() == Some(req.head_sha)
-            && row.stage == "merging"
+            && (row.stage == "merging"
+                || row.change_count > 1
+                || row.completion_mode == "explicit")
             && row.pr_state.as_deref() != Some("closed");
         let approval_json = serde_json::to_string(&QueuedApprovalRecord {
             approval: req.approval.clone(),
@@ -599,13 +650,13 @@ impl Board {
             "UPDATE changes
              SET merge_approved_by = ?2, merge_approved_sha = ?3, merge_approved_at = ?4,
                  merge_approval_json = ?5, pr_head_sha=?3, landing_state='queued'
-             WHERE build_id = ?1",
-            params![row.id, req.actor, req.head_sha, now, approval_json],
+             WHERE id = ?1",
+            params![change.id, req.actor, req.head_sha, now, approval_json],
         )?;
         super::evidence::seal(&tx, "queue", &change.id, Some(&tree))?;
         tx.execute(
-            "UPDATE builds SET stage='merging',updated_at=? WHERE id=?",
-            params![now, row.id],
+            "UPDATE builds SET stage=CASE WHEN completion_mode='automatic' AND ?=1 THEN 'merging' ELSE stage END,updated_at=? WHERE id=?",
+            params![row.change_count,now, row.id],
         )?;
         if !already_queued {
             for post in req.notices {
@@ -632,6 +683,7 @@ impl Board {
             params![row.id],
             row_to_build,
         )?;
+        let build = super::changes::by_id(&tx, &change.id)?.project(build);
         tx.commit()?;
         Ok(if already_queued {
             QueuedMergeOutcome::AlreadyQueued(build)
@@ -647,12 +699,32 @@ impl Board {
     }
 }
 
+fn event_change(
+    tx: &Transaction<'_>,
+    build: &str,
+    selected: Option<&super::Change>,
+) -> Result<super::Change> {
+    let Some(c) = selected else {
+        return super::require_single_change_tx(tx, build);
+    };
+    let c = c.current(tx)?;
+    anyhow::ensure!(
+        c.build_id == build && matches!(c.landing_state.as_str(), "queued" | "active"),
+        "inactive PR binding"
+    );
+    Ok(c)
+}
 /// Verify before transferring approval to the landing journal.
 pub(crate) fn queued_merge_approval_conn(
     conn: &rusqlite::Connection,
     build_id: &str,
 ) -> Result<Option<ApprovalContext>> {
-    let c = super::require_single_change_tx(conn, build_id)?;
+    queued_for_change(conn, &super::require_single_change_tx(conn, build_id)?)
+}
+pub(crate) fn queued_for_change(
+    conn: &rusqlite::Connection,
+    c: &super::Change,
+) -> Result<Option<ApprovalContext>> {
     if c.landing_state != "queued" {
         return Ok(None);
     }

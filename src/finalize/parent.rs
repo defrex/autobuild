@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::Transaction;
 
 use super::{FinalizePoint, ParentResult, Run, RunStatus, fire, short};
@@ -133,6 +133,7 @@ impl SkipReason {
 enum ParentSync {
     Synced {
         new_head: String,
+        lock: Option<WorktreeLock>,
     },
     Skipped {
         reason: SkipReason,
@@ -243,7 +244,17 @@ pub(super) fn sync_parent(
     if run.ctx.stopped() {
         return Ok(ParentSyncStep::Stop(RunStatus::Interrupted));
     }
-    let resource = parent_lease_resource(&parent.slug);
+    let resource = if parent.change_count == 1 {
+        parent_lease_resource(&parent.slug)
+    } else {
+        crate::board::assignments::Pin::resolve(Path::new(
+            parent
+                .worktree_path
+                .as_deref()
+                .context("missing worktree")?,
+        ))?
+        .resource()
+    };
     let holder = parent_lease_holder(&run.claim.token);
     let result = parent_sync(run, parent, &resource, &holder)?;
     // A stop observed after the probes/fast-forward (e.g. raised just as a child exited) must
@@ -274,7 +285,7 @@ pub(super) fn sync_parent(
             backoff_secs: super::PARENT_LOCK_BACKOFF_SECS,
             note: lock_held_note(&parent.slug, diag.as_ref()),
         },
-        ParentSync::Synced { new_head } => ParentSyncStep::Publish(ParentPublish {
+        ParentSync::Synced { new_head, lock } => ParentSyncStep::Publish(ParentPublish {
             headline: Some(format!(
                 "@lead:{} Child build `{child}`{pr} merged into `{}` at `{}` (parent worktree fast-forwarded).",
                 parent.slug,
@@ -286,7 +297,7 @@ pub(super) fn sync_parent(
             sync: Some("synced".to_string()),
             held_lease: Some((resource, holder)),
             instruction: None,
-            lock: None,
+            lock,
         }),
         ParentSync::Skipped { reason, lock } => {
             let held = reason.is_held();
@@ -324,7 +335,13 @@ fn parent_sync(
             lock: None,
         });
     }
-    let change = run.board.single_change(&parent.id)?;
+    let change = crate::board::changes::by_id(
+        run.board.conn(),
+        run.journal()?
+            .parent_change_id
+            .as_deref()
+            .context("missing parent change")?,
+    )?;
     let repo_root = run.env.repo_root.to_path_buf();
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(PARENT_FETCH_TIMEOUT).with_stop(stop.as_deref());
@@ -372,7 +389,7 @@ fn parent_sync(
     }
 
     // 3. The worktree lock: a live Git child of an earlier executor still holds it ⇒ retry.
-    let lock = match WorktreeLock::parent(run.board, &repo_root, parent) {
+    let lock = match WorktreeLock::parent(run.board, &repo_root, parent, holder) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             release_parent_lease(run.board, resource, holder);
@@ -390,6 +407,12 @@ fn parent_sync(
     // 4. Under the lock: clean, and HEAD is an ancestor of the fetched tip. Every probe is
     //    bounded and stop-aware; a stop releases our lease (and lock) and leaves the step pending.
     let wt = PathBuf::from(&change.worktree_path);
+    if let Err(e) = change.check_live(run.board.conn()) {
+        return Ok(ParentSync::Skipped {
+            reason: SkipReason::GitFailed(e.to_string()),
+            lock: Some(lock),
+        });
+    }
     let local = BoundedGit::new(git::LOCAL_GIT_TIMEOUT).with_stop(stop.as_deref());
     let stopped = |run: &mut Run<'_, '_>, lock: WorktreeLock| {
         drop(lock);
@@ -494,6 +517,9 @@ fn parent_sync(
     }
     let cmd = parent_git_command(&wt, &tip, stop.as_deref());
     let git_opts = BoundedGit::new(PARENT_GIT_TIMEOUT).with_stop(stop.as_deref());
+    let retained = (parent.change_count > 1)
+        .then(|| lock.duplicate())
+        .transpose()?;
     let out = git::run_bounded(
         cmd,
         git_opts,
@@ -540,7 +566,10 @@ fn parent_sync(
             lock: None,
         });
     }
-    Ok(ParentSync::Synced { new_head: head })
+    Ok(ParentSync::Synced {
+        new_head: head,
+        lock: retained,
+    })
 }
 
 /// The parent fast-forward command. Debug builds honour `AB_TEST_PARENT_GIT_CMD=<script>` (a
@@ -632,10 +661,15 @@ pub(super) fn publish_parent_tx(
         sync: plan.sync.clone(),
         ..ParentResult::default()
     };
+    let parent_change: String = tx.query_row(
+        "SELECT parent_change_id FROM build_finalizations WHERE build_id=?",
+        [build_id],
+        |r| r.get(0),
+    )?;
     let status: Option<String> = tx
         .query_row(
-            "SELECT status FROM builds WHERE id = ?1",
-            rusqlite::params![parent.id],
+            "SELECT b.status FROM builds b JOIN changes c ON c.build_id=b.id WHERE b.id=? AND c.id=? AND c.landing_state IN ('active','queued')",
+            rusqlite::params![parent.id,parent_change],
             |r| r.get(0),
         )
         .ok();
@@ -649,7 +683,7 @@ pub(super) fn publish_parent_tx(
     } else {
         let landing = Board::record_integration_child_merged_tx(
             tx,
-            &parent.id,
+            &parent_change,
             plan.new_head.as_deref(),
             now,
         )?;

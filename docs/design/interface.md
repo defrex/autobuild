@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Landing a named change
+
+Both dispatchers accept `ab merge approve SLUG --change NAME`, `ab merge complete SLUG --change NAME` and `ab build update --build SLUG --change NAME --pr-number 42` (also `--pr URL` or `--clear-pr`). A global `--repo KEY` must agree with the selection. An assigned change is binding. Otherwise omit the name only for a sole change, counting landed rows. JSON identifies the change, repository, target, landing state and approved revision.
+
 ### Build specialist selection
 
 Use `ab spawn ROLE --build SLUG --change NAME --prompt TEXT` in checkout or profile mode. The Build defaults to `AB_BUILD`. A sole change is implicit. With zero or several changes a writer requires a selection and an unselected reader defaults to the Lead home. Use `--dir PATH` to choose a separate launch home. Profile `--name` and `--reply-to` select standalone assignment and exclude explicit Build flags.

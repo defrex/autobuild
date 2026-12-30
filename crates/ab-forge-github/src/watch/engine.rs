@@ -538,8 +538,9 @@ impl Poll<'_> {
                 batch.push(note(
                     EVENT_PR_MERGED,
                     &EventPrMerged {
+                        head_sha: Some(cur.head_sha.clone()),
                         build_id: Some(bw.binding.build_id.clone()),
-                        branch: bw.binding.branch.clone(),
+                        branch: cur.head_branch.clone(),
                         target_branch: cur.base_branch.clone(),
                         pr_number: Some(cur.number),
                         pr_url: url,

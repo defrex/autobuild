@@ -145,7 +145,7 @@ ab ticket create "<title>" --body "<what was observed, where, and why it is out 
 ```markdown
 - **Pull requests.**
   Use `.github/pull_request_template.md` as the body and fill in every section.
-  Put `Closes #<issue>` on its own line for the build's ticket.
+  Use a neutral reference such as `Refs #<issue>` for an intermediate PR.
   After `gh pr create`, run `ab build update --pr <url>`, then wait for CI with `gh pr checks <url> --watch` and fix any failure before reporting.
 ```
 
@@ -610,3 +610,15 @@ ab --profile PATH --json worktree list --build shop
 ```
 
 Each verification runs the API repository's commands in its worktree. An assignment or a sole change allows you to omit `--change`. A repository key alone cannot select a change. Compare the last receipt ID with the API entry's `evidence.receipt_id`. Look for `integrity` equal to `valid`, `stale` false and both `clean` and `passed` true. Check siblings independently. Open the absolute `log_file` for diagnostics. The relative `log_path` is `verify/<id>.log` under the Board's artifacts directory, which is `.autobuild/artifacts` for a standalone checkout.
+
+## Landing named changes
+
+For a Shop Build with API and web changes, link the verified API PR and have the assigned Project Lead approve it under director policy.
+
+```sh
+ab build update --build shop --change api --pr-number 42
+ab verify --build shop --change api
+ab merge approve shop --change api
+```
+
+If the PR merged upstream while the watcher was offline, record it with `ab merge complete shop --change api`. Inspect `ab worktree list --build shop` and repair web independently. Leave the ticket open.

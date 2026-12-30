@@ -571,3 +571,7 @@ Team repos can specify `base_branch`, `commands`, `verify`, `forge` and optional
 Use `ab up --profile PATH` to create `board.db` directly under `state_dir`. Selected reactive agents, chats, timers, channels and hooks participate. Set `project_lead` on a tracker to route ready notices. Use a stable `namespace` for command trackers, Linear workspaces and GitHub without an explicit repo. Project Lead dispatch, schedules and forge adapters remain unavailable. Set a default role's `home` relative to its source. Set `assignment_only = true` to omit the default and `instantiable = true` to permit creation. A managed creator also needs `allow = ["spawn"]`. Restore a missing or replaced directory at its original path to release the hold.
 
 The optional top-level `[runtime]` table accepts `max_concurrent_turns` (positive, default 4) and `turn_timeout_seconds` (1–2592000, default 1800). These limits reload for future launches. The concurrency limit counts standalone helpers including follow-ups. Defaults and chats have independent admission. See [plain folders](cookbook.md#delegate-work-in-plain-folders).
+
+## Landing named changes
+
+Check the selected checkout’s forge provider and merge_policy for each named change. Under human policy, request a human merge and wait for confirmation. The assigned Project Lead can record a confirmed landing with `ab merge complete <slug> --change <name>`.

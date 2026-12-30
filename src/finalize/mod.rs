@@ -335,11 +335,11 @@ impl FinalizeShas {
     }
 
     /// An observed merged PR (`event.pr_merged` / `pr.get`): merge commit, else PR head, else
-    /// the build's last known head (A5).
+    /// unknown. Never infer authorization from a cached Build head.
     pub fn from_pr_fields(
         merge_commit_sha: Option<&str>,
         pr_head_sha: Option<&str>,
-        build_head: Option<&str>,
+        _build_head: Option<&str>,
     ) -> Self {
         let nonempty = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(sha) = nonempty(merge_commit_sha) {
@@ -357,17 +357,17 @@ impl FinalizeShas {
             };
         }
         Self {
-            merged_sha: nonempty(build_head),
+            merged_sha: None,
             sha_kind: ShaKind::BuildHeadFallback,
-            approved_sha: nonempty(build_head),
+            approved_sha: None,
         }
     }
 
-    pub fn from_pr(pr: &ab_forge_protocol::WirePullRequest, build_head: Option<&str>) -> Self {
+    pub fn from_pr(pr: &ab_forge_protocol::WirePullRequest, _build_head: Option<&str>) -> Self {
         Self::from_pr_fields(
             pr.merge_commit_sha.as_deref(),
             Some(pr.head_sha.as_str()),
-            build_head,
+            None,
         )
     }
 }
@@ -400,10 +400,20 @@ pub fn finalize_merged_build(
     let build = board
         .get_build_by_slug(slug)?
         .with_context(|| format!("build not found: {slug}"))?;
-    board.single_change(&build.id)?.check_root(env.repo_root)?;
+    finalize_change(board, env, slug, &board.single_change(&build.id)?, req, ctx)
+}
+pub(crate) fn finalize_change(
+    board: &mut Board,
+    env: FinalizeEnv<'_>,
+    slug: &str,
+    change: &crate::board::Change,
+    req: &FinalizeRequest,
+    ctx: &FinalizeCtx<'_>,
+) -> Result<Guarded<FinalizeOutcome>> {
+    change.check_root(env.repo_root)?;
     fire(ctx.hooks.as_ref(), FinalizePoint::BeforeCommit)?;
-    let commit = finalize_commit_for(env, &build.id, req);
-    let outcome = match board.commit_build_finalization(ctx.guard(), &commit)? {
+    let commit = finalize_commit_for(env, &change.build_id, req);
+    let outcome = match board.commit_change(ctx.guard(), &commit, Some(change))? {
         Guarded::Fenced => return Ok(Guarded::Fenced),
         Guarded::Done(o) => o,
     };
@@ -441,6 +451,11 @@ fn finish_after_commit(
     outcome: CommitOutcome,
 ) -> Result<Guarded<FinalizeOutcome>> {
     match outcome {
+        CommitOutcome::Committed { build, journal, .. } if journal.is_complete() => {
+            let mut out = base_outcome(build, Some(journal));
+            out.committed = true;
+            Ok(Guarded::Done(out))
+        }
         CommitOutcome::Committed { .. } => {
             fire(ctx.hooks.as_ref(), FinalizePoint::AfterCommit)?;
             let mut out = run_finalization(board, env, slug, ctx)?;
@@ -458,7 +473,10 @@ fn finish_after_commit(
     }
 }
 
-fn already_finalized_outcome(build: Build, journal: Option<BuildFinalization>) -> FinalizeOutcome {
+pub(crate) fn already_finalized_outcome(
+    build: Build,
+    journal: Option<BuildFinalization>,
+) -> FinalizeOutcome {
     let mut out = base_outcome(build, journal);
     out.already_finalized = true;
     out
@@ -964,7 +982,14 @@ impl Run<'_, '_> {
             .board
             .get_build_by_slug(&parent_id)?
             .with_context(|| format!("parent build not found: {parent_id}"))?;
-        let bound = self.board.single_change(&parent_id)?;
+        let bound = crate::board::changes::by_id(
+            self.board.conn(),
+            j.parent_change_id
+                .as_deref()
+                .context("missing parent change")?,
+        )?;
+        anyhow::ensure!(bound.build_id == parent_id, "foreign parent");
+        let parent = bound.project(parent);
         anyhow::ensure!(
             Some(&bound.id) == j.parent_change_id.as_ref()
                 && bound.branch == j.target_branch
@@ -972,7 +997,21 @@ impl Run<'_, '_> {
             "parent change mismatch"
         );
         let source = j.source_kind().unwrap_or(FinalizeSource::LocalMerge);
-        let plan = if source.is_remote() {
+        let mut fences = Vec::new();
+        if source.is_remote() && matches!(bound.landing_state.as_str(), "active" | "queued") {
+            let child = self.board.single_change(&build_id)?;
+            let holder = parent::parent_lease_holder(&self.claim.token);
+            let key = child.target_lease(self.board.conn())?;
+            let Some(lease) =
+                crate::board::changes::LandingLease::take(self.board, key, &holder, 300)?
+            else {
+                return Ok(StepResult::Pending);
+            };
+            fences.push(lease);
+        }
+        let plan = if source.is_remote()
+            && matches!(bound.landing_state.as_str(), "active" | "queued")
+        {
             match crate::finalize::parent::sync_parent(self, &parent, j)? {
                 parent::ParentSyncStep::Stop(s) => return Ok(StepResult::Stop(s)),
                 parent::ParentSyncStep::Retry { backoff_secs, note } => {

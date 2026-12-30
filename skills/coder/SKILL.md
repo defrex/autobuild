@@ -18,6 +18,10 @@ Keep the supplied actor and turn identity when reporting. The Project Lead liste
 
 Keep `AB_TURN_ID` and `AB_ACTOR` intact when reporting or updating the PR. Concurrent jobs can share your display label. Use `@lead` in the Build channel to address its recorded lead.
 
+## Named changes
+
+Inspect `ab worktree list --build <slug>`. Substitute the actual source branch for `ab/<slug>` in every Git and PR example below. Use each change’s repository and target. Never put closing keywords such as `Closes #N` in an intermediate PR. Use `Refs #N`. Select the same name for `ab verify --change <name>` and `ab build update --change <name> --pr <url>`.
+
 ## Instructions
 
 1. Implement the approved plan cleanly, adhering to the repository's coding conventions and documentation.
@@ -46,7 +50,7 @@ If the assignment and repo state otherwise disagree, follow the assignment and m
 
 - **Push only a verified `HEAD`:** after `ab verify` passes, run `git push --force-with-lease origin ab/<slug>` (add `-u` on the first push).
   Never use a bare `--force`.
-- **Open the PR only if assigned:** `gh pr create --base <target> --head ab/<slug>` with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a ticket reference (e.g. `Closes #N`).
+- **Open the PR only if assigned:** `gh pr create --base <target> --head ab/<slug>` with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a neutral ticket reference (e.g. `Refs #N`).
   Then record it with `ab build update --pr <url>`.
 - **CI fix loop:** inspect with `gh run view <run-id> --log-failed`, fix, commit, re-run `ab verify`, and push.
 - **Review feedback:** after addressing a comment (`gh pr view <url> --comments`), reply on the PR saying what changed.
