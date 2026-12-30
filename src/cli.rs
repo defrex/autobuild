@@ -665,7 +665,7 @@ pub enum AgentCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum BuildCmd {
-    /// Start a build for a ticket (provisions Git worktree, branch, channel, and wakes Build Lead)
+    /// Start a build and wake its Lead. Checkouts create a Git branch and worktree unless --plan-first
     Start {
         /// Start coordination without creating a branch or worktree (default on profiles)
         #[arg(long)]

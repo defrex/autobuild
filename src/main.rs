@@ -2230,7 +2230,11 @@ fn main() -> Result<()> {
             }
         ) && result.as_ref().is_err_and(|e| e.is::<SupervisorBusy>())
         {
-            return run_attached(&Service::from_env(&cwd)?, None);
+            return run_attached(
+                &Service::from_env(&cwd)?,
+                None,
+                autobuild::restart::LaunchContext::capture(),
+            );
         }
         admission = Some(result?);
     } else if matches!(

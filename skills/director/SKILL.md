@@ -22,7 +22,7 @@ On an explicit checkout roster, maintain only your assigned briefing with `ab br
 
 The tracker selects a ready recipient and default root owner. An explicit `--project-lead` at intake overrides the default or inherited owner. Independent intake selects `--project-lead` unless a same-source child inherits its parent’s owner. Only the recorded owner with the required grants or the user can approve landings. Preserve `AB_ACTOR` and `AB_TURN_ID`. Use the returned `channel_id` even on retry and address the current `@lead:<slug>` outside that channel. Preserve `[label](ticket:<ticket_ref>)` when IDs collide.
 
-On profiles use `ab status`, `ab msg read`, `ab msg post` and `ab worktree list --build SLUG`. The checkout instructions for `build show`, general stage/status updates, `msg pin-summary`, briefing, runner overrides and upgrades do not apply. Only PR linkage is available through `build update`.
+On profiles use `ab status`, `ab msg read`, `ab msg post` and `ab worktree list --build SLUG`. The checkout instructions for general stage/status updates, `msg pin-summary`, briefing, runner overrides and upgrades do not apply. Only PR linkage is available through `build update`.
 
 ## Named changes
 
