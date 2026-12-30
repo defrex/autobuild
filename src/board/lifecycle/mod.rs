@@ -460,24 +460,27 @@ pub fn lease_expired(expires_at: &str) -> bool {
         .unwrap_or(true)
 }
 
+pub(super) fn read_supervisor_lease(conn: &rusqlite::Connection) -> Result<Option<Lease>> {
+    conn.query_row(
+        "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1",
+        params![SUPERVISOR_LEASE],
+        |row| {
+            Ok(Lease {
+                resource: row.get(0)?,
+                holder: row.get(1)?,
+                expires_at: row.get(2)?,
+                acquired_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 impl Board {
     /// Reads the raw `supervisor` lease row regardless of expiry.
     pub fn observe_supervisor_lease(&self) -> Result<Option<Lease>> {
-        self.conn()
-            .query_row(
-                "SELECT resource, holder, expires_at, acquired_at FROM leases WHERE resource = ?1",
-                params![SUPERVISOR_LEASE],
-                |row| {
-                    Ok(Lease {
-                        resource: row.get(0)?,
-                        holder: row.get(1)?,
-                        expires_at: row.get(2)?,
-                        acquired_at: row.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        read_supervisor_lease(self.conn())
     }
 
     /// Atomically replaces exactly the `observed` holder (or an empty slot) with `ours`.

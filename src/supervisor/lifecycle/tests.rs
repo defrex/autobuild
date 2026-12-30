@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 
@@ -548,8 +549,10 @@ fn lease(holder: &str, expires_at: &str) -> crate::board::Lease {
 }
 
 /// Kills and reaps a spawned child on drop, so a failed assertion never leaks it.
+#[cfg(target_os = "linux")]
 struct ReapOnDrop(std::process::Child);
 
+#[cfg(target_os = "linux")]
 impl ReapOnDrop {
     fn reap(&mut self) {
         let _ = self.0.kill();
@@ -557,6 +560,7 @@ impl ReapOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
         self.reap();

@@ -3,6 +3,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::board::settings::settings_digest;
+use crate::supervisor::lifecycle::SupervisorHolder;
 
 fn board() -> (TempDir, Board) {
     let tmp = TempDir::new().unwrap();
@@ -133,7 +134,31 @@ fn request_restart_needs_a_live_lease() {
         b.request_restart(RestartMode::Now, "user", "x").unwrap(),
         None
     );
+    // A live local process can block takeover even after its lease expires.
+    set_supervisor(
+        &b,
+        &SupervisorHolder::current().encode(),
+        "2000-01-01T00:00:00Z",
+    );
+    assert_eq!(
+        b.request_restart(RestartMode::Now, "user", "x").unwrap(),
+        None
+    );
     assert_eq!(b.restart_request().unwrap(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn request_restart_refuses_reused_pid() {
+    let (_t, mut b) = board();
+    let mut holder = SupervisorHolder::current();
+    holder.starttime = Some(holder.starttime.unwrap() + 1);
+    set_supervisor(&b, &holder.encode(), FOREVER);
+    assert_eq!(
+        b.request_restart(RestartMode::Now, "user", "x").unwrap(),
+        None
+    );
+    assert!(b.get_setting(RESTART_REQUEST_KEY).unwrap().is_none());
 }
 
 #[test]
