@@ -1685,7 +1685,7 @@ fn release_script_notes_file_previous_tag_and_render_notes() {
 
     // 3. Curated notes stored in annotated tag and rendered with compare footer
     let curated_path = notes_dir.path().join("beta2.md");
-    let curated_text = "Mission Control now summarizes live agent tool calls as they happen.\n\nSetup is cleaner too: `ab doctor` diagnoses repo issues and tickets can move across repos with `ab ticket export` and `ab ticket import`.";
+    let curated_text = "# Highlights\n\n## Mission Control\n\nMission Control now summarizes live agent tool calls as they happen.\n\n### Setup\n\nSetup is cleaner too: `ab doctor` diagnoses repo issues and tickets can move across repos with `ab ticket export` and `ab ticket import`.";
     fs::write(&curated_path, format!("{curated_text}\n")).expect("write curated notes");
 
     let dry_out = isolated_node_for_git(repo)
@@ -1698,8 +1698,8 @@ fn release_script_notes_file_previous_tag_and_render_notes() {
         .expect("dry-run with --notes-file");
     assert_ok(&dry_out, "dry-run with --notes-file");
     let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
-    assert!(dry_stdout.contains("git tag -a v2.0.0-beta.2 -F "));
-    assert!(dry_stdout.contains("Mission Control now summarizes live agent tool calls"));
+    assert!(dry_stdout.contains("git tag -a v2.0.0-beta.2 --cleanup=verbatim -F "));
+    assert!(dry_stdout.contains(curated_text));
 
     let cut_out = isolated_node_for_git(repo)
         .arg(&release_script)
@@ -1710,6 +1710,21 @@ fn release_script_notes_file_previous_tag_and_render_notes() {
         .output()
         .expect("cut 2.0.0-beta.2 with --notes-file");
     assert_ok(&cut_out, "cut 2.0.0-beta.2 with --notes-file");
+
+    let tag = isolated_git(repo)
+        .args([
+            "for-each-ref",
+            "--format=%(contents)",
+            "refs/tags/v2.0.0-beta.2",
+        ])
+        .output()
+        .expect("read annotated tag contents");
+    assert_ok(&tag, "read annotated tag contents");
+    // for-each-ref adds a record newline after the notes file's final newline.
+    assert_eq!(
+        String::from_utf8_lossy(&tag.stdout),
+        format!("{curated_text}\n\n")
+    );
 
     let rendered = isolated_node_for_git(repo)
         .arg(&release_script)
