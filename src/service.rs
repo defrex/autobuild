@@ -4289,12 +4289,12 @@ impl Service {
         let (prompt, thread_id, force, fresh) =
             (opts.prompt, opts.thread_id, opts.force, opts.fresh);
         let resolved = self.resolve_build_slug(opts.build)?;
-        if let Some(rs) = &self.config.roster
-            && !rs
+        if let Some(rs) = &self.config.roster {
+            let specialist = rs
                 .get(role)
-                .is_some_and(|r| r.kind == config::roster::Kind::Specialist && r.instantiable)
-        {
-            bail!("specialist is not instantiable")
+                .filter(|r| r.kind == config::roster::Kind::Specialist)
+                .with_context(|| format!("invalid specialist role `{role}`"))?;
+            anyhow::ensure!(specialist.instantiable, "specialist is not instantiable");
         }
         let mut board = self.open_board()?;
         let build = board
