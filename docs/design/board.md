@@ -8,6 +8,12 @@ Store the root instance ID, Build ID and nullable change ID on every job. A succ
 
 Credit reports by turn and instance in the Build channel. During terminal settlement insert a suppressed fallback when needed and one wake with unique `wakes.specialist_job_id` for the recorded Lead. Keep all job references when coalescing wakes. Automatic successors and finalization cancellations do not signal completion.
 
+### Evidence integrity
+
+Store the private 32-byte `evidence.key` beside `board.db`. Back up and restore them together. The `evidence` table holds versioned HMAC-SHA256 tags in separate domains for receipts, queued approvals and finalization journals. Sign receipt ownership, revision, outcomes, command records, relative log path and timestamp. Sign approval identity, source commit and tree, target, actor, overrides and context separately from the landing result. Logs are diagnostic. This detects record edits by someone without the key. It cannot detect a complete rollback or protect against control of the signing key.
+
+On upgrade, validate associations and seal unsigned history once as version 0 in the migration transaction. This preserves facts as trusted at upgrade time. Incomplete legacy approvals confer no new authority. New evidence uses version 1. Fence older writers, retain the original receipt IDs and pointers, and never recreate missing keys or tags on reopen. Inspection isolates invalid evidence. Trust decisions require successful authentication.
+
 ### Named changes and recovery
 
 `change_origins` stores each immutable physical destination and nullable base ref and SHA. Upgrade preserves deleted historical paths and leaves unknown bases null. A mutable head never supplies a historical base. `change_intents` journals the normalized request, setup digest, frozen starting SHA, phase, pin, stable attempt and rotating token. Reserve a name per Build, a branch per Git common directory and a physical path across the Board. Check start reservations, live changes and incomplete landing cleanup in the same immediate transaction. Settled historical changes release their resources.
@@ -53,7 +59,7 @@ The `builds` table anchors coordination. Each row in `changes` has a stable ID a
 
 The read-only `build_compat` view projects Git fields only when there is exactly one change. With zero or several changes, Build reads and event snapshots have null Git fields. The Lead launches in its recorded home. A new read-only specialist uses the sole worktree when available and otherwise uses the Lead home. Retries keep their instance home. Write access requires a selected worktree. Adding a change cannot cross a writer, hold or landing claim.
 
-Stop the supervisor before upgrading. The transaction converts each attempt to one owned change named `default` with ID `legacy:<build-id>`. That name has no selection priority. Surviving worktrees must match their registered repository. Deleted worktrees need unambiguous checkout evidence. Conflicting or missing evidence rolls back the upgrade. Old writers lack the `ab_change_writer_v5()` function required by every table. The removed forge event Build index and column also cause old migration transactions to roll back.
+Stop the supervisor before upgrading. The transaction converts each attempt to one owned change named `default` with ID `legacy:<build-id>`. That name has no selection priority. Surviving worktrees must match their registered repository. Deleted worktrees need unambiguous checkout evidence. Conflicting or missing evidence rolls back the upgrade. Old writers lack the `ab_change_writer_v6()` function required by every table. The removed forge event Build index and column also cause old migration transactions to roll back.
 
 ### Instance storage in the single-checkout upgrade
 

@@ -893,7 +893,7 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     b.post_message("feat", None, "user", "@lead:feat please continue", &[])
         .unwrap();
     assert!(b.acquire_lease("merge:main", "merge:feat", 300).unwrap());
-    // A queued approval (A5) must survive the commit.
+    // A queued approval cannot authorize a different local source revision.
     let build = b
         .set_build_pr(
             "feat",
@@ -903,12 +903,26 @@ fn finalize_commit_is_idempotent_and_drains_work() {
             },
         )
         .unwrap();
+    b.record_verify_receipt(
+        &build.id,
+        "vfy",
+        "approvedsha",
+        "tree",
+        true,
+        true,
+        &[],
+        "log",
+    )
+    .unwrap();
     let recorded = b
         .record_merge_queued(&autobuild::board::forge::QueuedMergeRequest {
             build_id: &build.id,
             actor: "director",
             head_sha: "approvedsha",
-            approval: &Default::default(),
+            approval: &autobuild::board::finalize::ApprovalContext {
+                receipt_id: Some("vfy".into()),
+                ..Default::default()
+            },
             requested: &autobuild::board::forge::PrIdentity::of(&build),
             notices: &[],
         })
@@ -930,8 +944,9 @@ fn finalize_commit_is_idempotent_and_drains_work() {
     };
     assert_eq!(merged.status, "merged");
     assert_eq!(merged.head_sha.as_deref(), Some("mergesha"));
-    assert_eq!(merged.merge_approved_by.as_deref(), Some("director"));
-    assert_eq!(merged.merge_approved_sha.as_deref(), Some("approvedsha"));
+    assert_eq!(merged.merge_approved_by, None);
+    assert_eq!(merged.merge_approved_sha, None);
+    assert_eq!(journal.approval, Default::default());
     assert_eq!(journal.cleanup_state, "pending");
     assert_eq!(journal.ticket_state, "not_applicable");
     assert_eq!(journal.refresh_state, "not_applicable");
@@ -1391,11 +1406,14 @@ fn finalize_cleanup_warning_is_rendered_not_claimed_removed() {
     let scratch = scratch_dir.path().join("scratch-wt");
     let wt = PathBuf::from(build.worktree_path.as_deref().unwrap());
     run_git(&wt, &["checkout", "--detach"]);
+    assert!(d.merge_approve("feat", None, false).is_err());
+    run_git(&wt, &["checkout", build.branch.as_deref().unwrap()]);
     run_git(
         &root,
         &[
             "worktree",
             "add",
+            "--force",
             scratch.to_str().unwrap(),
             build.branch.as_deref().unwrap(),
         ],

@@ -201,6 +201,7 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "ratatui",
+ "ring",
  "rusqlite",
  "rustls",
  "semver",

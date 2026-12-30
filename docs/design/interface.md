@@ -8,6 +8,10 @@ Use `ab spawn ROLE --build SLUG --change NAME --prompt TEXT` in checkout or prof
 
 JSON includes `id`, `instance_id`, `build_id` and nullable `change_id`. Select the same change when retrying. `--fresh` retains the assignment binding. `--force` bypasses duplicate detection only.
 
+### Verification by change
+
+Both dispatchers accept `ab verify --build SLUG --change NAME` with optional global `--repo KEY` and `--json`. Output identifies the change, repository, receipt, integrity and absolute Board log file. JSON retains flat receipt fields and an artifact-relative `log_path`. The channel notice attaches `receipt:<id>`. Worktree lists, Build details and review prompts distinguish current, stale, missing and invalid evidence by change. A multi-change Build has no aggregate latest receipt. The TUI resolves existing logs under Board artifacts and reports unavailable logs separately.
+
 ### Named worktrees
 
 Both dispatchers accept `ab worktree list`, `create NAME [--path PATH]` and `register NAME --path PATH [--take-ownership]`. Pass `--build SLUG` or set `AB_BUILD`. Global `--repo KEY` filters inspection and selects a destination independently of the caller’s home. Creation and registration require an unambiguous checkout and accept `--branch BRANCH`, `--base REF` and `--target BRANCH`. Resolve relative paths from the caller. Use `--source` at intake only.

@@ -336,7 +336,7 @@ fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Resu
         old.execute("UPDATE changes SET head_sha='fake'", [])
             .unwrap_err()
             .to_string()
-            .contains("ab_change_writer_v5")
+            .contains("ab_change_writer_v6")
     );
     // Replay the v3 migrator's guard removal and channel backfill. Even a
     // zero-row backfill must fail at prepare time and roll back the DDL.
@@ -352,7 +352,7 @@ fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Resu
           AND NOT EXISTS(SELECT 1 FROM build_channels WHERE build_id=channels.build_id);",
             )
             .unwrap_err();
-        assert!(err.to_string().contains("ab_change_writer_v5"), "{err}");
+        assert!(err.to_string().contains("ab_change_writer_v6"), "{err}");
     }
     assert_eq!(old.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('guard_builds_INSERT','guard_build_channels_INSERT')",[],|r|r.get::<_,i64>(0))?,2);
     Ok(())
@@ -576,7 +576,7 @@ fn upgrade_pins_existing_lineage_without_retargeting_after_addition() -> anyhow:
     }
     let old = rusqlite::Connection::open(&path)?;
     old.create_scalar_function(
-        "ab_change_writer_v4",
+        "ab_change_writer_v5",
         0,
         rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(1),
@@ -585,7 +585,213 @@ fn upgrade_pins_existing_lineage_without_retargeting_after_addition() -> anyhow:
         old.execute("UPDATE specialist_jobs SET status='failed'", [])
             .unwrap_err()
             .to_string()
-            .contains("ab_change_writer_v5")
+            .contains("ab_change_writer_v6")
     );
+    Ok(())
+}
+
+mod support;
+
+#[test]
+fn profile_verification_binds_identical_heads_and_keeps_artifacts_in_state() -> anyhow::Result<()> {
+    use serde_json::Value;
+    use std::fs;
+    use support::{fixture_git, sanitized_command};
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let api = root.join("api");
+    let web = root.join("web");
+    fs::create_dir(&api)?;
+    fixture_git(&api, &["init", "-q", "-b", "main"]);
+    fixture_git(
+        &api,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "initial",
+            "--allow-empty",
+        ],
+    );
+    fixture_git(root, &["clone", "-q", "api", "web"]);
+    for path in [&api, &web] {
+        fixture_git(path, &["switch", "-qc", "feature"]);
+    }
+    let profile = root.join("profile.toml");
+    fs::write(
+        &profile,
+        r#"profile_version=1
+state_dir='state'
+[checkouts]
+api='api'
+web='web'
+[inline]
+role_version=1
+[inline.roles.owner]
+kind='project-lead'
+home='.'
+[inline.roles.lead]
+kind='build-lead'
+assignment_only=true
+instantiable=true
+runner='claude'
+prompt='Coordinate'
+[inline.repos.api]
+base_branch='main'
+[inline.repos.api.verify]
+commands=['echo api-sentinel; test "$AB_REPO" = api && test "$PWD" = "$AB_HOME" && test "$AB_REPO_ROOT" = "$(cd "$AB_BOARD_STATE/../api" && pwd)" && test "$AB_BUILD_BRANCH" = "$(git branch --show-current)" && test "$AB_TARGET_BRANCH" = main && test "$AB_BUILD" = shop']
+[inline.repos.web]
+base_branch='main'
+[inline.repos.web.verify]
+commands=['echo web-sentinel; exit 12']
+"#,
+    )?;
+    let mut ctx = autobuild::context::RuntimeContext::profile(&profile)?;
+    drop(ctx.admit(&[])?);
+    let mut db = ctx.open_existing()?;
+    let mut setup = coord("shop", root);
+    setup.owner = Some("owner");
+    let b = db.create_build_with_changes(
+        setup,
+        &[
+            change("api", &ctx.identity.checkouts["api"]),
+            change("web", &ctx.identity.checkouts["web"]),
+        ],
+    )?;
+    let run = |args: &[&str], success: bool| {
+        let out = sanitized_command(env!("CARGO_BIN_EXE_ab"))
+            .current_dir(root)
+            .arg("--profile")
+            .arg(&profile)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["verify", "--build", "shop"], false);
+    run(&["verify", "--build", "shop", "--change", "unknown"], false);
+    run(
+        &[
+            "--repo", "web", "verify", "--build", "shop", "--change", "api",
+        ],
+        false,
+    );
+    assert!(!root.join("state/artifacts/verify").exists());
+    assert!(run(&["verify", "--build", "shop", "--change", "api"], true).contains("PASSED"));
+    let verify = |name: &str, ok| -> Value {
+        serde_json::from_str(&run(
+            &["--json", "verify", "--build", "shop", "--change", name],
+            ok,
+        ))
+        .unwrap()
+    };
+    let a = verify("api", true);
+    let w = verify("web", false);
+    assert_eq!(a["commit_sha"], w["commit_sha"]);
+    assert_eq!(a["tree_sha"], w["tree_sha"]);
+    assert_ne!(a["repository_id"], w["repository_id"]);
+    assert_eq!(w["passed"], false);
+    let list = || -> Value {
+        serde_json::from_str(&run(
+            &["--json", "worktree", "list", "--build", "shop"],
+            true,
+        ))
+        .unwrap()
+    };
+    let entries = list();
+    for (index, r, path, other) in [(0, &a, &api, "web"), (1, &w, &web, "api")] {
+        let id = r["id"].as_str().unwrap();
+        let name = r["repo"].as_str().unwrap();
+        let log = root.join(format!("state/artifacts/verify/{id}.log"));
+        assert_eq!(r["log_path"], format!("verify/{id}.log"));
+        assert_eq!(r["log_file"], log.to_str().unwrap());
+        let body = fs::read_to_string(&log)?;
+        assert!(
+            body.contains(&format!("{name}-sentinel"))
+                && !body.contains(&format!("{other}-sentinel"))
+        );
+        assert_eq!(fixture_git(path, &["status", "--porcelain"]), "");
+        assert!(!path.join(".autobuild").exists());
+        assert!(
+            db.read_messages(Some("shop"), None, None, 50)?
+                .iter()
+                .any(|m| m.body.contains(log.to_str().unwrap())
+                    && m.attachments.iter().any(|a| a.reference == id))
+        );
+        let evidence = &entries["changes"][index]["evidence"];
+        assert_eq!(evidence["receipt_id"], id);
+        assert_eq!(evidence["integrity"], "valid");
+        assert_eq!(evidence["stale"], false);
+        let c = db.get_change(&b.id, name)?.unwrap();
+        let receipt = db.get_receipt(id)?.unwrap();
+        assert_eq!(
+            db.latest_clean_passing_for(&c, &receipt.commit_sha, &receipt.tree_sha)?
+                .is_some(),
+            index == 0
+        );
+    }
+    fixture_git(
+        &api,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "same tree",
+            "--allow-empty",
+        ],
+    );
+    assert_eq!(list()["changes"][0]["evidence"]["stale"], true);
+    db.conn().execute(
+        "UPDATE verify_receipts SET passed=1 WHERE id=?",
+        [w["id"].as_str()],
+    )?;
+    assert_eq!(list()["changes"][1]["evidence"]["integrity"], "invalid");
+    assert_eq!(list()["changes"][0]["evidence"]["integrity"], "valid");
+    fixture_git(
+        &api,
+        &["worktree", "add", "-qb", "mobile", "../mobile", "feature"],
+    );
+    let mobile = root.join("mobile");
+    let same = db.add_change(
+        &b.id,
+        NewChange {
+            worktree_path: &mobile,
+            branch: "mobile",
+            ..change("mobile", &ctx.identity.checkouts["api"])
+        },
+    )?;
+    let m = verify("mobile", true);
+    assert_eq!(m["repository_id"], a["repository_id"]);
+    assert_eq!(m["change_id"], same.id);
+    let current = db.get_change(&b.id, "api")?.unwrap();
+    assert_eq!(current.verify_receipt_id.as_deref(), a["id"].as_str());
+    assert!(
+        db.latest_clean_passing_for(
+            &current,
+            m["commit_sha"].as_str().unwrap(),
+            m["tree_sha"].as_str().unwrap()
+        )?
+        .is_none()
+    );
+    db.conn().execute(
+        "DELETE FROM evidence WHERE kind='receipt' AND subject=?",
+        [m["id"].as_str()],
+    )?;
+    assert!(
+        ctx.open_existing()?
+            .get_receipt(m["id"].as_str().unwrap())
+            .is_err()
+    );
+    fs::remove_file(root.join("state/evidence.key"))?;
+    assert_eq!(list()["changes"][0]["evidence"]["integrity"], "invalid");
+    run(&["verify", "--change", "api", "--build", "shop"], false);
+    assert!(!root.join("state/evidence.key").exists());
     Ok(())
 }

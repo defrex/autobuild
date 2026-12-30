@@ -1518,6 +1518,7 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         } => bail!("--choose conflicts with --profile"),
         Up { .. }
         | Worktree { .. }
+        | Verify { .. }
         | Status { .. }
         | Msg {
             cmd: MsgCmd::Read { .. },
@@ -1551,7 +1552,6 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         | Briefing { .. }
         | Timezone { .. }
         | Runner { .. }
-        | Verify { .. }
         | Upgrade { .. }
         | Skills { .. }
         | Merge { .. }
@@ -1578,6 +1578,20 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
     }
     let mut ctx = RuntimeContext::profile(path)?;
     let inspect = matches!(cli.command, Status { checkout, .. } if checkout || cli.repo.is_some());
+    if let Verify { build, change } = cli.command {
+        ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
+        let _guard = ctx.writer()?;
+        return render_verify(
+            autobuild::service::verification::profile(
+                &ctx,
+                &actor,
+                build,
+                change.as_deref(),
+                cli.repo.as_deref(),
+            )?,
+            cli.json,
+        );
+    }
     if let Worktree { cmd } = cli.command {
         ctx.validate_launch(&std::env::current_dir()?, None, false, false)?;
         let _guard = ctx.writer()?;
@@ -1982,11 +1996,15 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = parse_cli();
-    let worktree = matches!(cli.command, Commands::Worktree { .. });
+    let worktree = matches!(
+        cli.command,
+        Commands::Worktree { .. } | Commands::Verify { .. }
+    );
     if cli.repo.is_some()
         && !matches!(
             cli.command,
             Commands::Status { .. }
+                | Commands::Verify { .. }
                 | Commands::Worktree {
                     cmd: autobuild::cli::WorktreeCmd::List { .. }
                         | autobuild::cli::WorktreeCmd::Create { .. }
@@ -1994,7 +2012,7 @@ fn main() -> Result<()> {
                 }
         )
     {
-        bail!("--repo requires status or worktree list/create/register")
+        bail!("--repo requires status or worktree list/create/register or verify")
     }
     if cli.source.is_some()
         && !matches!(
@@ -2347,6 +2365,18 @@ fn main() -> Result<()> {
                     name == "default" || name == svc.config.tickets.source_id().0,
                     "unknown tracker binding {name}"
                 )
+            }
+            if let Commands::Verify { build, change } = other {
+                emit_config_warnings(&svc.layout, cli.json);
+                return render_verify(
+                    svc.verify_selected(
+                        build.as_deref(),
+                        Some(&cwd),
+                        change.as_deref(),
+                        cli.repo.as_deref(),
+                    )?,
+                    cli.json,
+                );
             }
             if let Commands::Worktree { cmd } = other {
                 return render_worktrees(
@@ -3251,6 +3281,9 @@ fn run_repo_command(
                         );
                         println!("  worktree: {}", b.worktree_path.as_deref().unwrap_or("—"));
                     }
+                    for row in &detail.evidence {
+                        println!("  evidence: {row}");
+                    }
                     if let Some(ch) = &detail.channel {
                         println!("  channel: #{}", ch.id);
                     }
@@ -3836,45 +3869,7 @@ fn run_repo_command(
             }
         },
 
-        Commands::Verify { build } => {
-            emit_config_warnings(&svc.layout, cli_json);
-            let cwd = std::env::current_dir()?;
-            let receipt = svc.verify_build_in(build.as_deref(), Some(&cwd))?;
-            let log_file = svc.verify_log_file(&receipt);
-            if cli_json {
-                /// The receipt plus the absolute log path (`log_path` stays artifact-relative).
-                #[derive(Serialize)]
-                struct VerifyOutput<'a> {
-                    #[serde(flatten)]
-                    receipt: &'a autobuild::board::VerifyReceipt,
-                    log_file: String,
-                }
-                print_json(&VerifyOutput {
-                    receipt: &receipt,
-                    log_file: log_file.display().to_string(),
-                })?;
-            } else {
-                let status = if !receipt.clean {
-                    "DIRTY"
-                } else if receipt.passed {
-                    "PASSED"
-                } else {
-                    "FAILED"
-                };
-                println!(
-                    "Verify {} | receipt={} | commit={} | clean={} | log={}",
-                    status,
-                    receipt.id,
-                    &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
-                    receipt.clean,
-                    log_file.display()
-                );
-            }
-            if !receipt.passed || !receipt.clean {
-                std::process::exit(1);
-            }
-        }
-
+        Commands::Verify { .. } => unreachable!("handled with repository selection"),
         Commands::Skills {
             cmd: SkillsCmd::Install { .. } | SkillsCmd::Uninstall { .. },
         } => unreachable!("`ab skills install|uninstall` handled before Service::from_env"),
@@ -4150,6 +4145,38 @@ fn write_tail_entry(m: &Message, json: bool) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(anyhow!("could not write `ab tail` output: {e}")),
     }
+}
+
+fn render_verify(out: autobuild::service::verification::Output, json: bool) -> Result<()> {
+    let r = &out.receipt;
+    if json {
+        print_json(&out)?;
+    } else {
+        let status = if !r.clean {
+            "DIRTY"
+        } else if r.passed {
+            "PASSED"
+        } else {
+            "FAILED"
+        };
+        println!(
+            "Verify {} | receipt={} | commit={} | clean={} | change={} ({}) | repo={} ({}) | integrity={} | log={}",
+            status,
+            r.id,
+            &r.commit_sha[..r.commit_sha.len().min(10)],
+            r.clean,
+            out.change,
+            r.change_id,
+            out.repo,
+            r.repository_id,
+            out.integrity,
+            out.log_file.display()
+        );
+    }
+    if !r.passed || !r.clean {
+        exit_flushed(1);
+    }
+    Ok(())
 }
 
 fn render_worktrees(value: serde_json::Value, json: bool) -> Result<()> {

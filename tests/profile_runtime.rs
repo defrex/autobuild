@@ -1845,7 +1845,7 @@ prompt="Follow the selected checkout instructions."
         fixture_git(&path, &["config", "user.name", "Test"]);
         fixture_git(&path, &["config", "user.email", "test@example.org"]);
         fixture_git(&path, &["commit", "--allow-empty", "-qm", "initial"]);
-        config.push_str(&format!("\n[inline.repos.{repo}]\nbase_branch='main'\n[inline.repos.{repo}.commands]\nsetup='echo {repo} >> marker'\n"));
+        config.push_str(&format!("\n[inline.repos.{repo}]\nbase_branch='main'\n[inline.repos.{repo}.commands]\nsetup='echo {repo} >> marker'\n[inline.repos.{repo}.verify]\ncommands=['echo {repo}']\n"));
     }
     fs::write(&file, config).unwrap();
     let mut ctx = RuntimeContext::profile(&file).unwrap();
@@ -1964,6 +1964,11 @@ export XDG_STATE_HOME="$AB_BOARD_STATE/xdg"
 if AB_TURN_ID=stale ab --repo api worktree create api; then exit 2; fi
 ab --repo api worktree create api
 ab --repo web worktree create web
+if AB_TURN_ID=stale ab --repo api verify --change api; then exit 4; fi
+if ab --repo web verify --change api; then exit 5; fi
+if ab verify; then exit 6; fi
+# Setup leaves an untracked marker. The receipt must be dirty.
+ab --repo api --json verify --change api >"$AB_BOARD_STATE/verify.json" || test $? = 1
 if ab worktree dismiss api --attempt stale 2>"$AB_BOARD_STATE/denied"; then exit 3; fi
 ab --json worktree list >"$AB_BOARD_STATE/lead-list"
 touch "$AB_BOARD_STATE/finished"
@@ -1982,6 +1987,12 @@ touch "$AB_BOARD_STATE/finished"
         serde_json::from_slice(&fs::read(root.join("state/lead-list")).unwrap()).unwrap();
     assert_eq!(list["changes"].as_array().unwrap().len(), 2);
     assert_eq!(list["changes"][0]["build"], b);
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(root.join("state/verify.json")).unwrap()).unwrap();
+    assert_eq!(receipt["clean"], false);
+    assert_eq!(receipt["passed"], true);
+    assert_eq!(list["changes"][0]["verify_receipt_id"], receipt["id"]);
+    assert_eq!(count(root, "SELECT count(*) FROM verify_receipts"), 1);
     let db = autobuild::board::Board::open(&root.join("state/board.db")).unwrap();
     db.conn().execute_batch("CREATE TRIGGER interrupt AFTER UPDATE OF phase ON change_intents WHEN NEW.phase='setup_running' BEGIN UPDATE leases SET expires_at='2000' WHERE holder=NEW.token; END;").unwrap();
     fail(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([

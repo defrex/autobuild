@@ -564,23 +564,44 @@ impl TuiDataLoader {
                             ChannelReplyState::Idle
                         };
 
-                        if let Some(build) = resolved_build {
-                            let receipt = if build.branch.is_none() {
-                                None
-                            } else if let Some(rid) = build.verify_receipt_id.as_deref() {
-                                match board.get_verify_receipt(rid)? {
-                                    Some(r) => Some(r),
-                                    None => {
-                                        board.list_verify_receipts(&build.id, 1)?.into_iter().next()
+                        if let Some(mut build) = resolved_build {
+                            let changes = board.list_changes(&build.id)?;
+                            let mut receipt = None;
+                            let mut labels = Vec::new();
+                            for c in &changes {
+                                let e = board.change_evidence(c);
+                                let status = match e["integrity"].as_str() {
+                                    Some("valid") if e["clean"] == false => "dirty",
+                                    Some("valid") if e["passed"] == true => "passed",
+                                    Some("valid") => "failed",
+                                    Some("invalid") => "invalid",
+                                    _ => "none",
+                                };
+                                let label = if e["stale"] == true {
+                                    format!("{status} (stale)")
+                                } else {
+                                    status.into()
+                                };
+                                if changes.len() == 1 {
+                                    build.verify_status = Some(label);
+                                    if e["integrity"] == "valid"
+                                        && let Some(id) = &c.verify_receipt_id
+                                    {
+                                        receipt = board.get_receipt(id).ok().flatten();
                                     }
+                                } else {
+                                    labels.push(format!("{} {label}", c.name));
                                 }
-                            } else {
-                                board.list_verify_receipts(&build.id, 1)?.into_iter().next()
-                            };
-
+                            }
+                            if !labels.is_empty() {
+                                build.verify_status = Some(labels.join(", "));
+                            }
                             if let Some(receipt) = receipt {
                                 let (log_lines, log_truncated, log_error) =
-                                    read_receipt_log_excerpt(&self.repo_root, &receipt.log_path);
+                                    read_receipt_log_excerpt(
+                                        board.path().parent().unwrap(),
+                                        &receipt.log_path,
+                                    );
                                 loaded_channel_receipt = Some(LoadedVerifyReceipt {
                                     receipt,
                                     log_lines,
@@ -1149,8 +1170,15 @@ pub(crate) fn read_receipt_log_excerpt(
     repo_root: &Path,
     log_path: &str,
 ) -> (Vec<String>, bool, Option<String>) {
-    let full_path = match resolve_artifact_path(repo_root, log_path) {
+    let full_path = match crate::board::resolve_state_artifact(repo_root, log_path) {
         Ok(p) => p,
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return (Vec::new(), false, Some(format!("log unavailable: {err}")));
+        }
         Err(err) => return (Vec::new(), false, Some(format!("invalid log path: {err}"))),
     };
 
@@ -2163,20 +2191,23 @@ mod tests {
         let art = artifacts_dir(dir.path());
 
         // 1. Missing file
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/missing.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/missing.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("log unavailable"));
 
         // 2. Path traversal rejected
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "../outside.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "../outside.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("invalid log path"));
 
         // 3. Directory rejected before open
         fs::create_dir_all(art.join("verify/a_dir")).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/a_dir");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/a_dir");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(err.as_deref().unwrap().contains("not a regular file"));
@@ -2184,7 +2215,10 @@ mod tests {
         // 4. Line-cap truncation (small file < 64 KiB, > 120 lines) sets log_truncated = true
         let many_lines: String = (0..180).map(|i| format!("line-{i:03}\n")).collect();
         fs::write(art.join("verify/many_lines.log"), &many_lines).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/many_lines.log");
+        let (lines, trunc, err) = read_receipt_log_excerpt(
+            &crate::config::state_dir(dir.path()),
+            "verify/many_lines.log",
+        );
         assert!(err.is_none());
         assert!(trunc, "line-capped log must set log_truncated = true");
         assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
@@ -2200,7 +2234,10 @@ mod tests {
         }
         assert!(huge.len() as u64 > MAX_RECEIPT_LOG_BYTES);
         fs::write(art.join("verify/huge_utf8.log"), &huge).unwrap();
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/huge_utf8.log");
+        let (lines, trunc, err) = read_receipt_log_excerpt(
+            &crate::config::state_dir(dir.path()),
+            "verify/huge_utf8.log",
+        );
         assert!(err.is_none());
         assert!(trunc);
         assert_eq!(lines.len(), MAX_RECEIPT_LOG_LINES);
@@ -2218,7 +2255,8 @@ mod tests {
             .expect("invoke mkfifo");
         assert!(status.success(), "mkfifo failed");
 
-        let (lines, trunc, err) = read_receipt_log_excerpt(dir.path(), "verify/pipe.log");
+        let (lines, trunc, err) =
+            read_receipt_log_excerpt(&crate::config::state_dir(dir.path()), "verify/pipe.log");
         assert!(lines.is_empty());
         assert!(!trunc);
         assert!(

@@ -94,3 +94,8 @@ CREATE TABLE IF NOT EXISTS change_history (
  build_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
  detail TEXT NOT NULL, recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS change_pins(
+    change_id TEXT PRIMARY KEY REFERENCES changes(id) ON DELETE CASCADE,
+    pin TEXT NOT NULL
+);

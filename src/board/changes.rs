@@ -120,6 +120,53 @@ pub(crate) fn active_parent(
     Ok(id)
 }
 
+pub(super) fn pin_change(db: &Connection, id: &str, path: &str) -> Result<()> {
+    if let Ok(pin) = super::assignments::Pin::resolve(Path::new(path)) {
+        db.execute(
+            "INSERT INTO change_pins VALUES(?,?)",
+            params![id, serde_json::to_string(&pin)?],
+        )?;
+    }
+    Ok(())
+}
+impl Change {
+    pub(crate) fn check_live(&self, db: &Connection) -> Result<()> {
+        let path = Path::new(&self.worktree_path);
+        let actual = registered(path)?;
+        let pin = super::assignments::Pin::resolve(path)?;
+        ensure!(
+            actual.common_dir == Path::new(&self.repository_id)
+                && actual.main_root == Path::new(&self.checkout_path),
+            "wrong verification checkout"
+        );
+        ensure!(
+            git::current_branch(path)? == self.branch && self.branch != "HEAD",
+            "wrong branch or detached worktree"
+        );
+        let mut live = db.prepare(
+            "SELECT 1 FROM changes c JOIN builds b ON c.build_id=b.id
+            JOIN change_origins o ON o.change_id=c.id JOIN change_pins p ON p.change_id=c.id
+            WHERE c.id=? AND c.build_id=? AND c.repository_id=? AND c.branch=? AND c.target_branch=?
+            AND c.worktree_path=? AND o.physical_path=? AND p.pin=?
+            AND b.status NOT IN ('aborted','merged') AND c.landing_state IN ('active','queued')",
+        )?;
+        ensure!(
+            live.exists(params![
+                self.id,
+                self.build_id,
+                self.repository_id,
+                self.branch,
+                self.target_branch,
+                self.worktree_path,
+                pin.home,
+                serde_json::to_string(&pin)?
+            ])?,
+            "replaced worktree or inactive change"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) fn insert(
     db: &Connection,
     build: &str,
@@ -172,6 +219,7 @@ pub(crate) fn insert(
         "INSERT INTO change_origins VALUES(?,?,?,?)",
         params![id, physical.to_str(), origin.0, origin.1],
     )?;
+    pin_change(db, &id, path)?;
     Ok(id)
 }
 
@@ -269,7 +317,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
       AND (SELECT count(*) FROM pragma_foreign_key_list('verify_receipts') WHERE \"table\"='changes')=3
       AND (SELECT count(*) FROM pragma_index_list('changes') i WHERE \"unique\" AND (SELECT group_concat(name) FROM pragma_index_info(i.name)) IN ('build_id,name','id,build_id,repository_id'))=2
       AND NOT EXISTS(SELECT 1 FROM sqlite_schema t WHERE t.type='table' AND t.name NOT LIKE 'sqlite_%'
-        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v5()%')<>3)")?.exists([])?)
+        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v6()%')<>3)")?.exists([])?)
 }
 
 const MOVED: &[&str] = &[
@@ -447,27 +495,46 @@ impl Change {
     pub(super) fn check_approval(
         &self,
         db: &Connection,
-        receipt: Option<&str>,
+        approval: &super::finalize::ApprovalContext,
+        actor: &str,
         head: Option<&str>,
-    ) -> Result<()> {
-        if let Some(id) = receipt {
+    ) -> Result<String> {
+        let head = head.context("missing approved revision")?;
+        ensure!(
+            !head.is_empty() && !actor.trim().is_empty(),
+            "missing approval identity"
+        );
+        ensure!(
+            approval
+                .allow_active_children
+                .as_ref()
+                .is_none_or(|a| a.actor == actor),
+            "invalid override actor"
+        );
+        if let Some(reason) = &approval.waived_reason {
             ensure!(
-                db.prepare(
-                    "SELECT 1 FROM verify_receipts
-                WHERE id=? AND change_id=? AND build_id=? AND repository_id=? AND commit_sha=?
-                    AND clean=1 AND passed=1"
-                )?
-                .exists(params![
-                    id,
-                    self.id,
-                    self.build_id,
-                    self.repository_id,
-                    head
-                ])?,
-                "approval receipt does not match this change and revision"
+                !reason.trim().is_empty() && approval.waived_by.as_deref() == Some(actor),
+                "invalid verification waiver"
+            );
+        } else {
+            ensure!(
+                approval.waived_by.is_none() && approval.receipt_id.is_some(),
+                "missing verification evidence"
             );
         }
-        Ok(())
+        if let Some(id) = &approval.receipt_id {
+            let tree:String=db.query_row("SELECT tree_sha FROM verify_receipts WHERE id=? AND change_id=? AND build_id=? AND repository_id=? AND commit_sha=? AND clean=1 AND passed=1",params![id,self.id,self.build_id,self.repository_id,head],|r|r.get(0)).context("approval receipt does not match this change and revision")?;
+            super::evidence::check(db, "receipt", id)?;
+            return Ok(tree);
+        }
+        ensure!(
+            matches!(head.len(), 40 | 64) && head.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid waived commit"
+        );
+        git::git_stdout(
+            Path::new(&self.checkout_path),
+            &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+        )
     }
 
     pub fn check_root(&self, root: &Path) -> Result<()> {
@@ -778,7 +845,7 @@ mod tests {
                 db.execute("DELETE FROM leases", [])
                     .unwrap_err()
                     .to_string()
-                    .contains("ab_change_writer_v5")
+                    .contains("ab_change_writer_v6")
             );
         }
         // Frozen downgrade DDL common to the pre-instance and v2 migrations.

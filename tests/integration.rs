@@ -150,6 +150,21 @@ commands = ["test -f hello.txt"]
     assert!(clean_receipt.passed);
     assert!(clean_receipt.clean);
 
+    assert!(
+        director
+            .merge_approve("add-hello", Some("  "), false)
+            .is_err()
+    );
+    let board = director.open_board().unwrap();
+    let key = board.path().with_file_name("evidence.key");
+    let backup = key.with_extension("backup");
+    fs::rename(&key, &backup).unwrap();
+    let detail = director.build_show(Some("add-hello")).unwrap();
+    assert!(detail.latest_receipt.is_none());
+    assert_eq!(detail.evidence[0]["integrity"], "invalid");
+    assert!(director.merge_approve("add-hello", None, false).is_err());
+    assert!(!key.exists());
+    fs::rename(backup, key).unwrap();
     // Director approves and executes local merge into main-v2.
     let merged = director.merge_approve("add-hello", None, false).unwrap();
     assert_eq!(merged.build.status, "merged");
@@ -160,6 +175,14 @@ commands = ["test -f hello.txt"]
     assert!(root.join("hello.txt").exists());
     assert!(!wt.exists(), "worktree should be cleaned up after merge");
 
+    board
+        .conn()
+        .execute(
+            "UPDATE build_finalizations SET approval_context_json='{}' WHERE build_id=?",
+            [&build.id],
+        )
+        .unwrap();
+    assert!(board.get_build_finalization(&build.id).is_err());
     // Ticket transitions to done.
     let updated_ticket = director.ticket_show(&ticket.id).unwrap();
     assert_eq!(updated_ticket.status, "done");

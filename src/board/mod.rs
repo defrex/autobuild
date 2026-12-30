@@ -10,6 +10,7 @@ use crate::context::CheckoutBinding;
 pub use changes::{BuildCoordination, Change, NewChange, require_single_change_tx};
 pub(crate) mod director_migration;
 pub use director_migration::load as load_active_config;
+pub(crate) mod evidence;
 pub mod failover;
 pub mod finalize;
 pub mod forge;
@@ -669,6 +670,8 @@ impl Board {
             return Ok(());
         }
         let fresh = Self::table_columns(&tx, "builds")?.is_empty();
+        let unsigned = Self::table_columns(&tx, "evidence")?.is_empty();
+        anyhow::ensure!(!unsigned || !tx.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%ab_change_writer_v6%'")?.exists([])?, "missing evidence schema");
         let converted = Self::table_columns(&tx, "instances")?.contains("id");
         let cols = Self::table_columns(&tx, "builds")?;
         let missing_owner = !cols.contains("project_lead_instance_id");
@@ -843,6 +846,9 @@ impl Board {
             profile,
         )?;
         hooks::create_event_log_tx(&tx)?;
+        if unsigned {
+            evidence::initialize(&tx)?;
+        }
         instances::guards(&tx)?;
         anyhow::ensure!(
             Self::schema_is_current(&tx)?,
@@ -1091,7 +1097,7 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v5%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v6%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
             || !Self::table_columns(conn, "specialist_jobs")?.contains("change_id")
@@ -1099,6 +1105,8 @@ impl Board {
             || !conn
                 .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','specialist_migration_fence','wake_specialist') HAVING count(*)=5")?
                 .exists([])?
+            || !Self::table_columns(conn, "change_pins")?.contains("pin")
+            || !Self::table_columns(conn, "evidence")?.contains("tag")
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
             || !Self::table_columns(conn, "messages")?.contains("destination_instance_id")
             || !Self::table_columns(conn, "board_routing")?.contains("explicit")
@@ -1512,7 +1520,7 @@ pub fn resolve_artifact_ref(repo_root: &Path, rel: &str) -> Result<PathBuf> {
     );
     resolve_state_artifact(&state, rel)
 }
-fn resolve_state_artifact(repo_root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_state_artifact(repo_root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
         bail!("artifact reference must be a safe relative path");
     }
@@ -1802,10 +1810,9 @@ pub struct CommandResultRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReceipt {
-    // Internal ownership travels with the evidence without changing CLI JSON.
-    #[serde(skip)]
+    #[serde(default)]
     pub change_id: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub repository_id: String,
     pub id: String,
     pub build_id: String,

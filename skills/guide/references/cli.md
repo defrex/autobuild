@@ -271,6 +271,7 @@ Bare `ab runner clear --all` also clears every per-build override.
 ## Verification and Merge
 
 ```sh
+ab verify --build SLUG --change NAME   # optional --repo KEY checks the binding
 ab verify   # build from --build, AB_BUILD, or the build worktree you are in
 ab merge approve <slug>
 ab merge approve <slug> --waive-verify "<reason>"

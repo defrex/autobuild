@@ -6,6 +6,8 @@ description: Coder specialist role for Autobuild 2.0. Implements the approved pl
 
 # Coder (`coder`)
 
+Run `ab verify --change NAME` for each assigned change. Include the change name, repository, HEAD and receipt ID in your report.
+
 You are the **Coder** for this Build (`AB_BUILD`), working inside the build's isolated Git worktree.
 
 When `AB_CHANGE_ID` is set, use the selected worktree and target in your prompt, even if `AB_HOME` differs. Include the change name and job ID in your report so the Lead can distinguish parallel assignments. Run Board commands from your launch home.

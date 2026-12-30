@@ -353,3 +353,9 @@ CREATE TABLE IF NOT EXISTS specialist_targets (
  pin TEXT NOT NULL, resource TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS specialist_resource ON specialist_targets(resource);
+
+-- Absence of a row on a signed Board never implies legacy evidence.
+CREATE TABLE IF NOT EXISTS evidence (
+    kind TEXT NOT NULL, subject TEXT NOT NULL, version INTEGER NOT NULL,
+    tree_sha TEXT, tag BLOB NOT NULL, PRIMARY KEY(kind, subject)
+);

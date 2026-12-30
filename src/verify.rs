@@ -7,7 +7,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use crate::board::{Board, Build, CommandResultRecord, VerifyReceipt, new_verify_receipt_id};
-use crate::config::{Config, artifacts_dir};
+use crate::config::Config;
+#[cfg(test)]
+use crate::config::artifacts_dir;
 use crate::git;
 use crate::skill_upgrade;
 use crate::skills::SkillDistribution;
@@ -20,24 +22,24 @@ fn build_verify_command(
     cmd: &str,
     repo_root: &Path,
     build: &Build,
-    worktree_dir: &Path,
+    change: &crate::board::Change,
+    child: Option<&crate::context::Child>,
 ) -> Result<Command> {
+    let worktree_dir = Path::new(&change.worktree_path);
     let mut command = Command::new("sh");
-    crate::context::legacy_child(&mut command, repo_root, worktree_dir)?;
+    if let Some(child) = child {
+        child.apply(&mut command)
+    } else {
+        crate::context::legacy_child(&mut command, repo_root, worktree_dir)?;
+    }
     command
         .env_remove("AB_INTERACTIVE_TOKEN")
         .arg("-lc")
         .arg(cmd)
         .current_dir(worktree_dir)
         .env("AB_BUILD", &build.slug)
-        .env(
-            "AB_BUILD_BRANCH",
-            build.branch.as_deref().context("missing branch")?,
-        )
-        .env(
-            "AB_TARGET_BRANCH",
-            build.target_branch.as_deref().context("missing target")?,
-        );
+        .env("AB_BUILD_BRANCH", &change.branch)
+        .env("AB_TARGET_BRANCH", &change.target_branch);
     Ok(command)
 }
 
@@ -53,15 +55,36 @@ pub fn run_verify(
     worktree_dir: &Path,
 ) -> Result<VerifyReceipt> {
     let change = board.single_change(&build.id)?;
-    change.check_root(repo_root)?;
     anyhow::ensure!(
-        worktree_dir == Path::new(&change.worktree_path)
-            && crate::board::changes::registered(worktree_dir)?.common_dir
-                == Path::new(&change.repository_id),
+        worktree_dir == Path::new(&change.worktree_path),
         "wrong verification worktree"
     );
-    let commands = config.verify.resolved_commands();
-    if commands.is_empty() {
+    run_change(
+        repo_root,
+        &config.verify,
+        primary_label,
+        board,
+        build,
+        &change,
+        None,
+    )
+}
+
+pub(crate) fn run_change(
+    repo_root: &Path,
+    config: &crate::config::VerifyConfig,
+    primary_label: &str,
+    board: &mut Board,
+    build: &Build,
+    change: &crate::board::Change,
+    child: Option<&crate::context::Child>,
+) -> Result<VerifyReceipt> {
+    change.check_root(repo_root)?;
+    change.check_live(board.conn())?;
+    crate::board::evidence::ready(board.conn())?;
+    let worktree_dir = Path::new(&change.worktree_path);
+    let commands = config.resolved_commands();
+    if commands.is_empty() || commands.iter().any(|c| c.trim().is_empty()) {
         bail!("no verification commands configured in {primary_label} under [verify]");
     }
 
@@ -72,11 +95,19 @@ pub fn run_verify(
     // Mint the receipt ID up front so the log is named after it (runtime.md §4).
     let receipt_id = new_verify_receipt_id();
     let rel_log = format!("verify/{receipt_id}.log");
-    let full_log = artifacts_dir(repo_root).join(&rel_log);
-    if let Some(parent) = full_log.parent() {
-        fs::create_dir_all(parent)?;
+    let state = board
+        .path()
+        .parent()
+        .context("missing Board state")?
+        .canonicalize()?;
+    for dir in [state.join("artifacts"), state.join("artifacts/verify")] {
+        if !dir.try_exists()? {
+            fs::create_dir_all(&dir)?;
+        }
+        anyhow::ensure!(dir.canonicalize()? == dir, "unsafe verification directory");
     }
-    let mut log_file = File::create(&full_log)
+    let full_log = log_file(&state, &rel_log);
+    let mut log_file = File::create_new(&full_log)
         .with_context(|| format!("failed to create verify log {}", full_log.display()))?;
 
     writeln!(log_file, "# Autobuild Verify Run")?;
@@ -91,11 +122,7 @@ pub fn run_verify(
     let mut all_passed = true;
 
     // ADR 017 §4.5: validate vendored skills when the build touches them.
-    let probe = git::diff_touches(
-        worktree_dir,
-        build.target_branch.as_deref().context("missing target")?,
-        SKILLS_PATHSPEC,
-    );
+    let probe = git::diff_touches(worktree_dir, &change.target_branch, SKILLS_PATHSPEC);
     let run_skills_check = match &probe {
         Ok(touches) => *touches,
         Err(_) => true,
@@ -154,7 +181,8 @@ pub fn run_verify(
     for cmd in configured {
         writeln!(log_file, "==> $ {cmd}")?;
         let started = Instant::now();
-        let output = build_verify_command(cmd, repo_root, build, worktree_dir)?
+        change.check_live(board.conn())?;
+        let output = build_verify_command(cmd, repo_root, build, change, child)?
             .output()
             .with_context(|| format!("failed to invoke verification command `{cmd}`"))?;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -194,8 +222,8 @@ pub fn run_verify(
         "summary: passed={all_passed} clean={clean} commit_after={commit_after} tree_after={tree_after}"
     )?;
 
-    board.record_verify_receipt(
-        &build.id,
+    board.record_change_receipt(
+        change,
         &receipt_id,
         &commit_before,
         &tree_before,
@@ -203,7 +231,11 @@ pub fn run_verify(
         all_passed,
         &results,
         &rel_log,
+        Some(commit_before == commit_after && tree_before == tree_after),
     )
+}
+pub(crate) fn log_file(state: &Path, relative: &str) -> std::path::PathBuf {
+    state.join("artifacts").join(relative)
 }
 
 #[cfg(test)]
@@ -272,7 +304,14 @@ mod tests {
             )
             .unwrap();
 
-        let cmd = build_verify_command("cargo test", &repo_root, &build, &worktree).unwrap();
+        let cmd = build_verify_command(
+            "cargo test",
+            &repo_root,
+            &build,
+            &board.single_change(&build.id).unwrap(),
+            None,
+        )
+        .unwrap();
         assert_eq!(cmd.get_program(), "sh");
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
@@ -411,6 +450,109 @@ mod tests {
             build,
             config,
         }
+    }
+
+    #[test]
+    fn late_result_and_moving_head_cannot_replace_current_evidence() {
+        let mut f = skills_fx("main");
+        let first = f.board.single_change(&f.build.id).unwrap();
+        let (newer, _) = f.verify();
+        f.board
+            .record_change_receipt(
+                &first,
+                "late",
+                &newer.commit_sha,
+                &newer.tree_sha,
+                true,
+                false,
+                &[],
+                "late.log",
+                Some(true),
+            )
+            .unwrap();
+        f.config.verify.commands = vec!["git commit --allow-empty -qm advance".into()];
+        let moving = run_verify(
+            &f.root,
+            &f.config,
+            CONFIG_FILE,
+            &mut f.board,
+            &f.build,
+            &f.root,
+        )
+        .unwrap();
+        assert!(moving.passed && !moving.clean);
+        assert_eq!(moving.commit_sha, newer.commit_sha);
+        let current = f.board.single_change(&f.build.id).unwrap();
+        assert_eq!(current.verify_receipt_id.as_ref(), Some(&newer.id));
+        assert!(
+            f.board
+                .latest_clean_passing_for(
+                    &current,
+                    &git::head_sha(&f.root).unwrap(),
+                    &newer.tree_sha
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            f.board.list_verify_receipts(&f.build.id, 10).unwrap().len(),
+            3
+        );
+    }
+
+    #[test]
+    fn waiver_is_scoped_to_the_original_queue_source_and_target() {
+        use crate::board::{
+            finalize::ApprovalContext,
+            forge::{PrIdentity, PrLinkUpdate, PrObservation, QueuedMergeRequest},
+        };
+        let mut f = skills_fx("main");
+        let b = f
+            .board
+            .set_build_pr(
+                "feat",
+                PrLinkUpdate::Set {
+                    url: None,
+                    number: Some(42),
+                },
+            )
+            .unwrap();
+        let approval = ApprovalContext {
+            waived_reason: Some("manual check".into()),
+            waived_by: Some("director".into()),
+            ..Default::default()
+        };
+        let head = git::head_sha(&f.root).unwrap();
+        let req = QueuedMergeRequest {
+            build_id: &b.id,
+            actor: "director",
+            head_sha: &head,
+            approval: &approval,
+            requested: &PrIdentity::of(&b),
+            notices: &[],
+        };
+        f.board.record_merge_queued(&req).unwrap();
+        assert_eq!(
+            f.board.queued_merge_approval(&b.id).unwrap().as_ref(),
+            Some(&approval)
+        );
+        f.board
+            .apply_forge_pr_observation(
+                None,
+                &b.id,
+                &PrObservation {
+                    head_sha: Some("new"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(f.board.queued_merge_approval(&b.id).unwrap().is_none());
+        f.board.record_merge_queued(&req).unwrap();
+        f.board
+            .conn()
+            .execute_batch("DROP TRIGGER change_identity; UPDATE changes SET target_branch='other'")
+            .unwrap();
+        assert!(f.board.queued_merge_approval(&b.id).is_err());
     }
 
     impl SkillsFx {

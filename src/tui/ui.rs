@@ -4884,8 +4884,14 @@ fn build_header_line_2(
 ) -> Line<'static> {
     if build.coordination_summary().is_some() {
         return Line::from(format!(
-            "Project Lead: {} · {} completion",
-            build.project_lead_instance_id, build.completion_mode
+            "Project Lead: {} · {} completion{}",
+            build.project_lead_instance_id,
+            build.completion_mode,
+            build
+                .verify_status
+                .as_ref()
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default()
         ));
     }
     let verify_style = match build.verify_status.as_deref().unwrap_or("—") {

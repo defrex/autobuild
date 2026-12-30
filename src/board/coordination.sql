@@ -53,4 +53,4 @@ CREATE TABLE IF NOT EXISTS start_intents (
 -- separate fence so preparing its INSERT fails and rolls that migration back.
 DROP TRIGGER IF EXISTS change_migration_fence;
 CREATE TRIGGER change_migration_fence BEFORE INSERT ON build_channels
-BEGIN SELECT ab_change_writer_v5(); END;
+BEGIN SELECT ab_change_writer_v6(); END;

@@ -723,8 +723,9 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
 
 fn row_to_receipt(row: &Row<'_>) -> rusqlite::Result<VerifyReceipt> {
     let commands_json: String = row.get("commands_json")?;
-    let commands: Vec<CommandResultRecord> =
-        serde_json::from_str(&commands_json).unwrap_or_default();
+    let commands: Vec<CommandResultRecord> = serde_json::from_str(&commands_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     let clean: i64 = row.get("clean")?;
     let passed: i64 = row.get("passed")?;
     Ok(VerifyReceipt {
@@ -4170,6 +4171,41 @@ impl Board {
         commands: &[CommandResultRecord],
         log_path: &str,
     ) -> Result<VerifyReceipt> {
+        let c = self.single_change(build_id)?;
+        self.record_change_receipt(
+            &c, receipt_id, commit_sha, tree_sha, clean, passed, commands, log_path, None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_change_receipt(
+        &mut self,
+        c: &super::Change,
+        receipt_id: &str,
+        commit_sha: &str,
+        tree_sha: &str,
+        mut clean: bool,
+        passed: bool,
+        commands: &[CommandResultRecord],
+        log_path: &str,
+        stable: Option<bool>,
+    ) -> Result<VerifyReceipt> {
+        let build_id = &c.build_id;
+        let tx = self.write_tx()?;
+        let promote = if let Some(stable) = stable {
+            c.check_live(&tx)?;
+            let path = std::path::Path::new(&c.worktree_path);
+            let current = stable
+                && crate::git::head_sha(path)? == commit_sha
+                && crate::git::head_tree_sha(path)? == tree_sha;
+            clean &= current && crate::git::is_clean(path)?;
+            current
+        } else {
+            anyhow::ensure!(
+                super::require_single_change_tx(&tx, build_id)?.id == c.id,
+                "change ownership changed"
+            );
+            true
+        };
         let commands_json = serde_json::to_string(commands)?;
         let now = now_rfc3339();
         let verify_status = if !clean {
@@ -4180,11 +4216,12 @@ impl Board {
             "failed"
         };
 
-        let tx = self.write_tx()?;
-        let c = super::require_single_change_tx(&tx, build_id)?;
         tx.execute("INSERT INTO verify_receipts(id,build_id,change_id,repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,created_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![receipt_id,build_id,c.id,c.repository_id,commit_sha,tree_sha,clean,passed,commands_json,log_path,now])?;
-        tx.execute("UPDATE changes SET head_sha=?2,verify_receipt_id=?3,verify_sha=?2,verify_status=?4 WHERE id=?1",params![c.id,commit_sha,receipt_id,verify_status])?;
+        super::evidence::seal(&tx, "receipt", receipt_id, None)?;
+        if promote {
+            tx.execute("UPDATE changes SET head_sha=?2,verify_receipt_id=?3,verify_sha=?2,verify_status=?4 WHERE id=?1 AND verify_receipt_id IS ?5",params![c.id,commit_sha,receipt_id,verify_status,c.verify_receipt_id])?;
+        }
         tx.execute(
             "UPDATE builds SET updated_at=? WHERE id=?",
             params![now, build_id],
@@ -4195,14 +4232,16 @@ impl Board {
     }
 
     pub fn get_verify_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM verify_receipts WHERE id = ?1",
-                params![id],
-                row_to_receipt,
-            )
-            .optional()
-            .map_err(Into::into)
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT * FROM verify_receipts WHERE id=?")?;
+        let mut rows = stmt.query([id])?;
+        rows.next()?
+            .map(|r| {
+                super::evidence::check(self.conn(), "receipt", id)?;
+                Ok(row_to_receipt(r)?)
+            })
+            .transpose()
     }
 
     pub fn get_receipt(&self, id: &str) -> Result<Option<VerifyReceipt>> {
@@ -4220,7 +4259,9 @@ impl Board {
         let rows = stmt.query_map(params![build_id, limit], row_to_receipt)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let receipt = r?;
+            super::evidence::check(self.conn(), "receipt", &receipt.id)?;
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -4231,17 +4272,29 @@ impl Board {
         commit_sha: &str,
         tree_sha: &str,
     ) -> Result<Option<VerifyReceipt>> {
-        let c = self.single_change(build_id)?;
-        self.conn()
-            .query_row(
-                "SELECT * FROM verify_receipts
-                 WHERE build_id = ?1 AND change_id=?4 AND repository_id=?5 AND commit_sha = ?2 AND tree_sha = ?3 AND clean = 1 AND passed = 1
-                 ORDER BY created_at DESC LIMIT 1",
-                params![build_id, commit_sha, tree_sha,c.id,c.repository_id],
-                row_to_receipt,
-            )
-            .optional()
-            .map_err(Into::into)
+        self.latest_clean_passing_for(&self.single_change(build_id)?, commit_sha, tree_sha)
+    }
+    pub fn latest_clean_passing_for(
+        &self,
+        c: &super::Change,
+        commit_sha: &str,
+        tree_sha: &str,
+    ) -> Result<Option<VerifyReceipt>> {
+        let mut stmt=self.conn().prepare("SELECT * FROM verify_receipts WHERE build_id=? AND change_id=? AND repository_id=? AND commit_sha=? AND tree_sha=? AND clean=1 AND passed=1 ORDER BY created_at DESC,rowid DESC LIMIT 1")?;
+        let mut rows = stmt.query(params![
+            c.build_id,
+            c.id,
+            c.repository_id,
+            commit_sha,
+            tree_sha
+        ])?;
+        rows.next()?
+            .map(|row| {
+                let receipt = row_to_receipt(row)?;
+                super::evidence::check(self.conn(), "receipt", &receipt.id)?;
+                Ok(receipt)
+            })
+            .transpose()
     }
 
     // --- Wakes & Timers ---

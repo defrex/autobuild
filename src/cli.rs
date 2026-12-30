@@ -381,6 +381,9 @@ pub enum Commands {
 
     /// Run configured verification commands and record a commit-bound Verify Receipt
     Verify {
+        /// Named change (required for unassigned multi-change builds)
+        #[arg(long)]
+        change: Option<String>,
         /// Optional explicit build slug (defaults to AB_BUILD, then the build worktree containing the current directory)
         #[arg(long)]
         build: Option<String>,

@@ -101,7 +101,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
  ALTER TABLE specialist_jobs ADD COLUMN launch_home TEXT;",
         )?;
     }
-    db.execute_batch("CREATE TRIGGER IF NOT EXISTS specialist_migration_fence BEFORE INSERT ON build_channels BEGIN SELECT ab_change_writer_v5(); END;
+    db.execute_batch("CREATE TRIGGER IF NOT EXISTS specialist_migration_fence BEFORE INSERT ON build_channels BEGIN SELECT ab_change_writer_v6(); END;
  UPDATE specialist_jobs AS j SET change_id=(SELECT min(c.id) FROM changes c JOIN instances i ON i.id=j.instance_id
  LEFT JOIN change_origins o ON o.change_id=c.id
  WHERE c.build_id=j.build_id AND i.home IN (c.worktree_path,o.physical_path) HAVING count(*)=1)

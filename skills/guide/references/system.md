@@ -103,7 +103,7 @@ A Build coordinates work through its Lead and channel. It can hold zero or more 
    Autobuild takes a ticket lease, creates branch `ab/<slug>` in a worktree outside the checkout at `<XDG_STATE_HOME or ~/.local/state>/autobuild/worktrees/<repo>-<hash12>/<slug>` (the path is recorded on the build), opens the build channel `#<slug>`, runs `[commands].setup` in the worktree, and wakes the Lead.
 2. The Lead spawns `planner` and `plan-reviewer` until the plan is approved.
 3. The Lead spawns `coder`, which commits and runs `ab verify`.
-   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the exact commit.
+   `ab verify` runs `[verify].commands` in the worktree and records a tamper-evident Verify Receipt bound to the Build, change, repository, commit and tree. Keep the Board’s private `evidence.key` with its database when backing up. Missing keys or invalid signatures prevent trust in the evidence.
 4. The Lead spawns `code-reviewer`, then `tester`, routing findings back to `coder` as needed.
 5. The Lead posts a merge request in `#merges` with the `HEAD` SHA, the Verify Receipt and the review and acceptance results.
 6. The Director lands it with `ab merge approve <slug>`, which refuses unless the receipt is clean and matches `HEAD`.

@@ -250,7 +250,8 @@ impl Session<'_> {
             [&change.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut value = serde_json::to_value(change)?;
+        let mut value = serde_json::to_value(&change)?;
+        value["evidence"] = board.change_evidence(&change);
         value["repo"] = json!(repo);
         value["build"] = json!(b.slug);
         value["base"] = json!(base);

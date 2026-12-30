@@ -1,4 +1,5 @@
 mod start;
+pub mod verification;
 pub mod worktree;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -323,6 +324,7 @@ pub struct BuildDetailResponse {
     pub lead_home: String,
     pub build: Build,
     pub channel: Option<Channel>,
+    pub evidence: Vec<serde_json::Value>,
     pub latest_receipt: Option<VerifyReceipt>,
     pub specialist_jobs: Vec<SpecialistJob>,
     /// The build's most recent turns (newest first, at most 20).
@@ -3174,14 +3176,26 @@ impl Service {
             Some(id) => board.get_channel(&id)?,
             None => None,
         };
-        let latest_receipt = match &build.verify_receipt_id {
-            Some(id) => board.get_receipt(id)?,
-            None => None,
+        let mut evidence = board.build_evidence(&build)?;
+        let latest_receipt = if evidence.len() == 1 && evidence[0]["integrity"] == "valid" {
+            build
+                .verify_receipt_id
+                .as_deref()
+                .and_then(|id| board.get_receipt(id).ok().flatten())
+        } else {
+            None
         };
         let specialist_jobs = board.list_specialist_jobs(Some(&build.id), None)?;
         let recent_turns = board.list_turn_runs(Some(&build.id), BUILD_SHOW_RECENT_TURNS)?;
         let held_turns = board.held_turns(HoldScope::Build(&build.id))?;
-        let landing_source = board.get_build_finalization(&build.id)?.map(|j| j.source);
+        let landing_source = match board.get_build_finalization(&build.id) {
+            Ok(j) => j.map(|j| j.source),
+            Err(_) if evidence.len() == 1 => {
+                evidence[0]["journal_integrity"] = serde_json::json!("invalid");
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let runner_overrides = BuildRunnerOverridesView {
             build: board.list_build_runner_overrides(Some(&build.id), false)?,
             jobs: self.job_runner_overrides(&board, Some(&build.id))?,
@@ -3193,6 +3207,7 @@ impl Service {
                 .home,
             build,
             channel,
+            evidence,
             latest_receipt,
             specialist_jobs,
             recent_turns,
@@ -4828,72 +4843,14 @@ impl Service {
     /// The absolute path of a receipt's verify log. `receipt.log_path` stays relative to the
     /// artifacts directory (board.md); this is what humans and agents in any cwd can open.
     pub fn verify_log_file(&self, receipt: &VerifyReceipt) -> PathBuf {
-        let joined = config::artifacts_dir(&self.repo_root).join(&receipt.log_path);
+        let joined = verify::log_file(&config::state_dir(&self.repo_root), &receipt.log_path);
         std::path::absolute(&joined).unwrap_or(joined)
     }
 
     /// [`Self::verify_build`]; when no slug resolves from `slug`, `AB_BUILD` or the actor, a
     /// `cwd` inside a non-finished build's worktree (or a subdirectory of it) names the build.
     pub fn verify_build_in(&self, slug: Option<&str>, cwd: Option<&Path>) -> Result<VerifyReceipt> {
-        let mut board = self.open_board()?;
-        let resolved = match self.resolve_build_slug_opt(slug) {
-            Some(s) => s,
-            None => {
-                let from_cwd = match cwd {
-                    Some(cwd) => build_slug_for_cwd(&board, cwd)?,
-                    None => None,
-                };
-                from_cwd.context(
-                    "build slug is required: pass `--build <slug>`, set AB_BUILD, or run `ab verify` inside a build worktree",
-                )?
-            }
-        };
-        let build = board
-            .get_build_by_slug(&resolved)?
-            .with_context(|| format!("build not found: {resolved}"))?;
-        let wt = PathBuf::from(&board.single_change(&build.id)?.worktree_path);
-        if !wt.exists() {
-            bail!("build worktree does not exist: {}", wt.display());
-        }
-        let receipt = verify::run_verify(
-            &self.repo_root,
-            &self.config,
-            self.layout.primary_label(),
-            &mut board,
-            &build,
-            &wt,
-        )?;
-        let ch = board.build_channel(&build)?;
-        let status_label = if !receipt.clean {
-            "DIRTY"
-        } else if receipt.passed {
-            "PASSED"
-        } else {
-            "FAILED"
-        };
-        let has_running_specialist = board.has_running_specialist_job(&build.id, None)?;
-        let lead_actor = format!("lead:{}", build.slug);
-        let suppress_lead_wake = has_running_specialist || self.actor == lead_actor;
-        let _ = board.post_message_with_options(
-            &ch,
-            None,
-            "system",
-            &format!(
-                "`ab verify` {status_label} on `{}` (receipt `{}`). Log: `{}`",
-                &receipt.commit_sha[..receipt.commit_sha.len().min(10)],
-                receipt.id,
-                self.verify_log_file(&receipt).display()
-            ),
-            &[Attachment {
-                kind: "receipt".to_string(),
-                reference: receipt.id.clone(),
-            }],
-            PostOptions {
-                suppress_lead_wake,
-                ..PostOptions::default()
-            },
-        );
-        Ok(receipt)
+        Ok(self.verify_selected(slug, cwd, None, None)?.receipt)
     }
 
     // --- Merge ---
@@ -5011,34 +4968,8 @@ impl Service {
             );
         }
 
-        let wt = PathBuf::from(&change.worktree_path);
-        if !wt.exists() {
-            bail!("build worktree is missing: {}", wt.display());
-        }
-        anyhow::ensure!(
-            crate::board::changes::registered(&wt)?.common_dir == Path::new(&change.repository_id),
-            "wrong merge worktree"
-        );
-        if !git::is_clean(&wt)? {
-            bail!(
-                "refusing to merge `{}`: build worktree has uncommitted changes",
-                build.slug
-            );
-        }
-        let head_sha = git::head_sha(&wt)?;
-        let tree_sha = git::head_tree_sha(&wt)?;
-
-        let receipt = board.latest_clean_passing_receipt(&build.id, &head_sha, &tree_sha)?;
-        if receipt.is_none() && waive_verify.is_none() {
-            bail!(
-                "refusing to merge `{}`: no clean passing Verify Receipt matches HEAD {} (tree {}). Run `ab verify` on a clean worktree or pass `--waive-verify \"<reason>\"`.",
-                build.slug,
-                head_sha,
-                tree_sha
-            );
-        }
-
-        let receipt_id = receipt.as_ref().map(|r| r.id.clone());
+        let (head_sha, receipt_id) =
+            verification::merge_evidence(&board, &build, &change, waive_verify)?;
         let approval = crate::board::finalize::ApprovalContext {
             receipt_id: receipt_id.clone(),
             waived_reason: waive_verify.map(ToString::to_string),
@@ -5351,14 +5282,17 @@ impl Service {
                         ));
                     }
                 }
-                let recorded = board.record_merge_queued(&QueuedMergeRequest {
-                    build_id: &build.id,
-                    actor: &self.actor,
-                    head_sha,
-                    approval: &approval,
-                    requested: &requested,
-                    notices: &notices,
-                });
+                let recorded = board.record_merge_queued_observed(
+                    &QueuedMergeRequest {
+                        build_id: &build.id,
+                        actor: &self.actor,
+                        head_sha,
+                        approval: &approval,
+                        requested: &requested,
+                        notices: &notices,
+                    },
+                    build.pr_head_sha.as_deref(),
+                );
                 let _ = board.release_lease(&merge_lease, Some(&lease_holder));
                 let mut warnings: Vec<String> = res
                     .diagnostics
@@ -6010,10 +5944,16 @@ pub(crate) fn ticket_adapter_validation(
 /// subdirectory of it). `None` when `cwd` cannot be canonicalized or no build matches.
 fn build_slug_for_cwd(board: &Board, cwd: &Path) -> Result<Option<String>> {
     let builds = board.list_builds(false)?;
+    let mut candidates = Vec::new();
+    for b in &builds {
+        for c in board.list_changes(&b.id)? {
+            if !matches!(c.landing_state.as_str(), "merged" | "aborted") {
+                candidates.push((b.slug.as_str(), c.worktree_path));
+            }
+        }
+    }
     Ok(slug_for_cwd(
-        builds
-            .iter()
-            .filter_map(|b| Some((b.slug.as_str(), Path::new(b.worktree_path.as_deref()?)))),
+        candidates.iter().map(|(slug, p)| (*slug, Path::new(p))),
         cwd,
     ))
 }

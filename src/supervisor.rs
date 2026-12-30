@@ -1865,6 +1865,7 @@ impl Supervisor {
         let mut launched = 0;
 
         launched += self.dispatch_specialists(&mut board)?;
+
         // 3. Pending wakes for reactive coordinators (`lead:<slug>`, reactive `director`, and
         // reactive custom roles)
         let pending_wakes = board.list_pending_wakes(None)?;
@@ -2042,13 +2043,14 @@ impl Supervisor {
                 ),
                 None => "No change selected. Read-only assignment.".to_owned(),
             };
-            let facts = format!(
+            let mut facts = format!(
                 "Job `{}` | Instance `{}` | Build `{}`\nLaunch home: {}\n{binding}",
                 job.id,
                 job.instance_id,
                 build.id,
                 workdir.display()
             );
+            push_prompt_section(&mut facts, &crate::runner::evidence_prompt(board, &build));
             let identity = crate::board::read_identity(board.conn())?;
             let child = identity.as_ref().map(|id| {
                 let repo = target.change.as_ref().and_then(|c| {
@@ -2687,6 +2689,7 @@ impl Supervisor {
         })()
         .map(|mut p| {
             push_prompt_section(&mut p, &completed);
+            push_prompt_section(&mut p, &crate::runner::evidence_prompt(board, &build));
             push_prompt_section(&mut p, &format!("Lead home: {}", workdir.display()));
             push_prompt_section(
                 &mut p,

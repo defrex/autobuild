@@ -326,6 +326,12 @@ pub(super) fn register(db: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(1),
     )?;
+    db.create_scalar_function(
+        "ab_change_writer_v6",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
     super::coordination::register(db, None)?;
     Ok(())
 }
@@ -391,7 +397,7 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
          WHERE t.name='instance_chat'
             OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
                (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
-                AND g.tbl_name=t.name AND g.name GLOB 'guard_*' AND g.sql LIKE '%ab_change_writer_v5()%')!=3)",
+                AND g.tbl_name=t.name AND g.name GLOB 'guard_*' AND g.sql LIKE '%ab_change_writer_v6()%')!=3)",
         )?
         .exists([])?;
     if missing {
@@ -538,12 +544,13 @@ pub(super) fn guard_table(db: &Connection, table: &str) -> Result<()> {
         "invalid table name"
     );
     for op in ["INSERT", "UPDATE", "DELETE"] {
-        db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v5(); END;"))?;
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v6(); END;"))?;
     }
     Ok(())
 }
 
 pub(crate) struct RunningJob {
+    pub change_id: Option<String>,
     pub instance: String,
     pub turn: Option<String>,
     pub slug: String,
@@ -564,7 +571,7 @@ pub(crate) fn running_job(
     {
         return Ok(None);
     }
-    let mut q=db.prepare_cached("SELECT j.instance_id,j.turn_id,b.slug,j.role,j.write_access,j.build_id FROM specialist_jobs j
+    let mut q=db.prepare_cached("SELECT j.instance_id,j.turn_id,b.slug,j.role,j.write_access,j.build_id,j.change_id FROM specialist_jobs j
  JOIN builds b ON b.id=j.build_id JOIN instances i ON i.id=j.instance_id
  LEFT JOIN turn_runs t ON t.id=j.turn_id
  WHERE j.status='running' AND i.lifecycle='active' AND i.build_id=b.id AND i.role=j.role
@@ -572,6 +579,7 @@ pub(crate) fn running_job(
  AND (j.turn_id IS NULL OR (t.actor=?1 AND t.instance_id=i.id AND t.build_id=b.id AND t.ended_at IS NULL)) LIMIT 2")?;
     let mut rows = q.query_map(params![actor, turn], |r| {
         Ok(RunningJob {
+            change_id: r.get(6)?,
             instance: r.get(0)?,
             turn: r.get(1)?,
             slug: r.get(2)?,

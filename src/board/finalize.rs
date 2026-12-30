@@ -212,7 +212,7 @@ pub struct FinalizeCommit {
     pub summary: String,
     pub merged_sha: Option<String>,
     pub sha_kind: ShaKind,
-    /// `merge_approved_sha` when none is recorded yet (COALESCE keeps a queued approval).
+    /// Source revision, independent of the landing commit.
     pub approved_sha: Option<String>,
     /// The landing went through a PR: the only case that sets `pr_state = 'merged'` (even
     /// without linkage). A local landing keeps the cached forge state; the journal's
@@ -516,11 +516,50 @@ impl Board {
             _ => {}
         }
 
-        change.check_approval(
-            &tx,
-            commit.approval.receipt_id.as_deref(),
-            commit.approved_sha.as_deref(),
-        )?;
+        let direct = commit.approval != ApprovalContext::default();
+        let queued = if !direct
+            && commit.pr_backed
+            && commit.approved_sha.is_some()
+            && commit.approved_sha == change.merge_approved_sha
+            && commit.pr_number == change.pr_number
+        {
+            super::forge::queued_merge_approval_conn(&tx, &build.id)?
+        } else {
+            None
+        };
+        let (approval, tree, actor, at) = if let Some(a) = queued {
+            (
+                a,
+                super::evidence::check(&tx, "queue", &change.id)?,
+                change.merge_approved_by.as_deref(),
+                change.merge_approved_at.as_deref(),
+            )
+        } else if direct {
+            let tree = change.check_approval(
+                &tx,
+                &commit.approval,
+                &commit.actor,
+                commit.approved_sha.as_deref(),
+            )?;
+            (
+                commit.approval.clone(),
+                Some(tree),
+                Some(commit.actor.as_str()),
+                Some(now.as_str()),
+            )
+        } else {
+            // Preserve the external landing actor for display, without approval authority.
+            (
+                ApprovalContext::default(),
+                None,
+                commit
+                    .actor
+                    .starts_with("forge:")
+                    .then_some(commit.actor.as_str()),
+                None,
+            )
+        };
+        let approved = tree.as_ref().and(commit.approved_sha.as_deref());
         Self::drain_build_work_tx(&tx, &build.id, &build.slug, "cancelled: build merged", &now)?;
 
         let known_merged_sha = commit
@@ -528,10 +567,19 @@ impl Board {
             .is_landing_commit()
             .then_some(commit.merged_sha.as_deref())
             .flatten();
-        tx.execute("UPDATE changes SET landing_state='merged',head_sha=coalesce(?,head_sha),
-          merge_approved_by=coalesce(merge_approved_by,?),merge_approved_sha=coalesce(merge_approved_sha,?),
-          merge_approved_at=coalesce(merge_approved_at,?),pr_state=CASE WHEN ? THEN 'merged' ELSE pr_state END
-          WHERE id=?",params![known_merged_sha,commit.actor,commit.approved_sha,now,commit.pr_backed,change.id])?;
+        tx.execute(
+            "UPDATE changes SET landing_state='merged',head_sha=coalesce(?,head_sha),
+          merge_approved_by=?,merge_approved_sha=?,merge_approved_at=?,merge_approval_json=NULL,
+          pr_state=CASE WHEN ? THEN 'merged' ELSE pr_state END WHERE id=?",
+            params![
+                known_merged_sha,
+                actor,
+                approved,
+                at,
+                commit.pr_backed,
+                change.id
+            ],
+        )?;
         let changed=tx.execute("UPDATE builds SET status='merged',stage='merged',summary=?,blocked_reason=NULL,updated_at=?
         WHERE id=? AND status NOT IN ('merged','aborted')",params![commit.summary,now,build.id])?;
         if changed != 1 {
@@ -604,14 +652,6 @@ impl Board {
         } else {
             STEP_NOT_APPLICABLE
         };
-        // A queued forge approval (auto-merge / merge queue) authorized this landing when the
-        // committing path (event / `merge complete`) carries no approval of its own: transfer
-        // it into the journal in this same transaction.
-        let approval = if commit.approval == ApprovalContext::default() {
-            super::forge::queued_merge_approval_conn(&tx, &build.id)?.unwrap_or_default()
-        } else {
-            commit.approval.clone()
-        };
         let owed: Vec<&str> = newly_unblocked.iter().map(|t| t.id.as_str()).collect();
         let intake_state = if owed.is_empty() {
             STEP_NOT_APPLICABLE
@@ -637,7 +677,11 @@ impl Board {
                 build.target_branch,
                 parent_build_id,
                 now,
-                serde_json::to_string(&approval)?,
+                if tree.is_some() {
+                    serde_json::to_string(&approval)?
+                } else {
+                    "{}".to_owned()
+                },
                 serde_json::to_string(&owed)?,
                 ticket_state,
                 refresh_state,
@@ -647,6 +691,7 @@ impl Board {
                 change.integration_change_id
             ],
         )?;
+        super::evidence::seal(&tx, "journal", &change.id, tree.as_deref())?;
         let journal = Self::get_build_finalization_conn(&tx, &build.id)?
             .context("finalization journal missing after insert")?;
         let build = tx.query_row(
@@ -666,13 +711,23 @@ impl Board {
         conn: &rusqlite::Connection,
         build_id: &str,
     ) -> Result<Option<BuildFinalization>> {
-        conn.query_row(
-            "SELECT * FROM build_finalizations WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
-            params![build_id],
-            row_to_finalization,
-        )
-        .optional()
-        .map_err(Into::into)
+        let mut stmt = conn.prepare(
+            "SELECT * FROM build_finalizations
+             WHERE change_id=(SELECT change_id FROM build_compat WHERE id=?1)",
+        )?;
+        let mut rows = stmt.query([build_id])?;
+        let result = rows.next()?.map(row_to_finalization).transpose()?;
+        if let Some(row) = &result {
+            Self::validate_journal(conn, row)?;
+        }
+        Ok(result)
+    }
+    fn validate_journal(conn: &rusqlite::Connection, row: &BuildFinalization) -> Result<()> {
+        super::evidence::check(conn, "journal", &row.change_id)?;
+        if let Some(id) = row.approval.receipt_id.as_deref() {
+            super::evidence::check(conn, "receipt", id)?;
+        }
+        Ok(())
     }
 
     pub fn get_build_finalization(&self, build_id: &str) -> Result<Option<BuildFinalization>> {
@@ -682,7 +737,8 @@ impl Board {
     /// Incomplete journal rows. `due_only` skips rows whose `next_attempt_at` is in the future.
     pub fn list_incomplete_finalizations(&self, due_only: bool) -> Result<Vec<BuildFinalization>> {
         let now = now_rfc3339();
-        let mut stmt = self.conn().prepare(
+        let tx = self.conn().unchecked_transaction()?;
+        let mut stmt = tx.prepare(
             "SELECT * FROM build_finalizations
              WHERE completed_at IS NULL
                AND (?1 = 0 OR next_attempt_at IS NULL OR next_attempt_at <= ?2)
@@ -691,6 +747,9 @@ impl Board {
         let rows = stmt
             .query_map(params![due_only, now], row_to_finalization)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in &rows {
+            Self::validate_journal(self.conn(), row)?;
+        }
         Ok(rows)
     }
 

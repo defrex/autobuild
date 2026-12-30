@@ -2173,6 +2173,19 @@ pub fn compose_lead_prompt_with(
         None,
     )
 }
+pub(crate) fn evidence_prompt(board: &Board, build: &Build) -> String {
+    match board.build_evidence(build) {
+        Ok(rows) if rows.is_empty() => String::new(),
+        Ok(rows) => format!(
+            "## Verification by change\n{}",
+            rows.iter()
+                .map(|v| format!("- {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        Err(_) => "Verification evidence unavailable".into(),
+    }
+}
 fn change_prompt(build: &Build, specialist: bool) -> String {
     let mut text = format!("- Completion: {}", build.completion_mode);
     if let Some(summary) = build.coordination_summary() {

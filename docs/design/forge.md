@@ -2,6 +2,10 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Approval evidence
+
+Before approval, check the registered worktree, attached branch, clean status, commit and tree. Accept a signed clean pass for this change and repository at that exact revision, or a nonblank explicit waiver by the approver. Bind the source revision, branches, actor, overrides, receipt or waiver and queued PR identity to the approval. A queued response confirms the requested source head unless a conflicting observation arrived during the RPC. Clear approval on replacement, unlink or changed head. Transfer verified matching evidence to the signed journal independently of the merge commit. External completion without matching approval records an empty approval context. A forced completion cannot borrow a queued waiver.
+
 ## Change-scoped landing
 
 The storage upgrade keys `verify_receipts` by receipt ID with a foreign key to the change, Build and repository. The change owns its current receipt pointer. `forge_events_seen` deduplicates by change ID and event key. A queued PR marker sets the change’s landing state to `queued`. Clearing or replacing that identity restores `active`. Terminal states are `merged` and `aborted`.

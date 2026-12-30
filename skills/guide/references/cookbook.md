@@ -598,3 +598,15 @@ ab spawn coder --build shop --change web --prompt "Edit web"
 ```
 
 Each coder starts in its own worktree. Both use the same turn budget. Track the two job IDs in the ticket channel. To continue an interrupted API assignment, run `ab spawn coder --build shop --change api`.
+
+## Verify a named change
+
+For a profile at PATH with a Build named shop and a change named api, run these commands from the profile directory. Replace PATH with the profile file.
+
+```sh
+ab --profile PATH verify --build shop --change api
+ab --profile PATH --json verify --build shop --change api
+ab --profile PATH --json worktree list --build shop
+```
+
+Each verification runs the API repository's commands in its worktree. An assignment or a sole change allows you to omit `--change`. A repository key alone cannot select a change. Compare the last receipt ID with the API entry's `evidence.receipt_id`. Look for `integrity` equal to `valid`, `stale` false and both `clean` and `passed` true. Check siblings independently. Open the absolute `log_file` for diagnostics. The relative `log_path` is `verify/<id>.log` under the Board's artifacts directory, which is `.autobuild/artifacts` for a standalone checkout.

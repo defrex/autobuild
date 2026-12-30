@@ -1719,6 +1719,11 @@ fn rfc3339_ago(now: DateTime<Utc>, secs: i64) -> String {
 /// simulator thread starts.
 fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<()> {
     let tx = board.conn().unchecked_transaction()?;
+    crate::board::evidence::normalize_fixture_dates(&tx, || pin_dates(&tx, now))?;
+    tx.commit()?;
+    Ok(())
+}
+fn pin_dates(tx: &rusqlite::Transaction<'_>, now: DateTime<Utc>) -> Result<()> {
     let tables: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -1770,7 +1775,6 @@ fn normalize_generated_timestamps(board: &Board, now: DateTime<Utc>) -> Result<(
             }
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

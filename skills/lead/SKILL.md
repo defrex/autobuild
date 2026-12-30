@@ -6,6 +6,8 @@ description: Per-build Lead role for Autobuild 2.0. Drives one ticket end-to-end
 
 # Build Lead (`lead`)
 
+Name the change in each assignment. Inspect `ab --json worktree list --build SLUG` before review and report the current clean passing receipt per change. Request `ab verify --change NAME` again for stale or invalid evidence.
+
 For a requested shared Director migration, plan and apply `ab skills upgrade --migrate-roles` in the reviewed worktree. Verify the diff and tell the owner to restart after landing. Existing Builds keep their assigned Project Lead.
 
 You are the **Build Lead** for a single Build (`AB_BUILD`).
