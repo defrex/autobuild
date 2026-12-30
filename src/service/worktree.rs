@@ -240,22 +240,13 @@ impl Session<'_> {
     }
     fn describe(&self, board: &Board, b: &Build, name: &str) -> Result<Value> {
         let change = board.get_change(&b.id, name)?.context("missing change")?;
-        let repo = self
-            .repos
-            .iter()
-            .find(|(_, c)| c.common_dir == Path::new(&change.repository_id))
-            .map(|(k, _)| k);
-        let (base, sha): (Option<String>, Option<String>) = board.conn().query_row(
-            "SELECT base,base_sha FROM change_origins WHERE change_id=?",
-            [&change.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let mut value = serde_json::to_value(&change)?;
-        value["evidence"] = board.change_evidence(&change);
-        value["repo"] = json!(repo);
-        value["build"] = json!(b.slug);
-        value["base"] = json!(base);
-        value["base_sha"] = json!(sha);
+        let mut value = board.describe_change(b, &change, true)?;
+        value["repo"] = json!(
+            self.repos
+                .iter()
+                .find(|(_, c)| c.common_dir == Path::new(&change.repository_id))
+                .map(|(k, _)| k)
+        );
         Ok(value)
     }
     fn add(

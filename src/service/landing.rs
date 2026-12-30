@@ -96,11 +96,35 @@ impl Service {
             _ => build.slug.clone(),
         }
     }
+    fn repo_key(&self, c: &Change) -> &str {
+        self.identity
+            .as_ref()
+            .and_then(|i| {
+                i.checkouts
+                    .iter()
+                    .find(|(_, v)| v.common_dir == Path::new(&c.repository_id))
+            })
+            .map_or("default", |(k, _)| k)
+    }
+    pub fn landing_destination(&self) -> Result<String> {
+        let c = self
+            .selected
+            .as_ref()
+            .context("missing landing selection")?;
+        Ok(format!(
+            "change {} · repo {} ({}) · target {}",
+            c.name,
+            self.repo_key(c),
+            c.repository_id,
+            c.target_branch
+        ))
+    }
     pub fn landing_json(&self, value: &impl Serialize) -> Result<serde_json::Value> {
         let mut out = serde_json::to_value(value)?;
         if let Some(c) = &self.selected {
             let b = self.open_board()?;
             let live = crate::board::changes::by_id(b.conn(), &c.id)?;
+            out["repo"] = serde_json::json!(self.repo_key(c));
             out["change"] = serde_json::json!(c.name);
             out["change_id"] = serde_json::json!(c.id);
             out["repository_id"] = serde_json::json!(c.repository_id);

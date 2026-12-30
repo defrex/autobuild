@@ -66,6 +66,9 @@ impl Board {
     }
 
     pub fn change_evidence(&self, c: &Change) -> Value {
+        self.inspect_evidence(c, true)
+    }
+    pub(crate) fn inspect_evidence(&self, c: &Change, live: bool) -> Value {
         let mut value = json!({"change":c.name,"change_id":c.id,"repository_id":c.repository_id,"receipt_id":c.verify_receipt_id,"integrity":"none"});
         if let Ok(Some(identity)) = crate::board::read_identity(self.conn()) {
             value["repo"] = json!(
@@ -86,10 +89,14 @@ impl Board {
                     && r.build_id == c.build_id =>
             {
                 let wt = Path::new(&c.worktree_path);
-                let current = c.check_live(self.conn()).is_ok()
-                    && git::head_sha(wt).ok().as_ref() == Some(&r.commit_sha)
-                    && git::head_tree_sha(wt).ok().as_ref() == Some(&r.tree_sha)
-                    && git::is_clean(wt).unwrap_or(false);
+                let current = if !live || !wt.exists() {
+                    c.head_sha.as_ref().is_none_or(|h| h == &r.commit_sha)
+                } else {
+                    c.check_live(self.conn()).is_ok()
+                        && git::head_sha(wt).ok().as_ref() == Some(&r.commit_sha)
+                        && git::head_tree_sha(wt).ok().as_ref() == Some(&r.tree_sha)
+                        && git::is_clean(wt).unwrap_or(false)
+                };
                 value["integrity"] = json!("valid");
                 value["stale"] = json!(!current);
                 value["commit_sha"] = json!(r.commit_sha);

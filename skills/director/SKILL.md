@@ -6,6 +6,8 @@ description: Repository-wide Director role for Autobuild 2.0. Converses with the
 
 # Director (`director`)
 
+Use `ab build show SLUG` to match the source, owner, Lead, channel and remaining changes. Check the repository and target for each `--change` before approving. Approval repeats that destination on stderr. Use `ab agent show ADDRESS` to investigate a hold.
+
 Inspect `ab --json worktree list --build SLUG` before approval. Match each receipt to the repository, change and exact revision. A waiver needs an explicit reason and applies only to that change and revision.
 
 Inspect `ab worktree list --build SLUG --json` for committed changes and pending attempts. Use the [named worktree recipe](../guide/references/cli.md#named-worktrees) for late additions. After confirming an abandoned attempt, run `ab worktree dismiss NAME --attempt ID --build SLUG` and inspect the leftover files and branch manually. Dismissal cannot remove a committed change.

@@ -788,3 +788,30 @@ fn headless_archive_hides_the_chat_and_shows_the_next_channel() {
         "headless mode never writes to the Board"
     );
 }
+
+#[test]
+fn inspection_tracks_instance_across_refresh_and_defers_restarts() {
+    let mut app = app();
+    app.dashboard_focus = DashboardFocus::Agents;
+    app.inspection.agents = vec![
+        serde_json::json!({"instance_id":"fixed","address":"helper:one","role":"helper"}),
+        serde_json::json!({"instance_id":"other","address":"helper:two","role":"helper"}),
+    ];
+    app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    assert!(app.modal_open() && app.has_unsent_draft());
+    keys(&mut app, "Down,Enter,Ctrl+n,u");
+    assert!(app.dm_picker.is_none());
+    let mut rows = app.inspection.clone();
+    rows.agents.reverse();
+    rows.agents[0]["address"] = serde_json::json!("helper:renamed");
+    app.refresh_inspection(rows.clone());
+    assert!(render(&app, 80, 24).1.contains("@helper:renamed"));
+    rows.agents.remove(0);
+    app.refresh_inspection(rows);
+    assert!(!app.modal_open());
+    app.inspection.builds = vec![serde_json::json!({"id":"b","changes":[]})];
+    app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+    assert!(app.modal_open());
+    keys(&mut app, "Esc,i,A,I");
+    assert!(!app.modal_open());
+}

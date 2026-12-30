@@ -427,6 +427,8 @@ pub enum AppAction {
 
 #[derive(Debug, Clone)]
 pub struct App {
+    pub inspection: super::inspect::Rows,
+    pub(super) overlay: Option<super::inspect::Overlay>,
     pub builds: Vec<Build>,
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
     pub queued_build_ids: HashSet<String>,
@@ -608,6 +610,8 @@ pub fn colorterm_supports_truecolor(colorterm: Option<&str>) -> bool {
 impl App {
     pub fn new(fixture_label: Option<String>) -> Self {
         Self {
+            inspection: Default::default(),
+            overlay: None,
             builds: Vec::new(),
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),
@@ -722,7 +726,7 @@ impl App {
         if self.test_modal_open {
             return true;
         }
-        self.dm_picker.is_some()
+        self.dm_picker.is_some() || self.overlay.is_some()
     }
 
     /// Whether a restart now could lose user input (ADR 021 §4): a non-empty draft or pending
@@ -755,6 +759,7 @@ impl App {
     }
 
     pub fn apply_snapshot(&mut self, snap: TuiDataSnapshot) {
+        self.refresh_inspection(snap.inspection);
         self.builds = snap.builds;
         self.build_turn_runs = snap.build_turn_runs;
         self.queued_build_ids = snap.queued_build_ids;
@@ -885,7 +890,7 @@ impl App {
     }
 
     /// The Channels-selected channel id, or `None` when an agent turn is selected.
-    fn selected_channel_id(&self) -> Option<&str> {
+    pub(super) fn selected_channel_id(&self) -> Option<&str> {
         match &self.selected_feed {
             FeedLoadTarget::Channel(cid) => Some(cid.as_str()),
             FeedLoadTarget::Agent(_) => None,
@@ -1808,6 +1813,9 @@ impl App {
         if self.dm_picker.is_some() {
             return self.handle_dm_picker_key(key);
         }
+        if let Some(action) = self.inspect_key(key) {
+            return action;
+        }
         if let Some(action) = self.update_hotkey(key) {
             return action;
         }
@@ -2512,6 +2520,9 @@ impl App {
 
     /// Handles mouse hover, click-to-focus/select, double-click build open, and scroll wheel.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, hits: &HitRegions) -> AppAction {
+        if self.overlay.is_some() {
+            return AppAction::None;
+        }
         let pos = Position::new(mouse.column, mouse.row);
 
         // The Update modal swallows every mouse event it does not handle.
@@ -3953,6 +3964,7 @@ mod tests {
 
     fn make_test_snapshot(builds: Vec<Build>, channels: Vec<TuiChannelSummary>) -> TuiDataSnapshot {
         TuiDataSnapshot {
+            inspection: Default::default(),
             builds,
             build_turn_runs: BTreeMap::new(),
             queued_build_ids: HashSet::new(),

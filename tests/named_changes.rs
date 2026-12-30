@@ -781,6 +781,10 @@ commands=['echo web-sentinel; exit 12']
         [w["id"].as_str()],
     )?;
     assert_eq!(list()["changes"][1]["evidence"]["integrity"], "invalid");
+    let inspected = db.inspect_build(&b, true)?;
+    assert_eq!(inspected["changes"][1]["verify_status"], "invalid");
+    assert_eq!(inspected["changes"][0]["verify_status"], "stale");
+    assert_eq!(inspected["delivery"]["landed"], 0);
     assert_eq!(list()["changes"][0]["evidence"]["integrity"], "valid");
     fixture_git(
         &api,

@@ -1,3 +1,4 @@
+pub mod inspection;
 mod landing;
 mod start;
 pub mod verification;
@@ -323,6 +324,8 @@ pub struct BuildStartOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildDetailResponse {
+    #[serde(skip)]
+    pub inspection: serde_json::Value,
     pub lead_home: String,
     pub build: Build,
     pub channel: Option<Channel>,
@@ -1637,6 +1640,7 @@ impl Service {
         }
         if target != "user" && !crate::board::is_external_agent_actor(&target) {
             let board = self.open_board()?;
+            let target = crate::board::instances::recipient(board.conn(), &target)?;
             if let Some(i) = board.instance(&target)? {
                 anyhow::ensure!(
                     !for_wait && !ack || i.lifecycle != "retired",
@@ -3195,7 +3199,13 @@ impl Service {
             Some(id) => board.get_channel(&id)?,
             None => None,
         };
-        let mut evidence = board.build_evidence(&build)?;
+        let inspection = board.inspect_build(&build, true)?;
+        let mut evidence: Vec<_> = inspection["changes"]
+            .as_array()
+            .context("missing changes")?
+            .iter()
+            .map(|v| v["evidence"].clone())
+            .collect();
         let latest_receipt = if evidence.len() == 1 && evidence[0]["integrity"] == "valid" {
             build
                 .verify_receipt_id
@@ -3220,10 +3230,11 @@ impl Service {
             jobs: self.job_runner_overrides(&board, Some(&build.id))?,
         };
         Ok(BuildDetailResponse {
-            lead_home: board
-                .instance(&format!("lead:{}", build.slug))?
-                .context("missing lead")?
-                .home,
+            lead_home: inspection["lead_home"]
+                .as_str()
+                .context("missing lead home")?
+                .into(),
+            inspection,
             build,
             channel,
             evidence,
@@ -3804,7 +3815,7 @@ impl Service {
         self.require_user("open a direct message")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
-        let peer = &crate::board::instances::canonical(board.conn(), peer)?;
+        let peer = &crate::board::instances::recipient(board.conn(), peer)?;
         let peer = peer.as_str();
         if let Some(agent) = board.chat_agent(peer)?
             && board.chat_is_archived(peer)?
@@ -3932,7 +3943,7 @@ impl Service {
         self.require_user("archive a chat")?;
         let peer = peer.trim().trim_start_matches('@');
         let mut board = self.open_board()?;
-        let peer = crate::board::instances::canonical(board.conn(), peer)?;
+        let peer = crate::board::instances::recipient(board.conn(), peer)?;
         board.archive_dm(&peer)
     }
 
@@ -4556,6 +4567,9 @@ impl Service {
     ) -> Result<Vec<TimerEntry>> {
         let target_filter = timer_list_target(&self.actor, target);
         let board = self.open_board()?;
+        let target_filter = target_filter
+            .map(|t| crate::board::instances::recipient(board.conn(), &t))
+            .transpose()?;
         board.list_timer_entries(status, target_filter.as_deref())
     }
 

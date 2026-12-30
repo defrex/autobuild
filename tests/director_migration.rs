@@ -211,6 +211,13 @@ fn shared_landing_and_revert_defer_during_live_turns() {
                 .as_deref(),
             Some(before)
         );
+        let mut app = autobuild::tui::app::App::new(None);
+        app.apply_snapshot(snap);
+        assert!(
+            app.dm_candidates()
+                .iter()
+                .any(|c| c.peer == before && c.existing && c.running)
+        );
         assert_eq!(b.instance("director").unwrap().unwrap().address, before);
         if before == "project-lead" {
             managed(root, &t.id, "project-lead", false);
@@ -234,6 +241,13 @@ fn shared_landing_and_revert_defer_during_live_turns() {
         assert_eq!(i.address, after);
         assert_eq!(i.id, "director");
         assert_eq!(s.dm_open(after).unwrap().id, dm.id);
+        assert_eq!(s.dm_open("director").unwrap().id, dm.id);
+        let agents = b.profile_instances().unwrap();
+        assert!(
+            agents
+                .iter()
+                .any(|a| a["instance_id"] == "director" && a["address"] == after)
+        );
         assert_eq!(b.runner_override_rev(after).unwrap(), rev);
         assert!(
             b.get_active_lease(&format!("{after}:fallback-hold"))

@@ -275,6 +275,11 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: WorktreeCmd,
     },
+    /// Inspect agent instances and their launch directories
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     /// Manage builds
     Build {
         #[command(subcommand)]
@@ -644,6 +649,17 @@ pub enum TicketCmd {
         /// Where to read and write the id map (default `<dir>/id-map.json`)
         #[arg(long = "map-file", value_name = "PATH")]
         map_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCmd {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        address: String,
     },
 }
 

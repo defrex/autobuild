@@ -174,6 +174,14 @@ fn archived_chats_are_read_only_hidden_and_drop_their_wakes() {
     user.msg_post("dm-claude-1", "hi", None, &[]).unwrap();
     assert!(err_text(svc(&root, "director").dm_archive("claude-1")).contains("requires `user`"));
     let out = user.dm_archive("@claude-1").unwrap();
+    let mut loader = autobuild::tui::data::TuiDataLoader::new(root.clone());
+    let snapshot = loader.load_full(None).unwrap();
+    let history = &snapshot.inspection.conversations["claude-1"];
+    assert!(
+        history.contains("read-only history")
+            && history.contains("archived")
+            && history.contains("hi")
+    );
     assert_eq!(out.wakes_dropped, 1);
     assert!(out.channel.archived_at.is_some());
     assert!(pending_wakes(&root, "claude-1").is_empty());

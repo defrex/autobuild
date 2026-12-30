@@ -841,3 +841,27 @@ ab --profile profile.toml status
 ```
 
 Both requests reach one instance in admin, even if coalesced. Check its local instructions and reply to each caller. Spawning a clone is refused. For fresh assignments with their own directories use [Delegate work in plain folders](#delegate-work-in-plain-folders) on a separate profile.
+
+## Inspect a delivery and its agents
+
+With the Shop Build open, run these from the directory containing the profile. Check the source, Project Lead and Lead before acting. The delivery summary identifies failed changes, even after another repository has landed.
+
+```sh-inspection
+ab --profile profile.toml build list --all --json
+ab --profile profile.toml build show shop --json
+ab --profile profile.toml ui --dump-frame 160x48 --keys I
+```
+
+For the plain-folder example, copy the anonymous helper's full address from the list into `ADDRESS`. Include retired instances when investigating earlier turns.
+
+```sh-agents
+ab --profile profile.toml agent list --all
+ab --profile profile.toml agent show ADDRESS --json
+```
+
+Try the same views without a profile or repository.
+
+```sh
+ab ui --fixture multi-dir --dump-frame 80x24 --keys I
+ab ui --fixture multi-dir --dump-frame 160x48 --keys A,Enter
+```

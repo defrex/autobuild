@@ -2,6 +2,8 @@
 
 # `ab` CLI Quick Reference
 
+Use `ab build list --all` for attempt history and `ab build show SLUG --json` for `build.delivery` and `build.changes`. Run `ab agent list --all` and `ab agent show ADDRESS` to inspect a current or retired instance. Use the exact address for DMs and timers. Both command groups support profiles. See the [examples](cookbook.md#inspect-a-delivery-and-its-agents).
+
 ## Checkout role migration
 
 Use `ab skills upgrade --migrate-roles --plan --json` to compare effective settings without writing. Optionally pass `--project-lead NAME` to both plan and apply. Drop `--plan` to apply. Personal recovery uses `ab skills upgrade --rollback-roles`. Shared rollback uses a reviewed Git revert. Ordinary skill plans and checks remain separate.

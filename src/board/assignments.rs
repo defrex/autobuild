@@ -176,7 +176,11 @@ impl Board {
         let id = instances::delivery(self.conn(), name)?;
         let i = self.instance(&id)?.context("unknown managed target")?;
         ensure!(
-            i.kind == "chat"
+            (i.kind == "chat" && !self.chat_is_archived(&i.id)?)
+                || (i.kind == "director"
+                    && p.roster
+                        .get(&i.role)
+                        .is_some_and(|r| r.kind == Kind::ProjectLead && r.has_bare_instance()))
                 || (i.kind == "lead"
                     && p.roster
                         .get("lead")
@@ -318,19 +322,121 @@ impl Board {
         Ok(())
     }
     pub fn profile_instances(&self) -> Result<Vec<serde_json::Value>> {
+        self.agents(true, None)
+    }
+
+    /// A missing pin is normal for legacy and checkout agents.
+    pub fn agents(&self, all: bool, only: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
         let mut query = self.conn().prepare(
-            "SELECT i.id AS address,role,i.home,lifecycle,assignment_id,hold,state,result,requested
-             FROM instances i JOIN instance_home_pins p ON i.id=p.instance_id
-             LEFT JOIN assignments a ON i.id=a.instance_id ORDER BY i.id",
-        )?;
-        let rows = query.query_map([], |r| {
-            let mut obj = serde_json::Map::new();
+            "WITH jobs AS (
+                SELECT id,instance_id,status,result_summary,change_id,
+                       row_number() OVER (PARTITION BY instance_id ORDER BY created_at DESC,rowid DESC) AS n
+                FROM specialist_jobs WHERE ?2 IS NULL OR instance_id=?2
+             )
+             SELECT i.id AS instance_id,i.address,i.role,i.kind,coalesce(p.home,i.home) AS home,
+             i.lifecycle,coalesce(i.assignment_id,j.id) AS assignment_id,p.hold,
+             coalesce(a.state,j.status) AS state,coalesce(a.result,j.result_summary) AS result,
+             p.requested,coalesce(i.build_id,a.build_id) AS build_id,j.change_id,c.name AS change,
+             CASE WHEN r.paused THEN coalesce(r.reason,'paused') END AS role_pause
+             FROM instances i LEFT JOIN instance_home_pins p ON i.id=p.instance_id
+             LEFT JOIN assignments a ON i.id=a.instance_id
+             LEFT JOIN jobs j ON j.instance_id=i.id AND j.n=1
+             LEFT JOIN changes c ON c.id=j.change_id
+             LEFT JOIN role_circuit_breakers r ON r.role=i.role
+             WHERE (?1 OR i.lifecycle!='retired') AND (?2 IS NULL OR i.id=?2) ORDER BY i.address")?;
+        let rows = query.query_map(params![all, only], |r| {
+            let mut obj = json!({});
             for (idx, k) in r.as_ref().column_names().into_iter().enumerate() {
-                obj.insert(k.to_string(), r.get::<_, Option<String>>(idx)?.into());
+                obj[k] = json!(r.get::<_, Option<String>>(idx)?);
             }
-            Ok(obj.into())
+            Ok(obj)
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut holds = std::collections::HashMap::<String, Vec<serde_json::Value>>::new();
+        let mut held = self.conn().prepare(
+            "SELECT instance_id,id,reconcile_hold FROM turn_runs
+             WHERE ended_at IS NULL AND reconcile_hold IS NOT NULL AND instance_id IS NOT NULL
+             ORDER BY started_at,id",
+        )?;
+        let mut turns = held.query([])?;
+        while let Some(r) = turns.next()? {
+            holds.entry(r.get(0)?).or_default().push(json!({
+                "id":r.get::<_,String>(1)?,"hold":r.get::<_,String>(2)?
+            }));
+        }
+        let mut agents = vec![];
+        for row in rows {
+            let mut row = row?;
+            let id = row["instance_id"]
+                .as_str()
+                .context("missing instance")?
+                .to_owned();
+            row["held_turns"] = serde_json::Value::Array(holds.remove(&id).unwrap_or_default());
+            if row["lifecycle"] == "active"
+                && row["hold"].is_null()
+                && let Some(pin) = Pin::read(self.conn(), &id)?
+                && let Err(err) = pin.check()
+            {
+                row["hold"] = json!(err.to_string());
+            }
+            agents.push(row);
+        }
+        Ok(agents)
+    }
+    pub fn agent_history(&self, row: &mut serde_json::Value, viewer: &str) -> Result<()> {
+        self.agent_histories(std::slice::from_mut(row), viewer)
+    }
+
+    /// Rank turns once for the whole picker, even when many historical instances
+    /// share the same role. A turn may have claimed wakes from several channels.
+    pub(crate) fn agent_histories(
+        &self,
+        rows: &mut [serde_json::Value],
+        viewer: &str,
+    ) -> Result<()> {
+        use serde_json::{Value, json};
+        let viewer = instances::canonical(self.conn(), viewer)?;
+        let mut histories = std::collections::HashMap::<String, Vec<Value>>::new();
+        let only = if let [a] = rows {
+            a["instance_id"].as_str()
+        } else {
+            None
+        };
+        let mut query=self.conn().prepare(
+            "WITH recent AS (
+                SELECT id,instance_id,started_at,ended_at,build_id,
+                  CASE WHEN ended_at IS NULL AND reconcile_hold IS NOT NULL THEN 'held'
+                       WHEN ended_at IS NULL THEN 'running'
+                       WHEN outcome='succeeded' OR (outcome IS NULL AND exit_code=0) THEN 'completed'
+                       ELSE coalesce(outcome,'failed') END AS status,
+                  row_number() OVER (PARTITION BY instance_id ORDER BY started_at DESC,rowid DESC) AS n
+                FROM turn_runs WHERE instance_id IS NOT NULL AND (?1 IS NULL OR instance_id=?1)
+             ), claimed AS (
+                SELECT w.claimed_by_turn_id AS turn_id, group_concat(DISTINCT c.id) AS channels
+                FROM wakes w JOIN channels c ON c.id=w.channel_id
+                WHERE w.claimed_by_turn_id IS NOT NULL AND
+                    (c.kind!='dm' OR ?2='user' OR c.peer_instance_id=?2)
+                GROUP BY w.claimed_by_turn_id
+             )
+             SELECT t.instance_id,t.id,t.started_at,t.ended_at,t.status,coalesce(w.channels,bc.channel_id)
+             FROM recent t LEFT JOIN claimed w ON w.turn_id=t.id
+             LEFT JOIN build_channels bc ON bc.build_id=t.build_id
+             WHERE t.n<=20 ORDER BY t.instance_id,t.n")?;
+        let mut result = query.query(params![only, viewer])?;
+        while let Some(r) = result.next()? {
+            histories.entry(r.get(0)?).or_default().push(json!({
+                "id":r.get::<_,String>(1)?,
+                "started_at":r.get::<_,String>(2)?,
+                "ended_at":r.get::<_,Option<String>>(3)?,
+                "status":r.get::<_,String>(4)?,
+                "channel":r.get::<_,Option<String>>(5)?
+            }));
+        }
+        for row in rows {
+            let id = row["instance_id"].as_str().context("missing instance")?;
+            row["recent_turns"] = Value::Array(histories.remove(id).unwrap_or_default());
+        }
+        Ok(())
     }
     pub fn assign(
         &mut self,
@@ -395,7 +501,7 @@ impl Board {
     ) -> Result<()> {
         let tx = self.write_tx()?;
         let creator = creator(&tx, p, actor)?;
-        let id = instances::canonical(&tx, name)?;
+        let id = instances::recipient(&tx, name)?;
         let owned = tx.prepare(
             "SELECT 1 FROM assignments WHERE instance_id=?1 AND (?2 IS NULL OR requester_instance_id=?2)"
         )?.exists(params![id,creator])?;
@@ -550,6 +656,56 @@ impl Board {
             }
         }
         Ok(out)
+    }
+}
+
+impl Board {
+    pub fn profile_post(
+        &mut self,
+        p: &ResolvedProfile,
+        channel: &str,
+        thread: Option<i64>,
+        actor: &str,
+        body: &str,
+        attachments: &[super::Attachment],
+    ) -> Result<super::Message> {
+        if let Some(ch) = self.get_channel(channel)?
+            && ch.kind == "dm"
+        {
+            self.profile_target(p, ch.peer.as_deref().context("missing peer")?)?;
+        }
+        if self.get_channel(channel)?.is_some_and(|ch| {
+            ch.archived_at.is_some()
+                || (ch.kind == "custom" && !p.channels.get(&ch.id).is_some_and(|c| c.enabled))
+        }) {
+            anyhow::bail!("channel unavailable for posting")
+        }
+        let roles = p
+            .roster
+            .iter()
+            .filter(|(_, r)| r.kind == crate::config::roster::Kind::Reactive)
+            .map(|(n, _)| n.to_string())
+            .collect::<Vec<_>>();
+        let turn = std::env::var("AB_TURN_ID").ok();
+        let responder = p
+            .channels
+            .get(channel)
+            .and_then(|c| c.responder.as_deref())
+            .map(|r| self.profile_target(p, r))
+            .transpose()?;
+        self.post_message_with_options(
+            channel,
+            thread,
+            actor,
+            body,
+            attachments,
+            crate::board::PostOptions {
+                author_turn: turn.as_deref(),
+                enabled_custom_reactive_roles: &roles,
+                custom_responder: responder.as_deref(),
+                ..Default::default()
+            },
+        )
     }
 }
 

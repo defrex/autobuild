@@ -13,6 +13,8 @@ pub mod clipboard_copy;
 pub mod composer;
 pub mod data;
 pub mod dm;
+mod inspect;
+type Profile = Arc<crate::context::RuntimeContext>;
 pub mod markdown;
 pub mod palette;
 pub(crate) mod probe;
@@ -76,6 +78,7 @@ fn event_poll_timeout(animating: bool) -> Duration {
 const EXIT_DRAIN_WINDOW: Duration = Duration::from_millis(200);
 
 pub struct TuiOptions {
+    pub profile: Option<Profile>,
     pub launch: crate::restart::LaunchContext,
     pub repo_root: PathBuf,
     pub fixture_label: Option<String>,
@@ -106,6 +109,7 @@ impl TuiOptions {
         launch: crate::restart::LaunchContext,
     ) -> Self {
         Self {
+            profile: None,
             launch,
             repo_root,
             fixture_label,
@@ -207,13 +211,26 @@ struct LoopFlags {
 
 /// Runs `ab dm open` / `dm new` / `dm archive` semantics on a one-shot thread and sends the
 /// result to `tx`.
-fn spawn_dm_op(repo_root: PathBuf, op: dm::DmOp, tx: mpsc::Sender<dm::DmOpDone>) {
+fn spawn_dm_op(
+    profile: Option<Profile>,
+    repo_root: PathBuf,
+    op: dm::DmOp,
+    tx: mpsc::Sender<dm::DmOpDone>,
+) {
     std::thread::spawn(move || {
-        let result = match &op {
-            dm::DmOp::Open(peer) => data::open_dm(&repo_root, peer).map(|id| (peer.clone(), id)),
-            dm::DmOp::New { runner, model } => data::new_chat(&repo_root, runner, model.as_deref()),
-            dm::DmOp::Archive { peer, .. } => {
-                data::archive_dm(&repo_root, peer).map(|id| (peer.clone(), id))
+        let result = if let Some(ctx) = profile {
+            data::profile_dm(&ctx, &op)
+        } else {
+            match &op {
+                dm::DmOp::Open(peer) => {
+                    data::open_dm(&repo_root, peer).map(|id| (peer.clone(), id))
+                }
+                dm::DmOp::New { runner, model } => {
+                    data::new_chat(&repo_root, runner, model.as_deref())
+                }
+                dm::DmOp::Archive { peer, .. } => {
+                    data::archive_dm(&repo_root, peer).map(|id| (peer.clone(), id))
+                }
             }
         };
         let _ = tx.send(dm::DmOpDone { op, result });
@@ -303,6 +320,14 @@ fn dispatch_event(
                     app.note_ingest_submit(Err(msg), false, channel_id);
                 }
             }
+        }
+        AppAction::RunUpgrade { .. } | AppAction::RequestRestartNow { .. }
+            if app.inspection.profile =>
+        {
+            app.show_toast(
+                app::ToastKind::Warn("Upgrade filing requires a checkout".into()),
+                app.instant_now(),
+            );
         }
         AppAction::RunUpgrade {
             job_id,
@@ -512,6 +537,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         .map(crate::updates::UpdateChecker::reader);
     let fixture_release = fixture_update(opts.fixture_label.as_deref());
     let mut loader = TuiDataLoader::new(opts.repo_root.clone());
+    loader.profile = opts.profile.clone();
     // Only the live loop offers just the chat harnesses on `PATH`, read once here (ADR 027 §2).
     loader.set_harness_probe(data::HarnessProbe::Path(std::env::var_os("PATH")));
     let fixture = opts.fixture_label.is_some();
@@ -545,7 +571,7 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
     let mut jobs = UpdateWorker::new(
         opts.repo_root.clone(),
         opts.launch,
-        fixture,
+        fixture || opts.profile.is_some(),
         opts.unsent_draft,
     );
     jobs.publish_input(&app);
@@ -640,7 +666,12 @@ pub fn run_live(opts: TuiOptions) -> Result<TuiExit> {
         copy.service(&mut app, &mut guard, now);
 
         if let Some(op) = flags.dm_op.take() {
-            spawn_dm_op(opts.repo_root.clone(), op, dm_tx.clone());
+            spawn_dm_op(
+                opts.profile.clone(),
+                opts.repo_root.clone(),
+                op,
+                dm_tx.clone(),
+            );
         }
         // Drained right before the poll, so a just-opened DM is selected and loaded in the same
         // iteration and the previous channel's messages never render under its title.
@@ -775,6 +806,20 @@ pub fn render_script_to_string_at(
     now: Option<DateTime<Utc>>,
 ) -> Result<String> {
     let buffer = render_frame_to_buffer_at(repo_root, width, height, events, fixture_label, now)?;
+    buffer_text(buffer, width, height)
+}
+pub fn render_profile(
+    ctx: crate::context::RuntimeContext,
+    width: u16,
+    height: u16,
+    events: &[ScriptEvent],
+) -> Result<String> {
+    let mut loader = TuiDataLoader::new(ctx.identity.state.clone());
+    loader.profile = Some(Arc::new(ctx));
+    let (_, buffer) = render_loader(loader, width, height, events, None, None)?;
+    buffer_text(buffer, width, height)
+}
+fn buffer_text(buffer: ratatui::buffer::Buffer, width: u16, height: u16) -> Result<String> {
     let mut lines = Vec::with_capacity(height as usize);
     for y in 0..height {
         let mut row = String::with_capacity(width as usize);
@@ -910,7 +955,24 @@ pub(crate) fn render_headless(
     fixture_label: Option<&str>,
     now: Option<DateTime<Utc>>,
 ) -> Result<(App, ratatui::buffer::Buffer)> {
-    let mut loader = TuiDataLoader::new(repo_root.to_path_buf());
+    render_loader(
+        TuiDataLoader::new(repo_root.to_path_buf()),
+        width,
+        height,
+        events,
+        fixture_label,
+        now,
+    )
+}
+fn render_loader(
+    mut loader: TuiDataLoader,
+    width: u16,
+    height: u16,
+    events: &[ScriptEvent],
+    fixture_label: Option<&str>,
+    now: Option<DateTime<Utc>>,
+) -> Result<(App, ratatui::buffer::Buffer)> {
+    loader.read_only = true;
     let mut app = App::new(fixture_label.map(str::to_string));
     app.available_update = fixture_update(fixture_label);
     // Set before the initial load and key replay: some keys (zoom/scroll) read the clock.

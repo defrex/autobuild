@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::board::restart::LiveRestartRows;
 use crate::board::{
@@ -66,6 +66,7 @@ pub enum ChannelReplyState {
 
 #[derive(Debug, Clone)]
 pub struct TuiDataSnapshot {
+    pub inspection: super::inspect::Rows,
     pub builds: Vec<Build>,
     /// Chronologically ascending `turn_runs` keyed by `build.id`, driving the Gantt chart.
     pub build_turn_runs: BTreeMap<String, Vec<TurnRun>>,
@@ -154,6 +155,8 @@ pub enum TuiPollUpdate {
 ///
 /// Read operations never advance `user` read cursors or acknowledge wakes.
 pub struct TuiDataLoader {
+    pub(super) profile: Option<super::Profile>,
+    pub(super) read_only: bool,
     repo_root: PathBuf,
     db_path: PathBuf,
     channel_config: std::collections::BTreeMap<String, crate::config::ChannelConfig>,
@@ -189,6 +192,8 @@ impl TuiDataLoader {
     pub fn new(repo_root: PathBuf) -> Self {
         let db_path = board_db_path(&repo_root);
         Self {
+            profile: None,
+            read_only: false,
             repo_root,
             db_path,
             channel_config: Default::default(),
@@ -298,6 +303,14 @@ impl TuiDataLoader {
         if trimmed.is_empty() && pending.is_empty() {
             bail!("message cannot be empty");
         }
+        if let Some(ctx) = &self.profile {
+            let _gate = ctx.writer()?;
+            let mut board = ctx.open_existing()?;
+            let (atts, written) = attachments::persist_in(&ctx.identity.state, pending, true)?;
+            return board
+                .profile_post(ctx.current(), channel_id, None, "user", trimmed, &atts)
+                .inspect_err(|_| attachments::remove_written(&written));
+        }
         let svc = Service::for_repo(self.repo_root.clone(), "user".to_string(), None)?;
         let (atts, written) = attachments::persist_attachments(&self.repo_root, pending)?;
         match svc.msg_post(channel_id, trimmed, None, &atts) {
@@ -334,17 +347,48 @@ impl TuiDataLoader {
     }
 
     pub fn load_full(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiDataSnapshot> {
-        let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
-        let config = crate::board::director_migration::load(&self.repo_root)?;
-        let mut board =
-            Board::open_for_root(&self.db_path, config.explicit_seed(), &self.repo_root)?;
-        board.sync_instances(&config, &self.repo_root)?;
-        board.ensure_custom_channels(&config.channels)?;
+        let (board, config) = if let Some(ctx) = &self.profile {
+            self.db_path = ctx.identity.db();
+            (
+                ctx.open_existing()?,
+                Service::for_profile_spawn(ctx, "user".into()).config,
+            )
+        } else {
+            let config = crate::board::director_migration::load(&self.repo_root)?;
+            if !self.read_only {
+                let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
+                let mut board =
+                    Board::open_for_root(&self.db_path, config.explicit_seed(), &self.repo_root)?;
+                board.sync_instances(&config, &self.repo_root)?;
+                board.ensure_custom_channels(&config.channels)?;
+            }
+            anyhow::ensure!(self.db_path.exists(), "missing Board");
+            (Board::open(&self.db_path)?, config)
+        };
+        let inspection = super::inspect::Rows::load(&board, self.profile.is_some())?;
         self.channel_config = active_channel_config(&config);
-        self.dm_reactive_roles = dm_reactive_roles(&config);
-        self.dm_harnesses = dm_harnesses(&config, &self.harness_probe);
-        drop(board);
-        let board = Board::open(&self.db_path)?;
+        if let Some(ctx) = &self.profile {
+            self.dm_reactive_roles = inspection
+                .agents
+                .iter()
+                .filter(|a| {
+                    matches!(a["kind"].as_str(), Some("director" | "reactive"))
+                        && board
+                            .profile_target(ctx.current(), a["address"].as_str().unwrap())
+                            .is_ok()
+                })
+                .map(|a| {
+                    (
+                        a["address"].as_str().unwrap().into(),
+                        a["home"].as_str().unwrap().into(),
+                    )
+                })
+                .collect();
+            self.dm_harnesses.clear();
+        } else {
+            self.dm_reactive_roles = dm_reactive_roles(&config);
+            self.dm_harnesses = dm_harnesses(&config, &self.harness_probe);
+        }
         let snapshot_token = board.change_snapshot("user")?;
 
         let all_builds = board.list_builds(true)?;
@@ -543,7 +587,16 @@ impl TuiDataLoader {
                             resolved_build.as_ref().map(|b| b.slug.as_str()),
                             &self.channel_config,
                         ) {
-                            let actor = config.stored_role(&r.actor);
+                            let actor_id = resolved_build
+                                .as_ref()
+                                .and_then(|b| inspection.build(&b.id))
+                                .and_then(|v| v["lead_instance_id"].as_str())
+                                .map(str::to_owned)
+                                .unwrap_or(crate::board::instances::canonical(
+                                    board.conn(),
+                                    &r.actor,
+                                )?);
+                            let actor = actor_id.as_str();
                             let owned_wakes;
                             let wakes = if actor == "director" {
                                 &director_wakes
@@ -569,7 +622,7 @@ impl TuiDataLoader {
                             let mut receipt = None;
                             let mut labels = Vec::new();
                             for c in &changes {
-                                let e = board.change_evidence(c);
+                                let e = board.inspect_evidence(c, false);
                                 let status = match e["integrity"].as_str() {
                                     Some("valid") if e["clean"] == false => "dirty",
                                     Some("valid") if e["passed"] == true => "passed",
@@ -634,6 +687,7 @@ impl TuiDataLoader {
         self.last_mechanical_prs.clone_from(&mechanical_prs);
 
         Ok(TuiDataSnapshot {
+            inspection,
             builds,
             build_turn_runs,
             queued_build_ids,
@@ -675,14 +729,19 @@ impl TuiDataLoader {
     }
 
     pub fn poll_updates(&mut self, feed_target: Option<&FeedLoadTarget>) -> Result<TuiPollUpdate> {
-        let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
-        let board = Board::open(&self.db_path)?;
+        let (board, config_changed) = if let Some(ctx) = &self.profile {
+            (ctx.open_existing()?, false)
+        } else {
+            let _gate = crate::context::RuntimeContext::legacy(&self.repo_root)?.writer()?;
+            let config = crate::board::director_migration::load(&self.repo_root)?;
+            (
+                Board::open(&self.db_path)?,
+                active_channel_config(&config) != self.channel_config
+                    || dm_reactive_roles(&config) != self.dm_reactive_roles
+                    || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses,
+            )
+        };
         let curr_snapshot = board.change_snapshot("user")?;
-
-        let config = crate::board::director_migration::load(&self.repo_root)?;
-        let config_changed = active_channel_config(&config) != self.channel_config
-            || dm_reactive_roles(&config) != self.dm_reactive_roles
-            || dm_harnesses(&config, &self.harness_probe) != self.dm_harnesses;
         let target_changed = self.last_feed_target.as_ref() != feed_target || config_changed;
         let board_changed = self.last_snapshot.as_ref() != Some(&curr_snapshot);
         // Checked before the transcript tail, so a streaming `@agent` never masks a supervisor
@@ -737,7 +796,9 @@ impl TuiDataLoader {
         let Some(rel_path) = turn.transcript_path.as_deref() else {
             return false;
         };
-        let Ok(full_path) = resolve_artifact_path(&self.repo_root, rel_path) else {
+        let Ok(full_path) =
+            crate::board::resolve_state_artifact(self.db_path.parent().unwrap(), rel_path)
+        else {
             return false;
         };
         let Ok(meta) = fs::metadata(&full_path) else {
@@ -800,65 +861,6 @@ fn channel_sort_key(ch: &Channel) -> (u8, usize, &str) {
     }
 }
 
-/// Validates and resolves an artifact-relative path strictly inside `<repo_root>/.autobuild/artifacts/`.
-fn resolve_artifact_path(repo_root: &Path, rel_path: &str) -> Result<PathBuf> {
-    if rel_path.is_empty()
-        || rel_path.contains('\0')
-        || rel_path.contains('\\')
-        || rel_path.starts_with('/')
-    {
-        bail!("artifact path must be a safe relative path");
-    }
-
-    let mut normal_parts = Vec::new();
-    for comp in Path::new(rel_path).components() {
-        match comp {
-            Component::Normal(seg) => normal_parts.push(seg),
-            _ => bail!("artifact path contains forbidden components"),
-        }
-    }
-    if normal_parts.is_empty() {
-        bail!("artifact path must not be empty");
-    }
-
-    let canon_repo = fs::canonicalize(repo_root).context("failed to canonicalize repo_root")?;
-    let artifacts_root = canon_repo.join(".autobuild").join("artifacts");
-    let canon_artifacts = match fs::canonicalize(&artifacts_root) {
-        Ok(c) => {
-            if !c.starts_with(&canon_repo) {
-                bail!(".autobuild/artifacts escapes repository root");
-            }
-            c
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut target = artifacts_root;
-            for part in normal_parts {
-                target.push(part);
-            }
-            return Ok(target);
-        }
-        Err(err) => return Err(err).context("failed to resolve .autobuild/artifacts"),
-    };
-
-    let mut cur = canon_artifacts.clone();
-    for part in normal_parts {
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => {
-                let canon_cur =
-                    fs::canonicalize(&cur).context("cannot verify artifact path containment")?;
-                if !canon_cur.starts_with(&canon_artifacts) {
-                    bail!("artifact path escapes .autobuild/artifacts");
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => break,
-            Err(err) => return Err(err).context("failed to stat artifact path"),
-        }
-    }
-
-    Ok(cur)
-}
-
 /// The actor whose reply a channel's inline indicator tracks, mirroring post wake routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplyResponder {
@@ -869,6 +871,27 @@ pub(crate) struct ReplyResponder {
 }
 
 /// `Service::dm_open` as `user` for the repository at `repo_root`; returns the DM channel id.
+pub(super) fn profile_dm(
+    ctx: &crate::context::RuntimeContext,
+    op: &super::dm::DmOp,
+) -> Result<(String, String)> {
+    let _guard = ctx.writer()?;
+    let mut board = ctx.open_existing()?;
+    match op {
+        super::dm::DmOp::Open(peer) => {
+            let id = board.profile_target(ctx.current(), peer)?;
+            let ch = board.ensure_dm_channel(&id)?;
+            board.unarchive_dm(&id)?;
+            Ok((peer.clone(), ch))
+        }
+        super::dm::DmOp::Archive { peer, .. } => {
+            let id = crate::board::instances::recipient(board.conn(), peer)?;
+            Ok((peer.clone(), board.archive_dm(&id)?.channel.id))
+        }
+        super::dm::DmOp::New { .. } => bail!("Use dm new --dir PATH on a profile Board"),
+    }
+}
+
 pub(crate) fn open_dm(repo_root: &Path, peer: &str) -> Result<String> {
     let svc = Service::for_repo(repo_root.to_path_buf(), "user".to_string(), None)?;
     Ok(svc.dm_open(peer)?.id)
@@ -1454,6 +1477,30 @@ mod tests {
         fs::create_dir_all(art.join("verify")).unwrap();
         let board = Board::open_and_init(&board_db_path(dir.path())).unwrap();
         (dir, board)
+    }
+
+    #[test]
+    fn poll_refreshes_inspection_for_holds_and_pauses() -> anyhow::Result<()> {
+        let (dir, mut board) = setup_board();
+        let mut loader = TuiDataLoader::new(dir.path().into());
+        let turn = board.start_turn_run(None, "director", None, "sh:true", None, None)?;
+        loader.load_full(None)?;
+        board.conn().execute(
+            "UPDATE turn_runs SET reconcile_hold='orphaned' WHERE id=?",
+            [&turn.id],
+        )?;
+        let TuiPollUpdate::Full(snapshot) = loader.poll_updates(None)? else {
+            panic!("missing hold")
+        };
+        let director = &snapshot.inspection.agents[0];
+        assert_eq!(director["held_turns"][0]["id"], turn.id);
+        assert_eq!(director["recent_turns"][0]["status"], "held");
+        board.conn().execute("INSERT INTO role_circuit_breakers(role,paused,reason,updated_at) VALUES('director',1,'test pause','now')",[])?;
+        let TuiPollUpdate::Full(snapshot) = loader.poll_updates(None)? else {
+            panic!("missing pause")
+        };
+        assert_eq!(snapshot.inspection.agents[0]["role_pause"], "test pause");
+        Ok(())
     }
 
     /// Raw-only transcript changes (a partial line growing, raw rollover past the cap, a

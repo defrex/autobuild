@@ -23,6 +23,14 @@ fn recipe(tag: &str) -> &str {
         .unwrap()
         .0
 }
+fn inspection_recipe(root: &Path, section: &str, line: usize, address: &str) -> String {
+    let cmd = recipe(section)
+        .lines()
+        .nth(line)
+        .unwrap()
+        .replace("ADDRESS", address);
+    ok(ab(root).args(cmd.split_whitespace().skip(1)))
+}
 fn setup() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -876,6 +884,37 @@ fn zero_checkout_cookbook() {
             "SELECT count(*) FROM assignments WHERE result='succeeded'",
         ) == 2
     });
+    let anonymous = generated.split_whitespace().next().unwrap();
+    let detail: Value =
+        serde_json::from_str(&inspection_recipe(r, "```sh-agents\n", 1, anonymous)).unwrap();
+    assert_eq!(detail["address"], anonymous);
+    assert!(
+        detail["recent_turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["status"] == "completed")
+    );
+    let list = inspection_recipe(r, "```sh-agents\n", 0, "");
+    assert!(list.contains(anonymous) && list.contains("helper:audit") && list.contains("sysadmin"));
+    for args in [
+        vec!["agent", "show", "helper"],
+        vec!["dm", "open", "helper"],
+        vec!["dm", "archive", "helper"],
+        vec!["timer", "list", "--target", "helper"],
+        vec!["terminate", "helper"],
+    ] {
+        let out = profile(r).args(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(anonymous) && err.contains("helper:audit"),
+            "{args:?} {err}"
+        );
+    }
+    assert_eq!(count(r, "SELECT count(*) FROM channels WHERE kind='dm'"), 0);
+    assert!(
+        ok(profile(r).args(["ui", "--dump-frame", "80x24", "--keys", "A"])).contains(anonymous)
+    );
     assert!(next().contains("dm-helper-audit"));
     next();
     next();
@@ -952,6 +991,7 @@ fn profile_contacts_and_home_drift() {
     ok(profile(r).args(["msg", "post", "general", "@sysadmin inspect"]));
     ok(profile(r).args(["msg", "post", "intake", "@sysadmin inspect"]));
     assert!(ok(profile(r).arg("status")).contains("replaced"));
+    assert!(ok(profile(r).args(["agent", "show", "sysadmin"])).contains("replaced"));
     up.stop();
     up = Up::start(&mut plain_cmd(r), r);
     ok(&mut spawn_helper(r, "report"));
@@ -1106,6 +1146,13 @@ fn symlinked_assignments_and_chats_never_follow_replacement() {
         "general",
     ]));
     ok(plain_cmd(r).args(["dm", "new", "claude", "--dir", "link"]));
+    let chat: Value =
+        serde_json::from_str(&ok(profile(r).args(["agent", "show", "claude-1", "--json"])))
+            .unwrap();
+    assert_eq!(chat["home"], r.join("notes").to_str().unwrap());
+    assert_eq!(chat["requested"], link.to_str().unwrap());
+    assert!(chat["build_id"].is_null());
+    assert!(!r.join("notes/.git").exists());
     fs::remove_file(&link).unwrap();
     symlink("missing", &link).unwrap();
     fail(plain_cmd(r).args(["dm", "new", "claude", "--dir", "link"]));
@@ -1282,6 +1329,15 @@ fn interrupted_assignment_resumes_once_in_its_original_home() {
         ),
         1
     );
+    let helper: Value = serde_json::from_str(&ok(profile(r).args([
+        "agent",
+        "show",
+        "helper:restart",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(helper["recent_turns"].as_array().unwrap().len(), 2);
+    assert_eq!(helper["result"], "succeeded");
     assert_eq!(
         count(
             r,
@@ -1519,6 +1575,36 @@ fn cookbook_two_sources_one_watch_per_namespace() {
         );
     }
     assert_eq!(b.list_tickets(None).unwrap().len(), 2);
+    up.stop();
+    let mut b = ctx.open_existing().unwrap();
+    for t in b.list_tickets(None).unwrap() {
+        let name = if t.title == "docs" { "docs" } else { "shop" };
+        b.create_build_with_changes(
+            autobuild::board::BuildCoordination {
+                slug: name,
+                ticket_id: Some(&t.id),
+                lead_home: root,
+                turns_budget: 10,
+                owner: Some(&format!("{name}-lead")),
+                inherited: None,
+            },
+            &[],
+        )
+        .unwrap();
+    }
+    let list: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "list", "--json"]))).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["canonical_id"], list[1]["canonical_id"]);
+    for k in [
+        "source_id",
+        "channel_id",
+        "ticket_ref",
+        "project_lead_address",
+        "lead_address",
+    ] {
+        assert_ne!(list[0][k], list[1][k], "{k}");
+    }
 }
 
 #[test]
@@ -2178,6 +2264,15 @@ fn concurrent_shop_coders_share_a_budget_and_report_independently() {
             "spawn", "coder", "--build", &b, "--change", name, "--prompt", prompt, "--json",
         ];
         let j: Value = serde_json::from_str(&ok(profile(root).args(args))).unwrap();
+        let a: Value = serde_json::from_str(&ok(profile(root).args([
+            "agent",
+            "show",
+            j["instance_id"].as_str().unwrap(),
+            "--json",
+        ])))
+        .unwrap();
+        assert_eq!(a["change_id"], change.id);
+        assert_eq!(a["home"], change.worktree_path);
         assert_eq!(j["change_id"], change.id);
         assert_eq!(j["build_id"], build.id);
         assert_eq!(
@@ -2626,6 +2721,33 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         assert_eq!(slug, "shop");
         let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
         let build = db.get_build_by_slug(&slug)?.unwrap();
+        let inspect = |state: &str| {
+            let list: Value =
+                serde_json::from_str(&inspection_recipe(root, "```sh-inspection\n", 0, ""))
+                    .unwrap();
+            assert_eq!(list.as_array().unwrap().len(), 1);
+            let show: Value =
+                serde_json::from_str(&inspection_recipe(root, "```sh-inspection\n", 1, ""))
+                    .unwrap();
+            let b = &show["build"];
+            assert_eq!(b["delivery"]["state"], state, "{b}");
+            assert_eq!(b["delivery"], list[0]["delivery"]);
+            assert_eq!(b["project_lead_address"], "owner");
+            assert_eq!(b["lead_address"], "lead:shop");
+            assert_eq!(b["channel_id"], show["channel"]["id"]);
+            assert_eq!(b["canonical_id"], "#25");
+            assert!(b["source_id"].is_string());
+            assert!(ok(profile(root).args(["build", "show", "shop"])).contains(state));
+            let status: Value =
+                serde_json::from_str(&ok(profile(root).args(["status", "--all"]))).unwrap();
+            assert_eq!(status["activity"]["builds"][0], list[0]);
+            let frame = inspection_recipe(root, "```sh-inspection\n", 2, "");
+            assert!(frame.contains(state), "{frame}");
+            b.clone()
+        };
+        assert_eq!(inspect("planning")["changes"], serde_json::json!([]));
+        ok(profile(root).args(["dm", "open", "owner"]));
+        ok(profile(root).args(["dm", "archive", "owner"]));
         let create = |name: &str| {
             ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
                 "--repo", name, "worktree", "create", name, "--build", "shop",
@@ -2658,7 +2780,13 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             assert_eq!(change.verify_receipt_id.as_deref(), receipt["id"].as_str());
         };
         let approve = |name: &str| {
-            ok(profile(root).args(["merge", "approve", "shop", "--change", name, "--local"]));
+            let response: Value = serde_json::from_str(&ok(profile(root).args([
+                "merge", "approve", "shop", "--change", name, "--local", "--json",
+            ])))
+            .unwrap();
+            assert_eq!(response["repo"], name);
+            assert_eq!(response["change"], name);
+            assert_eq!(response["target_branch"], "main");
         };
         verify("api");
         if both {
@@ -2679,6 +2807,32 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         fail(profile(root).args(["verify", "--build", "shop", "--change", "web"]));
         fail(&mut shop_command(root, "complete"));
         Up::start(&mut plain_cmd(root), root).stop();
+        let partial = inspect("partial");
+        assert_eq!(
+            partial["delivery"]["summary"],
+            "api landed, web verification failed"
+        );
+        assert_eq!(partial["changes"][0]["repo"], "api");
+        assert!(partial["changes"][0]["merged_sha"].is_string());
+        for args in [
+            vec!["merge", "approve", "shop"],
+            vec![
+                "--repo", "api", "merge", "approve", "shop", "--change", "web",
+            ],
+        ] {
+            fail(profile(root).args(args));
+        }
+        let refusal = profile(root)
+            .args([
+                "merge", "approve", "shop", "--change", "web", "--local", "--json",
+            ])
+            .output()?;
+        assert!(!refusal.status.success());
+        let err = String::from_utf8(refusal.stderr)?;
+        assert!(
+            err.contains("change web · repo web") && err.contains("target main"),
+            "{err}"
+        );
         approve("api");
         assert_eq!(original, autobuild::git::head_sha(&root.join("api"))?);
         assert_eq!(count(root, "SELECT count(*) FROM build_finalizations"), 1);
@@ -2692,6 +2846,7 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             ""
         );
         approve("web");
+        inspect("awaiting_completion");
         assert_eq!(
             count(
                 root,
@@ -2727,6 +2882,7 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         assert!(!web.exists());
         assert_eq!(mobile, autobuild::git::head_sha(&root.join("mobile"))?);
         assert!(db.get_change(&build.id, "mobile")?.is_none());
+        inspect("completed");
         for _ in 0..2 {
             let result: Value = serde_json::from_str(&ok(&mut shop_command(root, "complete")))?;
             assert_eq!(result["effects_pending"], false);
@@ -2794,6 +2950,10 @@ fn shop_abort_quiesces_web_after_api_lands() -> anyhow::Result<()> {
     });
     up.stop();
     Up::start(&mut plain_cmd(root), root).stop();
+    let history: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "list", "--all", "--json"])))?;
+    assert_eq!(history[0]["delivery"]["state"], "aborted");
+    assert_eq!(history[0]["delivery"]["landed"], 1);
     assert_eq!(
         count(
             root,
@@ -3189,6 +3349,43 @@ esac
     assert_eq!(
         count(root, "SELECT count(*) FROM tickets WHERE status='done'"),
         1
+    );
+    Ok(())
+}
+
+#[test]
+fn retry_shows_one_current_ticket_and_preserves_attempt_history() -> anyhow::Result<()> {
+    let (tmp, slug) = shop_fixture(0, true);
+    let root = tmp.path();
+    ok(&mut shop_command(root, "abort"));
+    let start: Value = serde_json::from_str(&ok(profile(root).args([
+        "--source",
+        "shop",
+        "build",
+        "start",
+        "25",
+        "--slug",
+        "replacement",
+        "--json",
+    ])))?;
+    let current: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "list", "--json"])))?;
+    let history: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "list", "--all", "--json"])))?;
+    assert_eq!(current.as_array().unwrap().len(), 1);
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(current[0]["slug"], "replacement");
+    for row in history.as_array().unwrap() {
+        assert_eq!(row["channel_id"], start["channel_id"]);
+        assert_eq!(row["ticket_ref"], current[0]["ticket_ref"]);
+    }
+    let prior: Value =
+        serde_json::from_str(&ok(profile(root).args(["build", "show", &slug, "--json"])))?;
+    assert_eq!(prior["build"]["delivery"]["state"], "aborted");
+    let frame = ok(profile(root).args(["ui", "--dump-frame", "160x48", "--keys", "I,Right"]));
+    assert!(
+        frame.contains("replacement") && frame.contains("planning"),
+        "{frame}"
     );
     Ok(())
 }

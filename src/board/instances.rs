@@ -61,11 +61,30 @@ pub fn lease_key(db: &Connection, resource: &str) -> Result<String> {
         None => Ok(resource.into()),
     }
 }
+/// Only explicit names are routable. Offer choices without creating a bare instance.
+pub fn recipient(db: &Connection, name: &str) -> Result<String> {
+    let name = name.trim_start_matches('@');
+    if let Some(i) = lookup(db, name)? {
+        return Ok(i.id);
+    }
+    let mut query = db.prepare(
+        "SELECT address FROM instances WHERE role=? AND lifecycle='active' ORDER BY address",
+    )?;
+    let choices = query
+        .query_map([name], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        choices.is_empty(),
+        "unknown instance or ambiguous role `{name}`; select an address: {}",
+        choices.join(", ")
+    );
+    Ok(name.into())
+}
 pub fn delivery(db: &Connection, name: &str) -> Result<String> {
     if super::is_external_agent_actor(name) || name == "user" {
         return Ok(name.into());
     }
-    let Some(i) = lookup(db, name)? else {
+    let Some(i) = lookup(db, &recipient(db, name)?)? else {
         bail!("unknown instance `{name}`")
     };
     ensure!(

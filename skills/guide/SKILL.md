@@ -15,6 +15,8 @@ description: Reference guide for Autobuild 2.0 as installed in this repository. 
 
 For an optional 2.0 roster conversion, follow [Migrate an existing Director](references/cookbook.md#migrate-an-existing-director). Ask for explicit selection before changing role configuration.
 
+Use the [inspection examples](references/cookbook.md#inspect-a-delivery-and-its-agents) to locate a ticket channel, inspect partial landings and check an agent’s directory and holds. In Mission Control use `I` for delivery or `A` for agents.
+
 Reference material for an agent helping someone configure, operate, customize, or migrate Autobuild 2.0 in this repository.
 This skill describes the system.
 It drives no build stage and changes no files on its own.

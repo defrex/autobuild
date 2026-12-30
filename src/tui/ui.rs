@@ -79,6 +79,7 @@ pub(super) fn render_with_version(frame: &mut Frame, app: &App, version: &str) -
     render_dm_picker(frame, area, app, &mut hits);
     render_footer(frame, footer, app);
     render_toast(frame, footer, app);
+    super::inspect::render(frame, app);
 
     hits
 }
@@ -970,6 +971,22 @@ fn build_gantt_row(
         "#{}",
         build_channel_in(&app.channels, &b.id).unwrap_or_else(|| b.slug.clone())
     );
+    let channel_label = if let Some(v) = app
+        .inspection
+        .build(&b.id)
+        .filter(|_| app.inspection.profile || b.change_count > 1)
+    {
+        let d = &v["delivery"];
+        format!(
+            "{}/{} {} {}",
+            d["landed"],
+            d["total"],
+            crate::service::inspection::field(v, "source_id"),
+            channel_label
+        )
+    } else {
+        channel_label
+    };
     let (label_id, label_text): (Option<&str>, &str) = (None, channel_label.as_str());
     // Compact `#42` PR suffix, only when the full label still fits beside it (the label never
     // loses text to the badge).
@@ -1863,7 +1880,11 @@ fn render_dm_picker(frame: &mut Frame, area: Rect, app: &App, hits: &mut HitRegi
             ["↑/↓ select", "enter start", "esc back"],
         ),
         None => (
-            " New chat ".to_string(),
+            if app.inspection.profile {
+                " Contacts · new chats use dm new --dir PATH ".into()
+            } else {
+                " New chat ".into()
+            },
             " To: @",
             picker.query.as_str(),
             picker.selected,
@@ -2349,7 +2370,21 @@ fn render_tickets_sidebar(frame: &mut Frame, area: Rect, app: &App, hits: &mut H
                 Style::default().fg(Color::DarkGray)
             });
 
-            let id_prefix = format!("{} ", ticket.id);
+            let id_prefix = if let Some(v) = app.inspection.builds.iter().find(|v| {
+                v["ticket_id"] == ticket.id
+                    && (app.inspection.profile || v["change_count"].as_i64().unwrap_or(0) > 1)
+            }) {
+                let d = &v["delivery"];
+                format!(
+                    "{}/{} {} {} ",
+                    d["landed"],
+                    d["total"],
+                    crate::service::inspection::field(v, "source_id"),
+                    crate::service::inspection::field(v, "canonical_id")
+                )
+            } else {
+                format!("{} ", ticket.id)
+            };
             let id_w = display_width(&id_prefix);
             let title_budget = inner_w.saturating_sub(2 + id_w).max(2);
             let title_text = truncate_display_width(&ticket.title, title_budget);
@@ -4370,7 +4405,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.update_modal.is_some() {
         UPDATE_MODAL_HINTS
     } else if app.tabs_focused {
-        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit"
+        "←/→: switch tab  Tab/Enter: focus pane  1-2: jump  q: quit  I: inspect  A: agents"
     } else if app.agents_pane_focused() {
         // Checked before the receipt hints: the Agents pane keeps its own keys.
         "↑/↓: zoom  ←/→: scroll  click: open channel  i: message  Tab: channels  Esc: tabs  q: quit"

@@ -5026,6 +5026,18 @@ impl Board {
         for sql in [
             "SELECT * FROM builds ORDER BY id",
             "SELECT * FROM changes ORDER BY id",
+            "SELECT * FROM instances ORDER BY rowid",
+            "SELECT * FROM instance_names ORDER BY rowid",
+            "SELECT * FROM instance_home_pins ORDER BY rowid",
+            "SELECT * FROM assignments ORDER BY rowid",
+            "SELECT * FROM build_terminals ORDER BY rowid",
+            "SELECT * FROM terminal_cleanup ORDER BY rowid",
+            "SELECT * FROM role_circuit_breakers ORDER BY rowid",
+            "SELECT * FROM verify_receipts ORDER BY rowid",
+            "SELECT kind,subject,version,tree_sha,hex(tag) FROM evidence ORDER BY rowid",
+            "SELECT id,instance_id,change_id,status,result_summary FROM specialist_jobs ORDER BY rowid",
+            "SELECT id,instance_id,reconcile_hold,outcome FROM turn_runs ORDER BY rowid",
+            "SELECT * FROM build_finalizations ORDER BY rowid",
         ] {
             let mut stmt = self.conn().prepare(sql)?;
             let columns = stmt.column_count();

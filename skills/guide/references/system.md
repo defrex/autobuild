@@ -2,6 +2,8 @@
 
 # Autobuild 2.0 System Reference
 
+Mission Control shows one delivery per ticket across repositories. Run `ab --profile PATH ui` separately from the supervisor. From navigation use `I` to inspect delivery, left and right to switch tickets, or `A` and Enter to inspect an agent and its history. Esc goes back. Start new profile chats with `dm new RUNNER --dir PATH`.
+
 ## Checkout role migration
 
 The migrated Project Lead is still the original Director instance. Both addresses share one DM, inbox, session and override scope. Pending work stays with that instance. Restart after draining live turns to activate or reverse the change.
