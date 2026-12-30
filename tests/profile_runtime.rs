@@ -817,6 +817,8 @@ case "$AB_ACTOR" in
  helper:block*) sleep 60 ;;
  helper:report) ab msg post general report ;;
  helper:fail) exit 1 ;;
+ helper:audit) ;;
+ helper:*) if test -e "$AB_BOARD_STATE/report-notes"; then ab msg post general "Read $(cat AGENTS.md)"; fi ;;
  sysadmin)
  if test -f "$AB_BOARD_STATE/delegate"; then
     rm "$AB_BOARD_STATE/delegate"
@@ -873,6 +875,7 @@ fn zero_checkout_cookbook() {
     let t = plain();
     let r = t.path();
     let mut up = Up::start(&mut plain_cmd(r), r);
+    fs::write(r.join("state/report-notes"), "").unwrap();
     let mut lines = recipe("```sh-assignments\n").lines();
     let mut next = || ok(ab(r).args(lines.next().unwrap().split_whitespace().skip(1)));
     assert!(next().contains("helper:audit"));
@@ -885,6 +888,15 @@ fn zero_checkout_cookbook() {
         ) == 2
     });
     let anonymous = generated.split_whitespace().next().unwrap();
+    let board = autobuild::board::Board::open(&r.join("state/board.db")).unwrap();
+    assert!(
+        board
+            .read_messages(Some("general"), None, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.author == anonymous && m.body == "Read native notes")
+    );
+    fs::remove_file(r.join("state/report-notes")).unwrap();
     let detail: Value =
         serde_json::from_str(&inspection_recipe(r, "```sh-agents\n", 1, anonymous)).unwrap();
     assert_eq!(detail["address"], anonymous);
@@ -2716,12 +2728,59 @@ fn shop_command(root: &Path, operation: &str) -> Command {
 #[test]
 fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
     for both in [false, true] {
-        let (tmp, slug) = shop_fixture(0, true);
+        let tmp = cookbook_profile(false, 2);
         let root = tmp.path();
+        ok(profile(root).args(["doctor", "--json"]));
+        fs::write(
+            root.join("bin/claude"),
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+s=$AB_BOARD_STATE
+case "$AB_ROLE" in
+lead)
+  for repo in api web mobile; do test "$(cat "../$repo/AGENTS.md")" = "$repo"; done
+  if ! test -e "$s/investigated"; then
+    ab msg post "$AB_BUILD" "Checked api web mobile. Mobile already compatible."
+    touch "$s/investigated"
+  fi ;;
+coder)
+  test "$PWD" = "$AB_HOME"
+  test "$(cat AGENTS.md)" = "$AB_REPO"
+  echo "$PWD $AB_CHANGE_ID" > "$s/$AB_REPO.running"
+  until test -e "$s/release"; do sleep .05; done
+  echo compatible > contract
+  git add contract
+  git commit -qm "$AB_REPO"
+  ;;
+esac
+"#,
+        )?;
+        let (tmp, slug) = start_shop(tmp, true);
+        let root = tmp.path();
+        let mut supervisor = Up::start(&mut plain_cmd(root), root);
+        supervisor.wait(|_| root.join("state/investigated").exists());
         assert_eq!(slug, "shop");
         let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
         let build = db.get_build_by_slug(&slug)?.unwrap();
         let inspect = |state: &str| {
+            let start = Instant::now();
+            while db.get_active_lease("supervisor").unwrap().is_some()
+                && (count(
+                    root,
+                    "SELECT count(*) FROM wakes WHERE target='lead:shop' AND status IN ('pending','running')",
+                ) != 0
+                    || count(
+                        root,
+                        "SELECT count(*) FROM turn_runs WHERE ended_at IS NULL",
+                    ) != 0)
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(12),
+                    "unsettled {state}"
+                );
+                thread::sleep(Duration::from_millis(30));
+            }
             let list: Value =
                 serde_json::from_str(&inspection_recipe(root, "```sh-inspection\n", 0, ""))
                     .unwrap();
@@ -2778,6 +2837,50 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         let mobile = autobuild::git::head_sha(&root.join("mobile"))?;
         let api = create("api");
         let web = both.then(|| create("web"));
+        if both {
+            for name in ["api", "web"] {
+                ok(profile(root).args([
+                    "spawn", "coder", "--build", "shop", "--change", name, "--prompt", "Edit",
+                ]));
+            }
+            supervisor.wait(|_| {
+                ["api", "web"]
+                    .iter()
+                    .all(|n| root.join(format!("state/{n}.running")).exists())
+            });
+            for name in ["api", "web"] {
+                let c = db.get_change(&build.id, name)?.unwrap();
+                assert_eq!(
+                    fs::read_to_string(root.join(format!("state/{name}.running")))?.trim(),
+                    format!("{} {}", c.worktree_path, c.id)
+                );
+            }
+            fs::write(root.join("state/release"), "")?;
+            supervisor.wait(|_| {
+                count(
+                    root,
+                    "SELECT count(*) FROM wakes WHERE reason='specialist_done'",
+                ) == 2
+            });
+        }
+        let review = |api: &Path, web: &Path| -> anyhow::Result<()> {
+            if both {
+                assert_eq!(
+                    fs::read(api.join("contract"))?,
+                    fs::read(web.join("contract"))?
+                );
+            }
+            for path in [api, web] {
+                assert_eq!(fixture_git(path, &["status", "--porcelain"]), "");
+            }
+            let joint = format!(
+                "Reviewed and checked API {} with web {} and mobile {mobile}",
+                autobuild::git::head_sha(api)?,
+                autobuild::git::head_sha(web)?
+            );
+            ok(profile(root).args(["msg", "post", &slug, &joint]));
+            Ok(())
+        };
         let verify = |name: &str| {
             let receipt: Value = serde_json::from_str(&ok(
                 profile(root).args(["verify", "--build", "shop", "--change", name, "--json"])
@@ -2806,6 +2909,7 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             // The API pass cannot authorize web, even on the same ticket.
             fail(profile(root).args(["merge", "approve", "shop", "--change", "web", "--local"]));
             verify("web");
+            review(&api, web.as_ref().unwrap())?;
         }
         inspect("in_progress");
         approve("api");
@@ -2832,6 +2936,7 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         }
         fail(profile(root).args(["verify", "--build", "shop", "--change", "web"]));
         fail(&mut shop_command(root, "complete"));
+        supervisor.stop();
         Up::start(&mut plain_cmd(root), root).stop();
         let partial = inspect("partial");
         assert_eq!(
@@ -2865,6 +2970,7 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
         fixture_git(&web, &["rm", "broken"]);
         fixture_git(&web, &["commit", "-qm", "repaired"]);
         verify("web");
+        review(&root.join("api"), &web)?;
         assert_eq!(fs::read_to_string(root.join("api/marker"))?.trim(), "api");
         assert_eq!(fs::read_to_string(web.join("marker"))?.trim(), "web");
         assert_eq!(
@@ -3200,6 +3306,56 @@ fn private_cookbook_routes_builds_and_preserves_admin_home() -> anyhow::Result<(
     let mut ctx = RuntimeContext::profile(&root.join("profile.toml"))?;
     drop(ctx.admit(&[])?);
     let mut db = ctx.open_existing()?;
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+s=$AB_BOARD_STATE
+test "$PWD" = "$AB_HOME"
+case "$AB_ROLE" in
+coordinator)
+  ab msg post general "@shop-lead @docs-lead review publication"
+  touch "$s/delegated"
+  ;;
+lead)
+  test "$PWD" = "$(dirname "$s")/$AB_BUILD"
+  test ! -e "$s/$AB_BUILD.sent" || exit 0
+  ab msg post escalations "$AB_BUILD blocker"
+  ab msg post merges "$AB_BUILD approval"
+  ab msg post "$(cat "$s/$AB_BUILD.channel")" "@sysadmin inspect $AB_BUILD"
+  touch "$s/$AB_BUILD.sent"
+  until test -e "$s/shop.sent" && test -e "$s/docs.sent"; do sleep .05; done
+  ;;
+sysadmin)
+  test "$(cat CLAUDE.md)" = "native admin"
+  echo "$PWD" >> "$s/admin.calls"
+  for name in shop docs; do
+    channel=$(cat "$s/$name.channel")
+    ab msg read "$channel" | grep "@sysadmin inspect $name"
+    ab msg post "$channel" "$name inspected"
+  done
+  touch "$s/answered"
+  ;;
+esac
+"#,
+    )?;
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    ok(profile(root).args([
+        "msg",
+        "post",
+        "general",
+        "@coordinator route the two publication requests",
+    ]));
+    up.wait(|_| state.join("delegated").exists());
+    up.stop();
+    for owner in ["shop-lead", "docs-lead"] {
+        assert!(
+            db.list_pending_wakes(Some(owner))?
+                .iter()
+                .any(|w| w.channel_id.as_deref() == Some("general"))
+        );
+    }
     let mut links = std::collections::HashSet::new();
     for name in ["shop", "docs"] {
         ok(profile(root).args(["--source", name, "ticket", "create", name]));
@@ -3230,45 +3386,12 @@ fn private_cookbook_routes_builds_and_preserves_admin_home() -> anyhow::Result<(
         )?;
     }
     fail(profile(root).args(["ticket", "show", "25"]));
-    fs::write(
-        root.join("bin/claude"),
-        r#"#!/bin/sh
-set -eu
-cat >/dev/null
-s=$AB_BOARD_STATE
-test "$PWD" = "$AB_HOME"
-case "$AB_ROLE" in
-coordinator)
-  ab msg post general "@shop-lead @docs-lead review publication"
-  touch "$s/delegated"
-  ;;
-lead)
-  test "$PWD" = "$(dirname "$s")/$AB_BUILD"
-  test ! -e "$s/$AB_BUILD.sent" || exit 0
-  ab msg post escalations "$AB_BUILD blocker"
-  ab msg post merges "$AB_BUILD approval"
-  ab msg post "$(cat "$s/$AB_BUILD.channel")" "@sysadmin inspect $AB_BUILD"
-  touch "$s/$AB_BUILD.sent"
-  ;;
-sysadmin)
-  test "$(cat CLAUDE.md)" = "native admin"
-  echo "$PWD" >> "$s/admin.calls"
-  ;;
-esac
-"#,
-    )?;
     let mut up = Up::start(&mut plain_cmd(root), root);
-    ok(profile(root).args([
-        "msg",
-        "post",
-        "general",
-        "@coordinator route the two publication requests",
-    ]));
     up.wait(|_| {
         state.join("delegated").exists()
             && state.join("shop.sent").exists()
             && state.join("docs.sent").exists()
-            && state.join("admin.calls").exists()
+            && state.join("answered").exists()
     });
     for name in ["shop", "docs"] {
         let owner = format!("{name}-lead");
@@ -3291,6 +3414,11 @@ esac
             }
         }
         let channel = fs::read_to_string(state.join(format!("{name}.channel")))?;
+        assert!(
+            db.read_messages(Some(&channel), None, None, 20)?
+                .iter()
+                .any(|m| m.author == "sysadmin" && m.body == format!("{name} inspected"))
+        );
         let (page, _) = db.delivery_page("sysadmin", &channel, 0, 10)?;
         assert!(
             page.iter()
@@ -3308,6 +3436,19 @@ esac
         fs::read_to_string(state.join("admin.calls"))?
             .lines()
             .all(|p| Path::new(p) == root.join("admin"))
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(distinct claimed_by_turn_id) FROM wakes WHERE target_instance_id='sysadmin'"
+        ),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("admin.calls"))?
+            .lines()
+            .count(),
+        1
     );
     fail(profile(root).args([
         "spawn",
@@ -3413,5 +3554,151 @@ fn retry_shows_one_current_ticket_and_preserves_attempt_history() -> anyhow::Res
         frame.contains("replacement") && frame.contains("planning"),
         "{frame}"
     );
+    Ok(())
+}
+
+#[test]
+fn profile_integration_children_and_coordination() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    for multi in [false, true] {
+        let tmp = cookbook_profile(false, 2);
+        let root = tmp.path();
+        let mut ctx = RuntimeContext::profile(&root.join("profile.toml"))?;
+        drop(ctx.admit(&[])?);
+        let board = ctx.open_existing()?;
+        let start = |id: &str, slug: &str, parent: Option<&str>| {
+            let mut cmd = profile(root);
+            cmd.args(["--source", "shop", "ticket", "create", slug]);
+            if let Some(parent) = parent {
+                cmd.args(["--parent", parent]);
+            } else {
+                cmd.args(["--kind", "node"]);
+            }
+            ok(&mut cmd);
+            let result: Value = serde_json::from_str(&ok(profile(root).args([
+                "--source",
+                "shop",
+                "build",
+                "start",
+                id,
+                "--slug",
+                slug,
+                "--plan-first",
+                "--json",
+            ])))
+            .unwrap();
+            assert_eq!(result["project_lead_instance_id"], "shop-lead");
+            assert_eq!(result["change_count"], 0);
+            result["id"].as_str().unwrap().to_owned()
+        };
+        let create = |slug: &str, id: &str, repo: &str, target: &str| {
+            ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
+                "--repo", repo, "worktree", "create", repo, "--build", slug, "--base", target,
+                "--target", target,
+            ]));
+            let c = board.get_change(id, repo).unwrap().unwrap();
+            let wt = Path::new(&c.worktree_path);
+            fs::write(wt.join(slug), slug).unwrap();
+            fixture_git(wt, &["add", "."]);
+            fixture_git(wt, &["commit", "-qm", slug]);
+            ok(profile(root).args(["verify", "--build", slug, "--change", repo]));
+            c
+        };
+        let approve = |slug: &str, repo: &str| {
+            let mut c = profile(root);
+            c.args(["merge", "approve", slug, "--change", repo, "--local"]);
+            c
+        };
+        let complete = |slug: &str| {
+            ok(profile(root).args(["build", "complete", slug, "--summary", "accepted"]));
+        };
+        let node = start("25", "node", None);
+        let api = create("node", &node, "api", "main");
+        if multi {
+            create("node", &node, "mobile", "main");
+        }
+        let child = start("26", "consumer", Some("25"));
+        let sibling = start("27", "sibling", Some("25"));
+        create("consumer", &child, "api", &api.branch);
+        create("sibling", &sibling, "web", "main");
+        fail(&mut approve("node", "api"));
+        let meta = fs::metadata(&api.worktree_path)?;
+        let key = format!("worktree-write:physical:{}-{}", meta.dev(), meta.ino());
+        let lock = root
+            .join("state/locks")
+            .join(format!("physical-{:x}.lock", Sha256::digest(key)));
+        let held = autobuild::worktree_lock::WorktreeLock::try_acquire_path(&lock)?.unwrap();
+        fail(&mut approve("consumer", "api"));
+        drop(held);
+        ok(&mut approve("consumer", "api"));
+        complete("consumer");
+        assert!(Path::new(&api.worktree_path).join("consumer").exists());
+        assert!(!root.join("api/consumer").exists());
+        fail(&mut approve("node", "api"));
+        ok(profile(root).args(["verify", "--build", "node", "--change", "api"]));
+        ok(&mut approve("node", "api"));
+        assert!(root.join("api/consumer").exists());
+        if multi {
+            ok(&mut approve("node", "mobile"));
+        }
+        ok(&mut approve("sibling", "web"));
+        complete("sibling");
+        complete("node");
+        let empty = start("28", "empty", None);
+        complete("empty");
+        assert!(board.list_changes(&empty)?.is_empty());
+        for repo in ["api", "mobile", "web"] {
+            let dir = root.join(repo);
+            assert!(!dir.join(".autobuild").exists());
+            assert_eq!(fixture_git(&dir, &["status", "--porcelain"]), "");
+            assert_eq!(fixture_git(&dir, &["branch", "--list", "*empty*"]), "");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_checkout_import_is_selective() -> anyhow::Result<()> {
+    let tmp = cookbook_profile(false, 2);
+    let root = tmp.path();
+    let docs = root.join("docs");
+    let roster = autobuild::config::roster::RosterDocument::generated("project-lead")?;
+    fs::write(
+        docs.join("autobuild.toml"),
+        format!(
+            "{}\n[channels.private]\nresponder='project-lead'\n[hooks.audit]\ncommand='touch unexpected'\n[schedules.check]\ncron='* * * * *'\nchannel='private'\nmessage='unexpected'\n",
+            toml::to_string(&roster.0)?
+        ),
+    )?;
+    let path = root.join("profile.toml");
+    let profile_text = "profile_version=1\nstate_dir='state'\n[checkouts]\ndocs='docs'\n[imports.docs]\ncheckout='docs'\nrepos={default='docs'}\ntrackers={default='docs'}\n";
+    fs::write(&path, profile_text)?;
+    ok(profile(root).args(["doctor", "--json"]));
+    assert!(!root.join("state/board.db").exists());
+    Up::start(&mut plain_cmd(root), root).stop();
+    let mut ctx = RuntimeContext::profile(&path)?;
+    let admission = ctx.admit(&[])?;
+    let mut supervisor = autobuild::supervisor::Supervisor::for_profile(ctx, admission);
+    supervisor.startup()?;
+    fs::write(
+        &path,
+        format!("{profile_text}\n[runtime]\nmax_concurrent_turns=2"),
+    )?;
+    supervisor.tick_once()?;
+    drop(supervisor);
+    assert_eq!(count(root, "SELECT count(*) FROM instances"), 0);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM messages WHERE body='unexpected'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(root, "SELECT count(*) FROM channels WHERE id='private'"),
+        0
+    );
+    assert!(!docs.join("unexpected").exists());
     Ok(())
 }

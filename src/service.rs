@@ -5024,32 +5024,30 @@ impl Service {
                     .as_deref()
                     .context("missing parent")?,
             )?;
-            let key =
-                crate::board::assignments::Pin::resolve(Path::new(&c.worktree_path))?.resource();
+            let pin = crate::board::assignments::Pin::resolve(Path::new(&c.worktree_path))?;
+            let key = pin.resource();
+            let compat = !self.profile_tracker() && parent.change_count == 1;
             let legacy = format!("worktree-write:{}", parent.slug);
             let busy = format!(
-                "parent build `{}` worktree write lease (`{legacy}`) is currently held",
-                parent.slug
+                "parent build `{}` worktree write lease (`{}`) is currently held",
+                parent.slug,
+                if compat { &legacy } else { &key }
             );
-            if parent.change_count == 1 {
+            if compat {
                 writers
                     .push(LandingLease::take(&board, legacy, &holder, 300)?.context(busy.clone())?);
             }
             #[cfg(unix)]
             {
-                let lock = crate::worktree_lock::WorktreeLock::parent(
-                    &board,
-                    &self.repo_root,
-                    parent,
-                    &holder,
-                )?
-                .with_context(|| {
-                    let description = crate::worktree_lock::WorktreeLock::holder_description(
-                        &self.repo_root,
-                        &parent.slug,
-                    );
-                    format!("{busy}: its worktree lock is held by {description}")
-                })?;
+                use crate::worktree_lock::{WorktreeLock, describe_holder};
+                let context = compat.then_some((self.repo_root.as_path(), parent.slug.as_str()));
+                let lock =
+                    WorktreeLock::parent(&board, &pin, context, &holder)?.with_context(|| {
+                        let description = describe_holder(
+                            WorktreeLock::parent_diag(&board, &key, context).as_ref(),
+                        );
+                        format!("{busy}: its worktree lock is held by {description}")
+                    })?;
                 lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
                 _parent_lock = Some(lock);
             }

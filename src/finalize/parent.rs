@@ -244,19 +244,23 @@ pub(super) fn sync_parent(
     if run.ctx.stopped() {
         return Ok(ParentSyncStep::Stop(RunStatus::Interrupted));
     }
-    let resource = if parent.change_count == 1 {
+    let change = crate::board::changes::by_id(
+        run.board.conn(),
+        j.parent_change_id
+            .as_deref()
+            .context("missing parent change")?,
+    )?;
+    let pin = crate::board::assignments::Pin::resolve(Path::new(&change.worktree_path))?;
+    let compat = parent.change_count == 1
+        && !crate::board::read_identity(run.board.conn())?
+            .is_some_and(|i| i.profile.is_some() || i.checkouts.len() > 1);
+    let resource = if compat {
         parent_lease_resource(&parent.slug)
     } else {
-        crate::board::assignments::Pin::resolve(Path::new(
-            parent
-                .worktree_path
-                .as_deref()
-                .context("missing worktree")?,
-        ))?
-        .resource()
+        pin.resource()
     };
     let holder = parent_lease_holder(&run.claim.token);
-    let result = parent_sync(run, parent, &resource, &holder)?;
+    let result = parent_sync(run, parent, &change, &pin, compat, &resource, &holder)?;
     // A stop observed after the probes/fast-forward (e.g. raised just as a child exited) must
     // not settle the step: drop any lock, release our own lease (holder-checked, so a foreign
     // `Busy` lease is untouched) and leave it pending. The re-run is idempotent: it re-fetches,
@@ -325,6 +329,9 @@ pub(super) fn sync_parent(
 fn parent_sync(
     run: &mut Run<'_, '_>,
     parent: &Build,
+    change: &crate::board::Change,
+    pin: &crate::board::assignments::Pin,
+    compat: bool,
     resource: &str,
     holder: &str,
 ) -> Result<ParentSync> {
@@ -335,13 +342,6 @@ fn parent_sync(
             lock: None,
         });
     }
-    let change = crate::board::changes::by_id(
-        run.board.conn(),
-        run.journal()?
-            .parent_change_id
-            .as_deref()
-            .context("missing parent change")?,
-    )?;
     let repo_root = run.env.repo_root.to_path_buf();
     let stop = run.ctx.stop.clone();
     let opts = BoundedGit::new(PARENT_FETCH_TIMEOUT).with_stop(stop.as_deref());
@@ -389,14 +389,14 @@ fn parent_sync(
     }
 
     // 3. The worktree lock: a live Git child of an earlier executor still holds it ⇒ retry.
-    let lock = match WorktreeLock::parent(run.board, &repo_root, parent, holder) {
+    let legacy = compat.then_some((repo_root.as_path(), parent.slug.as_str()));
+    let lock = match WorktreeLock::parent(run.board, pin, legacy, holder) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             release_parent_lease(run.board, resource, holder);
-            maybe_escalate_stale_lock(run.board, &repo_root, &parent.slug, run.ctx.guard());
-            return Ok(ParentSync::LockHeld {
-                diag: WorktreeLock::read_diag(&repo_root, &parent.slug),
-            });
+            let diag = WorktreeLock::parent_diag(run.board, &pin.resource(), legacy);
+            escalate_lock(run.board, &parent.slug, run.ctx.guard(), diag.clone());
+            return Ok(ParentSync::LockHeld { diag });
         }
         Err(e) => {
             release_parent_lease(run.board, resource, holder);
@@ -615,8 +615,14 @@ pub(crate) fn escalate_lock(
     if age.num_seconds() < lock_escalate_secs() {
         return;
     }
+    let mention = board
+        .intake_instance()
+        .ok()
+        .flatten()
+        .map(|i| format!("@{} ", i.address))
+        .unwrap_or_default();
     let body = format!(
-        "@director The worktree lock for `{slug}` has been held for over {}s by pid {} (pgid {}, `{}`, since {}). Autobuild never signals it: inspect that process and kill its process group if it is stuck (`kill -TERM -{}`). Parent writers for `{slug}` stay refused until it exits.",
+        "{mention}The worktree lock for `{slug}` has been held for over {}s by pid {} (pgid {}, `{}`, since {}). Autobuild never signals it: inspect that process and kill its process group if it is stuck (`kill -TERM -{}`). Parent writers for `{slug}` stay refused until it exits.",
         lock_escalate_secs(),
         diag.pid,
         diag.pgid,

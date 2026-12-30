@@ -156,22 +156,28 @@ impl WorktreeLock {
             path: self.path.clone(),
         })
     }
+    pub(crate) fn parent_diag(
+        board: &crate::board::Board,
+        key: &str,
+        legacy: Option<(&Path, &str)>,
+    ) -> Option<LockDiag> {
+        if let Some((root, slug)) = legacy {
+            return Self::read_diag(root, slug);
+        }
+        Self::read_diag_at(&Self::physical_path(board.path().parent()?, key))
+    }
+
     pub(crate) fn parent(
         board: &crate::board::Board,
-        root: &Path,
-        parent: &crate::board::Build,
+        pin: &crate::board::assignments::Pin,
+        legacy: Option<(&Path, &str)>,
         holder: &str,
     ) -> Result<Option<Self>> {
-        let path = parent
-            .worktree_path
-            .as_deref()
-            .context("missing parent worktree")?;
-        let pin = crate::board::assignments::Pin::resolve(Path::new(path))?;
         let key = pin.resource();
         let lock = Self::writer(
             board.path().parent().context("missing Board directory")?,
             Some(&key),
-            (parent.change_count == 1).then_some((root, &parent.slug)),
+            legacy,
             FORK_WINDOW_GRACE,
         )?;
         if lock.is_some() {
