@@ -2,6 +2,26 @@
 
 # Cookbook: Frequent Approaches
 
+## Migrate an existing Director
+
+Start the updated `ab up` once with the old primary to pin settings. Stop it cleanly. For shared setups work in a linked upgrade worktree. For personal setups the ignored main checkout is always the destination. Finish any separate three-way skill upgrade before proceeding.
+
+```sh
+ab skills upgrade --check
+ab skills upgrade --migrate-roles --plan --json
+ab skills upgrade --migrate-roles
+```
+
+Check `equivalent`, the chosen address and any blockers before applying. Resolve private structural overrides locally. If the proposed address is unsuitable, repeat plan and apply with `--project-lead director`. Review the shared primary diff, verify and land it. Keep local values out of commits. Start `ab up` from the owning checkout. In another terminal check the preferred address and open the existing conversation. The commands below assume the default migration from `director` to `project-lead`. If you retained `director`, skip the second open. For a custom rename substitute the chosen address.
+
+```sh
+ab status
+ab dm open director
+ab dm open project-lead
+```
+
+With the default rename, both commands print the same channel ID. If activation was deferred, drain live work and restart again. For personal recovery retry the apply command or use `ab skills upgrade --rollback-roles`. If the primary or private journal has diverged, stop and inspect both before retrying. For shared recovery land a reviewed revert. Restart to restore the old address.
+
 Autobuild 1.x hard-coded many policies as config tables and commands.
 Autobuild 2.0 keeps core small and puts policy in skills, so a repository changes behavior by editing an installed skill or adding a small script.
 Each recipe names the 1.x feature, the 2.0 approach, where it lives, and an example.
@@ -125,7 +145,7 @@ ab ticket create "<title>" --body "<what was observed, where, and why it is out 
 ```markdown
 - **Pull requests.**
   Use `.github/pull_request_template.md` as the body and fill in every section.
-  Put `Closes #<issue>` on its own line for the build's ticket.
+  Use a neutral reference such as `Refs #<issue>` for an intermediate PR.
   After `gh pr create`, run `ab build update --pr <url>`, then wait for CI with `gh pr checks <url> --watch` and fix any failure before reporting.
 ```
 
@@ -219,7 +239,7 @@ ab msg post <slug> "@lead:<slug> <steering instruction>"   # older builds: build
 ab timer set --in 30m --note "<what to check>"
 ```
 
-- Steer a running build by posting to its build channel (`#<slug>`; older builds `#build-<slug>`) with an `@lead:<slug>` mention, or ask the Director in `#general`.
+- Steer a running build by posting to the channel returned by intake with an `@lead:<slug>` mention, or ask the Director in `#general`.
 - Reopen finished work by moving its ticket back to `ready` (or filing a follow-up).
 - A Lead waiting on something external sets a timer instead of polling.
 - Coordinators see their pending timers under `## Pending Timers` and cancel a check-in (`ab timer cancel <id>`) once its reason resolves.
@@ -331,4 +351,524 @@ Time-boxed check-in timers use `#escalations` so fired notices do not clutter `#
 ```sh
 ab timer set --in 30m --channel escalations --note "Auto-proceed <slug>: <choice> if user has not replied"
 ab timer cancel <id>
+```
+
+## Preview Shop and private Docs together
+
+Use a private directory with three main Git checkouts named `api`, `web` and `docs`, plus plain folders `shop` and `admin`. Keep credentials in the existing Docs local overlay. For this example Docs already has a personal `.autobuild/autobuild.toml` with an unversioned Director. A shared primary works too.
+
+Save this portable team document as `shop/team.toml`.
+
+```toml-profile
+role_version = 1
+[roles.boss]
+kind = "project-lead"
+home = "."
+skill = "director"
+[channels.alerts]
+responder = "boss"
+[schedules.review]
+cron = "0 9 * * *"
+channel = "alerts"
+message = "Review the open changes"
+[hooks.audit]
+command = "echo observed"
+[trackers.issues]
+source = "github"
+github.repo = "shop/issues"
+[repos.api]
+tracker = "issues"
+base_branch = "stable"
+verify.commands = ["./check-api"]
+forge.provider = "github"
+forge.github.repo = "shop/api"
+forge.merge_policy = "human"
+[repos.web]
+tracker = "issues"
+verify.commands = ["./check-web"]
+```
+
+Save this machine-local file as `profile.toml` beside the directories.
+
+```toml-profile
+profile_version = 1
+state_dir = "personal-state"
+[checkouts]
+shop-api = "api"
+shop-web = "web"
+docs = "docs"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "shop-api", web = "shop-web" }
+trackers = { issues = "shop" }
+[imports.docs]
+checkout = "docs"
+repos = { default = "docs" }
+trackers = { default = "docs" }
+```
+
+From any directory run `ab doctor --profile /absolute/path/to/profile.toml --json`. Expect `ok = true`, three repos, two trackers, empty roles, channels, schedules and hooks. Both Shop repos use tracker `shop`. Inspect `origins["repos.shop-api.verify.commands"]` for the team file and API execution base.
+
+To preview automation, append these lines to the profile.
+
+```toml-profile
+roles = { director = "docs-lead" }
+[imports.shop.roles]
+boss = "shop-lead"
+[imports.shop.channels]
+alerts = "shop-alerts"
+[imports.shop.schedules]
+review = "shop-review"
+[inline]
+role_version = 1
+[inline.roles.sysadmin]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```
+
+Run the same check again. Expect three roles, `shop-alerts` and `shop-review`. The audit hook stays off. Try giving both leads the same address or removing the web checkout binding. Doctor exits 1. Restore unique names and all selected paths before retrying. Nothing starts, posts, installs or changes on disk.
+
+For a plain folder alone, use this complete profile alongside `admin/` and run the same command.
+
+```toml-profile
+profile_version = 1
+state_dir = "personal-state"
+[inline]
+role_version = 1
+[inline.roles.sysadmin]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```
+
+## Run a Board outside Git
+
+In a private directory containing two main Git checkouts `api/` and `web/` and a plain directory `admin/`, save this file as `profile.toml`. Use fresh checkouts for this example.
+
+```toml-live
+profile_version = 1
+state_dir = "state"
+[checkouts]
+api = "api"
+web = "web"
+[inline]
+role_version = 1
+[inline.repos.api]
+base_branch = "main"
+[inline.repos.web]
+base_branch = "main"
+[inline.roles.helper]
+kind = "reactive"
+home = "admin"
+prompt = "Help maintain this machine."
+```
+
+Run `ab up --profile profile.toml --no-tui`. In a second terminal in the same directory, run these commands.
+
+```sh
+ab --profile profile.toml status --json
+ab --profile profile.toml status --repo api
+ab --profile profile.toml msg post general hello
+ab --profile profile.toml msg read general
+```
+
+Expect one Board ID, the API checkout and a message containing `hello`. Use `ab --profile profile.toml restart` to restart the supervisor. Stop it with Ctrl-C. For an existing Board, first finish its work and stop it cleanly. Review the reported owner, then add `--handoff-from /absolute/prior/state` to the new supervisor command for each prior Board you intend to replace. To return API to standalone use, stop this Board and run `ab up --handoff-from /absolute/path/to/state` from API. Each Board keeps its own history.
+
+## Assign Project Leads
+
+In a disposable checkout with a committed `main` branch, put this in `autobuild.toml` before running `ab init`. This fixture uses a no-op runner for routing checks. Choose a working runner and add the specialists you need before dispatching real work.
+
+```toml-checkout
+verify.commands = ["git diff --check"]
+role_version = 1
+intake_responder = "intake"
+[roles.default]
+home = "."
+runner = "sh:true"
+[roles.intake]
+kind = "reactive"
+prompt = "Delegate work"
+allow = ["builds"]
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["builds", "merge", "briefing", "spawn", "runners"]
+[roles.docs-lead]
+kind = "project-lead"
+skill = "director"
+allow = ["*"]
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+allow = ["spawn"]
+assignment_only = true
+instantiable = true
+[channels.shop]
+responder = "shop-lead"
+```
+
+Create a ready ticket and substitute its ID and resulting slug below.
+
+```sh
+ab build start <id> --project-lead shop-lead
+ab build show <slug>
+ab briefing set --channel shop "FYI"
+ab briefing show --channel shop
+```
+
+Use `docs-lead` for a separate root. A child of a node ticket inherits its parent’s Project Lead across target branches. Supplying the flag on the child overrides that choice. Intake receives general chat and ready ticket wakes. Use a native interactive runner before launching `ab director --project-lead shop-lead`.
+
+## Delegate work in plain folders
+
+Create two directories named `notes` and `admin` next to this `profile.toml`. Install and sign in to Claude Code. These roles need no checkout or ticket.
+
+```toml-assignments
+profile_version = 1
+state_dir = "state"
+
+[runtime]
+max_concurrent_turns = 1
+turn_timeout_seconds = 1800
+
+[inline]
+role_version = 1
+
+[inline.roles.sysadmin]
+kind = "reactive"
+runner = "claude"
+home = "admin"
+prompt = "Review requests about this machine."
+allow = ["spawn"]
+
+[inline.roles.helper]
+kind = "reactive"
+runner = "claude"
+assignment_only = true
+instantiable = true
+prompt = "Inspect the requested folder and report what you find."
+```
+
+Start `ab --profile profile.toml up --no-tui`. In a second terminal run these commands from the directory containing the profile. Wait for the initial report before sending follow-ups. The second spawn prints a generated address. The DM and timer target the named helper. Use the channel ID printed by `dm open` in the next command (shown here as `dm-helper-audit`).
+
+```sh-assignments
+ab --profile profile.toml spawn helper --dir ./notes --name audit --prompt Inspect --reply-to general
+ab --profile profile.toml spawn helper --dir ./notes --prompt Inspect --reply-to general
+ab --profile profile.toml dm open helper:audit
+ab --profile profile.toml msg post dm-helper-audit Review
+ab --profile profile.toml timer set --target helper:audit --in 1s --note Check
+ab --profile profile.toml status
+ab --profile profile.toml restart --now
+ab --profile profile.toml terminate helper:audit
+```
+
+Wait for the supervisor to return after restart. Termination cancels outstanding work and permanently reserves the name. Use the generated address to terminate the other helper when done. Contact the existing administrator with `ab --profile profile.toml msg post general '@sysadmin check disk usage'`. Its home stays fixed. To start a separate private conversation in the notes folder, use `ab --profile profile.toml dm new claude --dir ./notes`.
+
+## Select one of two trackers
+
+Add the following to the [live profile](#run-a-board-outside-git). This example uses two v1 command adapters in the profile directory. Replace their commands and namespaces with your own. Keep each namespace stable when renaming a binding or moving a checkout.
+
+```toml-trackers
+[inline.roles.shop-lead]
+kind = "project-lead"
+home = "admin"
+[inline.roles.docs-lead]
+kind = "project-lead"
+home = "team"
+[inline.trackers.shop]
+source = "command"
+namespace = "shop"
+project_lead = "shop-lead"
+command = ["./shop-tickets"]
+[inline.trackers.docs]
+source = "command"
+namespace = "docs"
+project_lead = "docs-lead"
+command = ["./docs-tickets"]
+```
+
+With the supervisor running and ticket 25 present in both sources, `ab --profile profile.toml ticket show 25` reports ambiguity. Run `ab --profile profile.toml ticket show 25 --source shop --json` and pass the returned `ticket_ref` to `ticket show` to reopen the same ticket. Only shop-lead gets the Shop ready wake.
+
+## Run two coders in one ticket channel
+
+For the complete local example see [Shared Shop](#shared-shop). Inside a managed Lead turn the profile is inherited. From a separate shell add `--profile profile.toml` after `ab`.
+
+With a Shop profile selected, enable an instantiable specialist named `coder` with `write_access = true` and set `runtime.max_concurrent_turns` to at least two. Once `ab worktree list --build shop` shows the API and web changes, run these commands. Substitute the actual Build slug if different.
+
+```sh
+ab spawn coder --build shop --change api --prompt "Edit API"
+ab spawn coder --build shop --change web --prompt "Edit web"
+```
+
+Each coder starts in its own worktree. Both use the same turn budget. Track the two job IDs in the ticket channel. To continue an interrupted API assignment, run `ab spawn coder --build shop --change api`.
+
+## Verify a named change
+
+For a profile at PATH with a Build named shop and a change named api, run these commands from the profile directory. Replace PATH with the profile file.
+
+```sh
+ab --profile PATH verify --build shop --change api
+ab --profile PATH --json verify --build shop --change api
+ab --profile PATH --json worktree list --build shop
+```
+
+Each verification runs the API repository's commands in its worktree. An assignment or a sole change allows you to omit `--change`. A repository key alone cannot select a change. Compare the last receipt ID with the API entry's `evidence.receipt_id`. Look for `integrity` equal to `valid`, `stale` false and both `clean` and `passed` true. Check siblings independently. Open the absolute `log_file` for diagnostics. The relative `log_path` is `verify/<id>.log` under the Board's artifacts directory, which is `.autobuild/artifacts` for a standalone checkout.
+
+## Landing named changes
+
+For a forge-backed variant of Shop with API and web changes, add `--profile PATH` after `ab` when using a profile. Then link the verified API PR and have the assigned Project Lead approve it under director policy.
+
+```sh
+ab build update --build shop --change api --pr-number 42
+ab verify --build shop --change api
+ab merge approve shop --change api
+```
+
+If the PR merged upstream while the watcher was offline, record it with `ab merge complete shop --change api`. Inspect `ab worktree list --build shop` and repair web independently. Leave the ticket open.
+
+After web lands and the Build Lead reports that both changes pass joint acceptance, the user or assigned Project Lead runs `ab build complete shop --summary Accepted`. A planning Build with no changes uses the same command after acceptance. If the work is abandoned instead, run `ab build abort shop --reason Superseded`. Review the listed landings and check outstanding PRs manually. Neither command reverses a landing. When effects remain pending, run `ab up` with the same profile to resume them.
+
+## One checkout
+
+In a fresh Git checkout with a committed base, run `ab up` in a terminal. Confirm the detected base and verify commands with the setup agent. For a committed team setup run `ab init --shared` first and review the generated files before committing. Both start with `project-lead`. Existing primaries keep their layout and roles. Once the supervisor is ready use another shell for intake. With one eligible owner and a ready ticket, substitute the ticket ID and returned slug.
+
+```sh
+ab build start <id> --json
+ab worktree list --build <slug>
+ab verify --build <slug>
+ab merge approve <slug> --local
+```
+
+Pause after listing. The Lead coordinates in the prepared owned worktree. Verify after committing, then review and acceptance-test that HEAD before user or owner approval under local policy. Landing this sole automatic change finishes the ticket. See [Assign Project Leads](#assign-project-leads) for explicit selection.
+
+## Shared Shop
+
+Start with three main checkouts named `api`, `web` and `mobile` beside a team folder `shop`. Each main branch must contain its executable setup and check scripts below. Supply a v1 command adapter at `shop/shop-tickets` and sign in to Claude Code. Put the team's coder skill (including the default coding and verification instructions) in `shop/instructions/coder.md`. Keep policy such as API compatibility and landing order there or in the Lead skill. Save this portable roster and local landing policy as `shop/team.toml`.
+
+```toml-shop
+role_version = 1
+[roles.default]
+runner = "claude"
+[roles.shop-lead]
+kind = "project-lead"
+skill = "director"
+home = "."
+allow = ["builds", "merge"]
+[roles.lead]
+kind = "build-lead"
+skill = "lead"
+assignment_only = true
+instantiable = true
+allow = ["spawn"]
+[roles.planner]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "planner"
+[roles.plan-reviewer]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "plan-reviewer"
+[roles.coder]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "instructions/coder.md"
+write_access = true
+[roles.code-reviewer]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "code-reviewer"
+[roles.tester]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "tester"
+[roles.reconciler]
+kind = "specialist"
+assignment_only = true
+instantiable = true
+skill = "reconciler"
+write_access = true
+
+[trackers.shop]
+source = "command"
+namespace = "shop"
+project_lead = "shop-lead"
+command = ["./shop-tickets"]
+[hooks.audit]
+command = "echo observed"
+[repos.api]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-api"
+verify.commands = ["./check-api"]
+[repos.web]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-web"
+verify.commands = ["./check-web"]
+[repos.mobile]
+tracker = "shop"
+base_branch = "main"
+commands.setup = "./setup-mobile"
+verify.commands = ["./check-mobile"]
+```
+
+Save this private binding as `profile.toml` beside the four directories. The audit hook stays inactive because the import omits it. Inspect doctor origins before starting. For a transfer, finish active work, stop the old supervisor and add `--handoff-from STATE_DIR` to up for each stopped owner. This does not combine histories.
+
+```toml-shop-binding
+profile_version = 1
+state_dir = "state"
+[runtime]
+max_concurrent_turns = 2
+[checkouts]
+api = "api"
+web = "web"
+mobile = "mobile"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "api", web = "web", mobile = "mobile" }
+trackers = { shop = "shop" }
+roles = { shop-lead = "shop-lead", lead = "lead", planner = "planner", plan-reviewer = "plan-reviewer", coder = "coder", code-reviewer = "code-reviewer", tester = "tester", reconciler = "reconciler" }
+```
+
+```sh
+ab doctor --profile profile.toml --json
+ab --profile profile.toml up --no-tui
+```
+
+Profile Project Leads receive intake wakes. The user starts Builds while automatic Project Lead dispatch is deferred. In a second shell, the user starts Shop ticket 25. Pause after start for investigation. Inspect all three clients of the contract from the Lead home in shop. Suppose mobile already handles the new field. Create only two changes, each targeting its own main. Use the returned channel_id for both jobs, including after an intake retry.
+
+```sh
+ab --profile profile.toml --source shop build start 25 --slug shop --project-lead shop-lead --json
+ab --profile profile.toml --repo api worktree create api --build shop
+ab --profile profile.toml --repo web worktree create web --build shop
+ab --profile profile.toml spawn coder --build shop --change api --prompt "Edit API"
+ab --profile profile.toml spawn coder --build shop --change web --prompt "Edit web"
+```
+
+Each runner discovers local instructions in its own worktree while both receive the source-relative coder skill. After both jobs commit, check receipts as in [Verify a named change](#verify-a-named-change).
+
+```sh
+ab --profile profile.toml verify --build shop --change api
+ab --profile profile.toml verify --build shop --change web
+ab --profile profile.toml --json worktree list --build shop
+```
+
+Review both revisions and exercise the new web client and unchanged mobile against API. Record the exact revisions and results. After joint acceptance the user or assigned owner approves API first. If web fails after API lands, restart the same profile, list again, leave API landed and repair web. Repeat web verification, review and affected joint checks against landed API before the second approval. After the Lead reports both landings and no outstanding work, complete once.
+
+```sh
+ab --profile profile.toml merge approve shop --change api --local
+ab --profile profile.toml --json worktree list --build shop
+ab --profile profile.toml merge approve shop --change web --local
+ab --profile profile.toml build complete shop --summary "API and web accepted with existing mobile"
+```
+
+For separate subtickets a coordination node may have no branch. To integrate API first, start a node Build and create its API change. Start same-source child Builds named `consumer` and `sibling`. Substitute the node’s API branch from `worktree list` for BRANCH.
+
+```sh
+ab --profile profile.toml --repo api worktree create api --build consumer --base BRANCH --target BRANCH
+ab --profile profile.toml --repo web worktree create web --build sibling --base main --target main
+```
+
+Land the consumer and reverify the node’s API change before approving it. The web sibling targets main and does not block that API branch. Finish both children and complete the node. For coordination alone omit worktree creation and complete with a summary.
+
+## Private multi-team Board
+
+As an alternative on a fresh Board, reuse the Shop team above and replace the binding with this profile. Add a Docs checkout with `./check-docs`, a second adapter beside the profile and a plain admin folder. Both teams share one selection of the Build Lead and specialists. Run the same doctor and headless up checks.
+
+```toml-private
+profile_version = 1
+state_dir = "state"
+[runtime]
+max_concurrent_turns = 2
+[checkouts]
+api = "api"
+web = "web"
+mobile = "mobile"
+docs = "docs"
+[imports.shop]
+file = "shop/team.toml"
+repos = { api = "api", web = "web", mobile = "mobile" }
+trackers = { shop = "shop" }
+roles = { shop-lead = "shop-lead", lead = "lead", planner = "planner", plan-reviewer = "plan-reviewer", coder = "coder", code-reviewer = "code-reviewer", tester = "tester", reconciler = "reconciler" }
+
+[inline]
+role_version = 1
+[inline.roles.coordinator]
+kind = "reactive"
+runner = "claude"
+home = "."
+prompt = "Route requests to the appropriate project owners. Ask the user to confirm intake."
+[inline.roles.docs-lead]
+kind = "project-lead"
+skill = "director"
+home = "docs"
+allow = ["builds", "merge"]
+[inline.roles.sysadmin]
+kind = "reactive"
+runner = "claude"
+home = "admin"
+prompt = "Inspect this machine and report to the requesting channel."
+[inline.trackers.docs]
+source = "command"
+namespace = "docs"
+project_lead = "docs-lead"
+command = ["./docs-tickets"]
+[inline.repos.docs]
+tracker = "docs"
+base_branch = "main"
+verify.commands = ["./check-docs"]
+```
+
+Ask the coordinator in general to delegate by mentioning `@shop-lead` and `@docs-lead` in shared messages. Inspect each owner’s inbox for ready notices. Profile Project Lead dispatch is unavailable, so the user can perform both intakes. With ticket 25 in each tracker, bare 25 is ambiguous. Keep each returned `ticket_ref` for links.
+
+```sh
+ab --profile profile.toml msg post general "@coordinator route the two publication requests"
+ab --profile profile.toml inbox --actor shop-lead --json
+ab --profile profile.toml inbox --actor docs-lead --json
+ab --profile profile.toml --source shop ticket show 25 --json
+ab --profile profile.toml --source docs ticket show 25 --json
+ab --profile profile.toml --source shop build start 25 --slug shop --project-lead shop-lead --json
+ab --profile profile.toml --source docs build start 25 --slug docs --project-lead docs-lead --json
+```
+
+Each Lead posts blockers in escalations and approval requests in merges under its supplied turn. Confirm delivery to the corresponding owner. A peer has no approval authority even with the same grants.
+
+## Singleton sysadmin
+
+Run these commands once for each returned channel ID.
+
+```sh
+ab --profile profile.toml msg post <channel> "@sysadmin check available space"
+ab --profile profile.toml status
+```
+
+Both requests reach one instance in admin, even if coalesced. Check its local instructions and reply to each caller. Spawning a clone is refused. For fresh assignments with their own directories use [Delegate work in plain folders](#delegate-work-in-plain-folders) on a separate profile.
+
+## Inspect a delivery and its agents
+
+With the Shop Build open, run these from the directory containing the profile. Check the source, Project Lead and Lead before acting. The delivery summary identifies failed changes, even after another repository has landed.
+
+```sh-inspection
+ab --profile profile.toml build list --all --json
+ab --profile profile.toml build show shop --json
+ab --profile profile.toml ui --dump-frame 160x48 --keys I
+```
+
+For the plain-folder example, copy the anonymous helper's full address from the list into `ADDRESS`. Include retired instances when investigating earlier turns.
+
+```sh-agents
+ab --profile profile.toml agent list --all
+ab --profile profile.toml agent show ADDRESS --json
+```
+
+Try the same views without a profile or repository.
+
+```sh
+ab ui --fixture multi-dir --dump-frame 80x24 --keys I
+ab ui --fixture multi-dir --dump-frame 160x48 --keys A,Enter
 ```

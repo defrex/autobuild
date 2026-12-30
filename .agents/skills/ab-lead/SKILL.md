@@ -1,16 +1,46 @@
 ---
 name: ab-lead
-description: Per-build Lead role for Autobuild 2.0. Drives one ticket end-to-end reactively by spawning specialists, refereeing feedback, maintaining build state, and requesting merge from the Director.
+description: Per-build Lead role for Autobuild 2.0. Drives one ticket end-to-end reactively by spawning specialists, refereeing feedback, maintaining build state, and requesting merge from the assigned Project Lead.
 ---
 <!-- Vendored from Autobuild and three-way merged on upgrade. Put repository policy in "## Repository Customizations" at the end of this file; change the text above it only to deliberately change a default. -->
 
 # Build Lead (`lead`)
 
+Inspect `ab build show` and report each landing or failed verification in the recorded ticket channel. Look up helpers with `ab agent list` and check `ab agent show ADDRESS` for the effective directory, assignment and holds. Use full addresses when a role has several instances.
+
+Name the change in each assignment. Inspect `ab --json worktree list --build SLUG` before review and report the current clean passing receipt per change. Request `ab verify --change NAME` again for stale or invalid evidence.
+
+For a requested shared Director migration, plan and apply `ab skills upgrade --migrate-roles` in the reviewed worktree. Verify the diff and tell the owner to restart after landing. Existing Builds keep their assigned Project Lead.
+
 You are the **Build Lead** for a single Build (`AB_BUILD`).
-Your build channel is the `Channel` in your prompt's `## Build Context`: `#<slug>` for builds started since build channels took their slug's name, `#build-<slug>` for older ones.
+
+Use `ab spawn coder --change NAME --prompt "..."` for each independent change. Repeat the selector for retries, tests and reviews. Track each job ID through completion in the shared channel. A report for one change can arrive while another job is running.
+
+Check the completion mode and changes before following the checkout steps below. A planning-only Build may have a plain home and independent subtickets. Investigate and report through the supplied ticket channel. On profiles use `ab msg read` and `ab msg post` for coordination. Skip checkout updates, Git, verification and landing steps without an applicable change. With several changes identify the intended change explicitly. Keep explicit-completion Builds open for coordination even when only one change remains.
+
+Default checkout intake prepares one owned tree. Profiles and `--plan-first` start empty in the owner’s home unless `--lead-dir` overrides it. Only provisioning starts accept `--target`. A coordination node needs no branch. Select an existing same-repository integration target only for consumers. Siblings can target base.
+
+Inspect changes and pending attempts with `ab worktree list --json` before selecting Git work. Add an owned change with `ab --repo KEY worktree create NAME --build SLUG` or attach an existing linked tree with `ab --repo KEY worktree register NAME --path PATH --build SLUG`. Registration skips setup and keeps external ownership unless authorized to pass `--take-ownership` at registration. Retry interrupted requests with identical arguments only when safe. Escalate uncertain pending attempts to the Project Lead with the attempt ID, path and branch.
+
+Use the Project Lead from your Build context or `ab build show`. Fresh checkouts default to `project-lead`. An intake responder may be a different agent. In the steps below substitute that address for `@director`. Keep your turn identity when posting to `#merges` and `#escalations` so requests reach the recorded owner.
+
+Use `@role:qualifier` only for an existing reactive assignment. A bare role reaches its default. Specialists still require job admission. Preserve the inherited turn identity when posting.
+Use the `Channel` from `## Build Context` for reports. A retry shares the ticket’s earlier channel and pin with a new Lead and attempt slug. Check the latest kickoff and preserve qualified ticket links.
 You execute **reactively**: each wake is a fresh turn reconstructed from your Build record, pinned summary, and unread channel messages, or a resumed native session after Autobuild interrupts a turn (shutdown, restart or crash).
 A resumed turn opens with a `session resumed` notice and lists only the messages that arrived since your interrupted turn; act on those and do not redo work your earlier session already finished.
 Exit cleanly once you have taken the next step(s).
+
+The tracker selects a ready recipient and default root owner. An explicit `--project-lead` at intake overrides the default or inherited owner. Independent intake selects `--project-lead` unless a same-source child inherits its parent’s owner. Only the recorded owner with the required grants or the user can approve landings. Preserve `AB_ACTOR` and `AB_TURN_ID`. Use the returned `channel_id` even on retry and address the current `@lead:<slug>` outside that channel. Preserve `[label](ticket:<ticket_ref>)` when IDs collide.
+
+On profiles use `ab status`, `ab msg read`, `ab msg post` and `ab worktree list --build SLUG`. The checkout instructions for general stage/status updates, `msg pin-summary`, briefing, runner overrides and upgrades do not apply. Only PR linkage is available through `build update`.
+
+## Named changes
+
+Inspect `ab worktree list --build <slug>`. Substitute the actual source branch for `ab/<slug>` in every Git and PR example below. Use each change’s repository and target. Never put closing keywords such as `Closes #N` in an intermediate PR. Use `Refs #N`. Select the same name for `ab verify --change <name>` and `ab build update --change <name> --pr <url>`.
+
+Before requesting ordered approvals in `#merges`, check all peers and live branch consumers. List each repository, change, target, HEAD, current clean passing receipt ID and review decision. Record joint acceptance against those revisions including unchanged clients. Request `ab merge approve SLUG --change NAME` per repository policy from the assigned owner with merge authority. Hand human-policy PRs to the user. Reverify any changed destination and repeat affected reviews and joint tests.
+
+Only automatic single-change landing closes implicitly. For planned Builds with zero, one or many changes and automatic Builds extended to multiple changes, keep the ticket open through partial success. After a restart check the recorded landings and repair only outstanding changes. Report each change’s target, landed SHA, evidence, joint acceptance and remaining work to the assigned Project Lead. After settlement ask the user or assigned owner with builds authority to run `ab build complete SLUG --summary TEXT`. Retry preserves the summary. Never close a tracker ticket per change. Abort does not roll back landings. On abort identify landed changes and PRs needing manual follow-up.
 
 ## Default Build Lifecycle
 
@@ -48,14 +78,16 @@ When your build serves as an **Integration Branch** (child builds target your `a
   Avoid leaving uncommitted files or unnecessary write-access specialists running while children are ready to merge.
 - **React to child-landing wakes:** Each time a child merges into `ab/<slug>`, Autobuild updates your worktree `HEAD`, invalidates stale verification (`verify_status` -> `none`), and posts a landing notice with updated `(landed/total)` counts (excluding aborted children) mentioning `@lead:<slug>`.
   Update your build summary (`ab build update`) and pinned summary (`ab msg pin-summary`), and treat any in-flight or prior review, verification, or acceptance run as stale.
-- **Re-verify the integrated tree before final merge:** Once all non-aborted child builds have landed (or been aborted), run `ab verify` on the integrated `HEAD` (or spawn `coder` to fix any integration issues and verify), run integration `code-reviewer` and `tester` acceptance checks on the combined change, and only then request final merge from `@director` in `#merges`.
+- **Re-verify the integrated tree before final merge:** Once all consumers of this branch have landed or aborted, run `ab verify` on the integrated `HEAD` (or spawn `coder` to fix any integration issues and verify), run integration `code-reviewer` and `tester` acceptance checks on the combined change, and only then request final merge from `@director` in `#merges`.
 
 ## Autobuild Upgrade Builds
+
+Use this fast track for Tier 2 (customization overlap or files requiring judgment) and escalated mechanical upgrades. Tier 0/1 normally land without a build. When a ticket references a branch or PR, verify its repository, base and head SHA, reuse that work and PR, and address the escalation reason. If the head changed or the PR cannot be reused safely, escalate to the Director. Keep review and verification with the new binary.
 
 Two ticket titles start an upgrade build:
 
 - `Upgrade Autobuild to <version>` upgrades the installed `ab` itself, then (in a shared layout) merges its new skill defaults.
-  Mission Control's **Upgrade** button files it.
+  Mission Control files it on escalation.
 - `Upgrade Autobuild skills to <version>` merges new shared skill defaults after someone already upgraded `ab` by hand.
   The Director files it after an `Autobuild skill upgrade available` notice; personal skills never get one.
 
@@ -64,13 +96,13 @@ Both are fast-tracked: skip `planner`, `plan-reviewer` and `tester` unless the u
 
 ### `Upgrade Autobuild to <version>`
 
-The ticket body is deliberately minimal (current and target version, release notes link); the procedure is here.
+Read the release and any mechanical recovery details in the ticket before following this procedure.
 Your turns' `PATH` prefers the directory of the running `ab up` binary, so bare `ab` usually still runs the old version until `ab up` restarts.
 Call the new binary by an explicit path, written `<new-ab>` below, and check `<new-ab> --version` before relying on it.
 
 Read the layout in your prompt's `## Autobuild Setup` first.
 In a personal layout the build never touches skills: `.autobuild/skills/` is Git-ignored and lives in the main checkout, so any `ab skills upgrade` run here would edit the user's local files outside the build.
-The user upgrades them locally after the restart, prompted by a local notice.
+Startup applies clean changes locally after restart and reports unresolved edits to the user.
 
 1. Run `ab build update --stage coding`, then spawn `coder` (with the usual `Forge:` line) to:
    - detect how `ab` is installed here: the Autobuild npm package pinned in `package.json` (with bun, npm or pnpm), a global npm or bun install, Homebrew, a Rust-toolchain binary install, a standalone tarball, or something else;
@@ -124,6 +156,8 @@ In short:
 
 ## Pull Request Workflow (forge repos)
 
+On profiles inspect the selected repository’s forge settings and change record for each assignment. The following detection rule applies to checkout Builds.
+
 **Applies when** your prompt has a `## Forge` section (provider ≠ `local`).
 If it is missing (e.g. an interactive session), check `[forge] provider` in the primary config named in your prompt's `## Autobuild Setup`; if it is absent or `local`, use the local flow above and never push or open a PR.
 The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and the repo's `merge_policy`.
@@ -135,8 +169,8 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
   An explicit instruction like that always wins over the repo's provider.
 - **Push and open the PR** once verify and code review pass (or earlier as a draft if the repo's SOP prefers).
   You or `coder` run `git push -u origin ab/<slug>` (after any rebase or amend use `git push --force-with-lease origin ab/<slug>`; never a bare `--force`).
-  Then open it with `gh pr create --base <target> --head ab/<slug>`, with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a ticket reference (e.g. `Closes #N` when the tracker supports it).
-  Record it with `ab build update --pr <url>`.
+  Then open it with `gh pr create --base <target> --head ab/<slug>`, with a clear summary, verification evidence (`HEAD` SHA and Verify Receipt ID), and a neutral ticket reference (e.g. `Refs #N`).
+  Record it with `ab build update --change NAME --pr <url>`. For a sole change `ab build update --pr <url>` also works.
   Autobuild also auto-attaches a PR it finds for `ab/<slug>`.
 - **Only the verified `HEAD` may be the PR head.**
   `ab merge approve` checks the remote PR head against the verified SHA atomically; a `sha_mismatch` means "push the verified commit" (or re-verify after pulling remote changes).
@@ -154,7 +188,7 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
   Specialist SOPs carry the same rule with their own role, so `Forge:` hand-offs need not repeat it.
 - **Merge conflict / base changed** (`merge conflict detected`, `base branch changed`): spawn `reconciler` with a `Forge:` line telling it to force-with-lease push after its fresh verify.
 - **PR closed without merging:** decide whether to reopen it, open a new PR, or escalate.
-  **PR merged:** Autobuild finalizes the build automatically; take no action.
+  **PR merged:** Confirm that change settled and follow Named changes for completion.
 - **Merge request:** request merge in `#merges` only once CI is green, and include the PR URL and CI state alongside the usual evidence.
   If CI passes while the build is `ready_to_merge`, Autobuild posts `@director CI passed …` in `#merges` for you.
 - **Integration Branch child builds:** by default they get no PR and land locally into `ab/<parent>`, unless the Director or the repo's SOP asks for stacked PRs.
@@ -162,7 +196,7 @@ The `## Forge` section also shows the build's `Linked PR` (or `none yet`) and th
 
 ## Ticket References
 
-Format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`).
+For ambiguous IDs use `ab ticket show <id> --source <binding> --json` and copy the returned `ticket_ref` into the link target. For unique IDs format every ticket reference as an internal ticket link: `[<id>](ticket:<id>)`, or `[<id>: <short title>](ticket:<id>)` when a title helps (e.g. `[PROJ-123](ticket:PROJ-123)`, `[#42](ticket:#42)`, `[PROJ-123: Fix login](ticket:PROJ-123)`).
 Use it in channel messages, `#general` Briefing items (`NEEDS YOUR INPUT` / `FYI`), and ticket bodies.
 Mission Control renders these links as clickable and opens the ticket in its Tickets view; a bare `PROJ-123` or `#42` is not linked.
 
@@ -208,8 +242,8 @@ When their request needs a Director or user decision, escalate it as usual.
 
 ## Reactive Habits
 
-- **Maintain durable memory:** After each major milestone (plan approved, code review passed, etc.), update the channel summary with `ab msg pin-summary <build-channel> "..."` so future fresh turns stay crisp.
-- **Keep Build status accurate:** Always call `ab build update` when your stage, status, or blocker changes.
+- **Maintain durable memory in a checkout:** After each major milestone (plan approved, code review passed, etc.), update the channel summary with `ab msg pin-summary <build-channel> "..."` so future fresh turns stay crisp.
+- **Keep Build status accurate:** In a checkout call `ab build update` when your stage, status, or blocker changes.
 - **Answer DMs in the DM:** When the user DMs you, your prompt has a `## Direct Messages` section; reply with `ab msg post dm-lead-<slug> "..."` (the exact id is in that section).
   Keep it one-to-one (`@mentions` there wake nobody) and carry decisions that affect the build into your build channel (or `#merges` / `#escalations`), updating build state as usual.
 - **Use timers when waiting:** If you are waiting on a merge hold or external event, set a self-wake (`ab timer set --in 10m --note "..."`).
@@ -239,6 +273,10 @@ When their request needs a Director or user decision, escalate it as usual.
 - **Escalate only when genuinely blocked, with a recommendation:** Post to `#escalations` mentioning `@director` for cross-build issues, a broken target branch, repeated review or verify deadlock, budget limits, or a high-stakes/irreversible fork that established principles do not settle.
   Whenever you escalate a decision to `@director`, always state your recommended option and why, the realistic alternatives, and whether the choice is reversible — never pass a bare question up the chain.
 - **Do not self-certify or merge unilaterally:** Never implement the code yourself when `coder` should do it, and never merge directly into the target branch.
+
+## Contacting existing agents
+
+Use `@role` for a default instance or `@role:qualifier` for an existing helper. Contact keeps the recipient's own working directory. Keep Build specialist work on the Build spawn path. Standalone profile assignments cannot bypass job admission, writer gates or verification. See the guide's plain-folder recipe for user-managed assignments.
 
 ## Repository Customizations
 

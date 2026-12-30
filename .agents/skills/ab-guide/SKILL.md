@@ -6,12 +6,31 @@ description: Reference guide for Autobuild 2.0 as installed in this repository. 
 
 # Autobuild Guide (`ab-guide`)
 
+## Choose a setup
+
+A fresh `ab up` or `ab init` writes an [explicit roster](references/config.md#explicit-roster). Address the Project Lead as `@project-lead`. For a shared setup suggest a stable team address such as `shop-lead` before first use. Keep `lead` for Build Leads. Existing primaries retain their roles on repair and promotion.
+
+- Keep [one checkout](references/cookbook.md#one-checkout) for ordinary single-repository work. Default intake prepares one worktree.
+- Share portable roles and repository checks with [Shared Shop](references/cookbook.md#shared-shop). Bind checkout paths on each machine.
+- Combine sources and private roles with a [private multi-team Board](references/cookbook.md#private-multi-team-board). Select each shared definition once.
+- Contact a [singleton sysadmin](references/cookbook.md#singleton-sysadmin) for work in its fixed home. For a new instance in a caller-selected directory [delegate work in plain folders](references/cookbook.md#delegate-work-in-plain-folders).
+
+For an optional 2.0 roster conversion, follow [Migrate an existing Director](references/cookbook.md#migrate-an-existing-director). Ask for explicit selection before changing role configuration.
+
+Use the [inspection examples](references/cookbook.md#inspect-a-delivery-and-its-agents) to locate a ticket channel, inspect partial landings and check an agent’s directory and holds. In Mission Control use `I` for delivery or `A` for agents.
+
 Reference material for an agent helping someone configure, operate, customize, or migrate Autobuild 2.0 in this repository.
 This skill describes the system.
 It drives no build stage and changes no files on its own.
 
+For several Project Leads sharing a checkout see [Assign Project Leads](references/cookbook.md#assign-project-leads).
+
 If you read this file from a user-level install (`~/.agents/skills/ab-guide/`), also read `.autobuild/skills/ab-guide/SKILL.md` in the current repository when it exists.
 Its `## Repository Customizations` hold that repository's policy and take precedence.
+
+For a private roster, multiple directories or a plain folder, start with the [offline profile recipe](references/cookbook.md#preview-shop-and-private-docs-together). Check paths and origins before planning any handoff. Keep local instructions and private settings in their own directories.
+
+Follow the [live Board recipe](references/cookbook.md#run-a-board-outside-git) to start a headless Board and inspect selected checkouts. Finish active work and stop prior supervisors before transferring ownership.
 
 ## When to Use
 
@@ -87,6 +106,10 @@ ab up
   In a shared setup, re-run `ab init` after config changes so the `.claude/skills` links follow the configured runners.
 - `ab up` on a configured checkout starts the supervisor and the terminal UI; talk to the Director in `#general`.
 - Commit only shared files: `autobuild.toml`, and (recommended, so the team shares the same skills) `.agents/skills/` and `.claude/skills/`. Never commit `.autobuild/`.
+
+## Upgrading Autobuild
+
+Use `ab upgrade --dry-run` to preview a binary upgrade and `ab upgrade` to run it. Use `ab skills upgrade --plan` for a read-only classification. Tier 0 means every file is current. Tier 1 covers mechanical installs, removals, adoptions and clean merges limited to `## Repository Customizations`. Tier 2 covers other merges and any conflicted, blocked or released file. See `references/system.md` for local landing, ticketless PRs, manual installs and restart.
 
 ## Repository Customizations
 
