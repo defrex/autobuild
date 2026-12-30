@@ -219,10 +219,39 @@ fn timer_list_scopes_filters_and_cancel_round_trips() {
         .unwrap();
     let lead_t = lead.timer_set(1200, "check CI", None, None).unwrap();
     assert_eq!(lead_t.channel_id, "tl");
-    let other_t = director
+    for actor in ["director", "lead:tl"] {
+        let out = ab(
+            &root,
+            actor,
+            &[
+                "timer",
+                "set",
+                "--in",
+                "10m",
+                "--note",
+                "foreign",
+                "--target",
+                "@lead:other",
+            ],
+        );
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("own timers"),
+            "{out:?}"
+        );
+    }
+    let other_t = user
         .timer_set(300, "poke other", None, Some("lead:other"))
         .unwrap();
     assert_eq!(other_t.target, "lead:other");
+    for actor in ["director", "lead:tl"] {
+        let out = ab(&root, actor, &["timer", "cancel", &other_t.id]);
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("own timers"),
+            "{out:?}"
+        );
+    }
+    let own = lead.timer_set(600, "mine", None, Some("@lead:tl")).unwrap();
+    assert!(lead.timer_cancel(&own.id).unwrap());
 
     // Default scoping: own actor; `user` sees everything (ordered by fire_at).
     assert_eq!(
@@ -406,6 +435,11 @@ fn fallback_hold_timer_is_listed_as_such_refuses_cancel_and_stays_out_of_prompts
     );
 
     // Cancel refuses; the timer and the hold both remain unchanged.
+    let owner = ab(&root, "director", &["timer", "cancel", &hold_id]);
+    assert!(
+        !owner.status.success()
+            && String::from_utf8_lossy(&owner.stderr).contains("ab runner clear director")
+    );
     let out = ab(&root, "user", &["timer", "cancel", &hold_id]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);

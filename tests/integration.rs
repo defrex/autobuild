@@ -6842,6 +6842,7 @@ fn expired_setup_reuses_matching_work_without_replaying_commands() -> anyhow::Re
         if phase == "setup_running" {
             assert!(retry.unwrap_err().to_string().contains("setup_running"));
             assert!(svc.build_start(&ticket.id, None, None).is_err());
+            svc.dismiss_start(&slug, &svc.pending_start(&slug)?.attempt)?;
         } else {
             let b = retry?;
             assert_eq!(b.slug, slug);
@@ -6899,12 +6900,15 @@ setup="echo once >> calls; for i in $(seq 1 200); do test -e release && break; s
     let live = db.get_active_lease(&key)?.is_some();
     child.kill()?;
     child.wait()?;
-    fs::write(path.join("release"), "")?;
+    let attempt = svc.pending_start("interrupted")?.attempt;
     assert!(live, "setup reservation expired while creator was live");
     db.conn().execute(
         "UPDATE leases SET expires_at='2000' WHERE holder LIKE 'setup:%'",
         [],
     )?;
+    let err = svc.dismiss_start("interrupted", &attempt).err().unwrap();
+    fs::write(path.join("release"), "")?;
+    assert!(err.to_string().contains("creator still running"), "{err}");
     assert!(
         svc.build_start(&ticket.id, Some("interrupted"), None)
             .unwrap_err()
@@ -7598,5 +7602,105 @@ fn automatic_build_extended_to_two_waits_for_explicit_completion() -> anyhow::Re
     assert!(!result.effects_pending);
     assert_eq!(result.landed.len(), 2);
     assert_eq!(svc.ticket_show(&t.id)?.status, "done");
+    Ok(())
+}
+
+#[test]
+fn dismiss_failed_checkout_start_preserves_files_and_unlocks_ticket() -> anyhow::Result<()> {
+    let tmp = init_temp_repo("main");
+    let root = tmp.path();
+    write_config(
+        root,
+        "base_branch='main'\n[commands]\nsetup='echo ignored > .gitignore; echo keep > ignored; echo preserve > unexpected; echo secret-stderr >&2; exit 3'",
+    );
+    let svc = support::service_for_repo(root.into(), "user".into(), None)?;
+    svc.init(false)?;
+    let ticket = svc.ticket_create("Stranded", "Spec", "triage", None)?;
+    let run = |args: &[&str], ok: bool| {
+        let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{args:?}: {out:?}");
+        String::from_utf8(if ok { out.stdout } else { out.stderr }).unwrap()
+    };
+    for cmd in ["pending-start", "dismiss-start"] {
+        assert!(run(&["build", cmd, "--help"], true).contains("SLUG"));
+    }
+    let start = ["build", "start", &ticket.id, "--slug", "stuck"];
+    assert!(run(&start, false).contains("reconcile manually"));
+    let hint = run(&start, false);
+    assert!(
+        hint.contains("ab build pending-start stuck")
+            && hint.contains("ab build dismiss-start stuck --attempt")
+            && !hint.contains("secret-stderr"),
+        "{hint}"
+    );
+    let inspect = ["build", "pending-start", "stuck"];
+    // Admission persists a Board identity even for later unmanaged CLI calls.
+    let mut context = autobuild::context::RuntimeContext::legacy_for_up(root)?;
+    let _admission = context.admit(&[])?;
+    let child = context.identity.child(root.into(), Some("default".into()));
+    let text = run(&inspect, true);
+    assert!(text.contains("cleanup_failed") && !text.contains("secret-stderr"));
+    let json = run(&["--json", "build", "pending-start", "stuck"], true);
+    let p = &serde_json::from_str::<serde_json::Value>(&json)?["pending"];
+    assert_eq!(p.as_object().unwrap().len(), 6);
+    assert_eq!(p["branch"], "ab/stuck");
+    let path = Path::new(p["worktree_path"].as_str().unwrap());
+    let attempt = p["attempt"].as_str().unwrap();
+    let dismiss = [
+        "build",
+        "dismiss-start",
+        "stuck",
+        "--attempt",
+        attempt,
+        "--json",
+    ];
+    for args in [&inspect[..], &dismiss[..]] {
+        let mut cmd = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root);
+        child.apply(&mut cmd);
+        let out = cmd.env("AB_ACTOR", "user").args(args).output()?;
+        assert!(
+            !out.status.success()
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains("permission denied"),
+            "{out:?}"
+        );
+        for (key, value) in [
+            ("AB_ACTOR", "lead:other"),
+            ("AB_HOOK", "setup"),
+            ("AB_ROLE", "coder"),
+        ] {
+            let out = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), root)
+                .env(key, value)
+                .args(args)
+                .output()?;
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        }
+    }
+    assert!(
+        run(
+            &[
+                "build",
+                "dismiss-start",
+                "stuck",
+                "--attempt",
+                &uuid::Uuid::new_v4().to_string()
+            ],
+            false
+        )
+        .contains("stale")
+    );
+    let result: serde_json::Value = serde_json::from_str(&run(&dismiss, true))?;
+    assert_eq!(&result["dismissed"], p);
+    assert!(result["warnings"].to_string().contains("--slug FRESH"));
+    run(&dismiss, false);
+    assert_eq!(fs::read_to_string(path.join("ignored"))?, "keep\n");
+    assert_eq!(fs::read_to_string(path.join("unexpected"))?, "preserve\n");
+    assert!(git::branch_exists(root, "ab/stuck")?);
+    write_config(root, "base_branch='main'");
+    run(&["build", "start", &ticket.id, "--slug", "fresh"], true);
+    assert!(svc.open_board()?.get_build_by_slug("fresh")?.is_some());
     Ok(())
 }

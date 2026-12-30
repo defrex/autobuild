@@ -665,6 +665,15 @@ pub enum AgentCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum BuildCmd {
+    /// Inspect a pending checkout start by slug, including the attempt UUID and any Git resources
+    PendingStart { slug: String },
+    /// Dismiss a stranded checkout setup or rollback. Leaves Git, files and tracker untouched
+    DismissStart {
+        slug: String,
+        /// Exact UUID from build pending-start. Inspect preserved resources before retrying
+        #[arg(long)]
+        attempt: String,
+    },
     /// Start a build and wake its Lead. Checkouts create a Git branch and worktree unless --plan-first
     Start {
         /// Start coordination without creating a branch or worktree (default on profiles)
@@ -692,7 +701,7 @@ pub enum BuildCmd {
     },
     /// Show detailed build state, latest receipt, and specialist jobs
     Show { slug: Option<String> },
-    /// Update build status, stage, summary, or blocker
+    /// Update build fields or PR linkage. Assigned write specialists can edit PR linkage only
     Update {
         #[arg(long)]
         build: Option<String>,
@@ -846,6 +855,7 @@ pub enum TimerCmd {
         note: String,
         #[arg(long)]
         channel: Option<String>,
+        /// Target address (only user can target another instance)
         #[arg(long)]
         target: Option<String>,
     },
@@ -858,7 +868,7 @@ pub enum TimerCmd {
         #[arg(long)]
         target: Option<String>,
     },
-    /// Cancel a pending timer
+    /// Cancel your own pending timer (user may cancel other targets, fallback holds are protected)
     Cancel { id: String },
 }
 

@@ -1,7 +1,10 @@
 //! Provision the compatibility change under a durable reservation. Ownership is
 //! evidenced by the attempt-specific branch reflog and the worktree directory pin.
 use super::*;
-use crate::board::{assignments::Pin, coordination::Reservation};
+use crate::board::{
+    assignments::Pin,
+    coordination::{PendingStart, Reservation},
+};
 use crate::worktree_lock::WorktreeLock;
 use anyhow::ensure;
 
@@ -253,5 +256,73 @@ impl Provision<'_> {
             ])?;
         }
         Ok(())
+    }
+}
+
+pub(super) fn lock(board: &Board, attempt: &str) -> Result<WorktreeLock> {
+    uuid::Uuid::parse_str(attempt).context("invalid start attempt UUID")?;
+    let path = board.path().with_file_name(format!("start-{attempt}.lock"));
+    WorktreeLock::try_acquire_path(&path)?.context("start creator still running")
+}
+
+impl Service {
+    fn start_owner(&self, board: &Board) -> Result<Option<String>> {
+        ensure!(!self.hook, "permission denied: hook");
+        ensure!(
+            !self.profile_tracker(),
+            "start recovery requires a checkout"
+        );
+        if self.human() && !self.managed_context {
+            return Ok(None);
+        }
+        let i = self.verified_instance_on(board)?;
+        ensure!(
+            i.kind == "director",
+            "permission denied: Project Lead required"
+        );
+        if let Some(rs) = &self.config.roster {
+            ensure!(
+                rs.get(self.config.declared_role(&i))
+                    .is_some_and(|r| r.allow.iter().any(|g| g == "builds" || g == "*")),
+                "permission denied: builds required"
+            );
+            self.pinned_grant_on(board, &i, "builds")?;
+        } else {
+            ensure!(
+                self.actor == "director",
+                "permission denied: Director required"
+            );
+        }
+        Ok(Some(i.id))
+    }
+
+    fn inspect_start(&self, board: &Board, slug: &str) -> Result<PendingStart> {
+        let owner = self.start_owner(board)?;
+        let p = board.pending_start(slug)?;
+        ensure!(
+            owner.is_none() || owner == p.owner,
+            "permission denied: assigned Project Lead required"
+        );
+        Ok(p)
+    }
+
+    pub fn pending_start(&self, slug: &str) -> Result<PendingStart> {
+        self.inspect_start(&self.open_board()?, slug)
+    }
+
+    pub fn dismiss_start(&self, slug: &str, attempt: &str) -> Result<PendingStart> {
+        let board = self.open_board()?;
+        let p = self.inspect_start(&board, slug)?;
+        ensure!(p.attempt == attempt, "stale start attempt, inspect again");
+        let _lock = lock(&board, attempt)?;
+        board.dismiss_start(&p, |current| {
+            let owner = self.start_owner(&board)?;
+            ensure!(
+                owner.is_none() || owner == current.owner,
+                "permission denied: assigned Project Lead required"
+            );
+            Ok(())
+        })?;
+        Ok(p)
     }
 }

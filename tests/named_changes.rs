@@ -684,6 +684,11 @@ commands=['echo web-sentinel; exit 12']
         assert_eq!(out.status.success(), success, "{args:?} {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
+    run(&["build", "pending-start", "shop"], false);
+    run(
+        &["build", "dismiss-start", "shop", "--attempt", "unknown"],
+        false,
+    );
     run(&["verify", "--build", "shop"], false);
     run(&["verify", "--build", "shop", "--change", "unknown"], false);
     run(

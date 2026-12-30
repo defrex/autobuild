@@ -36,6 +36,12 @@ Start a coordination-only node first. Start each child independently, using its 
 
 A root Build takes an explicit Project Lead, the calling Project Lead, or the sole candidate for a human. An independent intake agent must name the owner. Subtickets inherit the same-source parent’s active owner or unambiguous historical owner across branches. Explicit selection overrides inheritance. A disabled or ambiguous parent requires selection. Only the human or the assigned Project Lead with the relevant grant may approve or complete merges and increase budgets.
 
+### Recover a checkout start
+
+Inspect the slug in the error with `ab build pending-start SLUG`. Retry resumable phases with the identical request. For `setup_running`, `rolling_back` or `cleanup_failed`, confirm the creator has stopped, inspect any preserved branch and files including ignored and untracked files, and reconcile uncertain tracker writes. The user or assigned Project Lead with `builds` authority can then run `ab build dismiss-start SLUG --attempt UUID`. Dismissal releases the pending reservation without replaying setup, removing Git resources or changing the ticket. Fix setup and retry the same ticket with `--slug FRESH`. Reuse the old slug only after securing work and clearing any conflicting resources.
+
+### Ticket ownership
+
 A tracker’s `project_lead` receives its ready notices and supplies the default root owner. A child inherits the owner of its same-source parent. An explicit `--project-lead` at start overrides that choice. Retries keep the ticket conversation and pin, create a new attempt slug and Lead, and leave retired instances’ DMs and wakes with those instances. Check the channel returned by start.
 
 The SOP below remains the one-repo recipe. Read Director as the assigned Project Lead, and Git operations as applying to the selected change. The channel is the collaboration space for the whole ticket.

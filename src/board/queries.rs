@@ -4574,8 +4574,28 @@ impl Board {
     /// that backs the active Director fallback hold (nothing changes), otherwise cancels the timer
     /// if it is still pending.
     pub fn cancel_timer_checked(&mut self, id: &str) -> Result<TimerCancel> {
+        self.cancel_timer_for(id, None)
+    }
+
+    pub(crate) fn cancel_timer_for(
+        &mut self,
+        id: &str,
+        owner: Option<&str>,
+    ) -> Result<TimerCancel> {
         let now = now_rfc3339();
         let tx = self.write_tx()?;
+        if let Some(owner) = owner {
+            let foreign = tx
+                .prepare(
+                    "SELECT 1 FROM timers WHERE id=? AND status='pending'
+                 AND coalesce(target_instance_id,target)<>?",
+                )?
+                .exists(params![id, owner])?;
+            anyhow::ensure!(
+                !foreign,
+                "permission denied: agents may only cancel their own timers"
+            );
+        }
         if tx.prepare("SELECT 1 FROM leases WHERE resource LIKE '%:fallback-hold' AND expires_at>? AND holder='timer:'||?")?.exists(params![now,id])?{
             return Ok(TimerCancel::FallbackHold);
         }
