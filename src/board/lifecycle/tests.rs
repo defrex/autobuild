@@ -1952,6 +1952,8 @@ fn job_txn_merged_build_queued_resume_is_cancelled_without_wake() {
 #[test]
 fn visibility_markers_cover_every_lineage_mode_and_turn_state() {
     let job = |mode: Option<&str>, prev: Option<&str>| SpecialistJob {
+        instance_id: String::new(),
+        change_id: None,
         id: "job_b".into(),
         retry_mode: mode.map(str::to_string),
         retry_of_job_id: prev.map(str::to_string),
@@ -3029,4 +3031,88 @@ fn alias_lease_backout_and_finished_turn_lookup_use_owner() {
             .id,
         "past"
     );
+}
+
+#[test]
+fn physical_writer_survives_expiry_replacement_and_hold() -> Result<()> {
+    let (dir, mut board) = temp_board();
+    let path = dir.path().join("target");
+    std::fs::create_dir(&path)?;
+    let build = board.create_build(
+        "alpha",
+        None,
+        "main",
+        "ab/alpha",
+        path.to_str().unwrap(),
+        None,
+        2,
+    )?;
+    board.take_over_supervisor_lease(None, "sup|me", 60)?;
+    let mut f = Fixture {
+        _dir: dir,
+        board,
+        build_id: build.id,
+    };
+    let job = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "one", true, false)?;
+    let other = f
+        .board
+        .enqueue_specialist_job(&f.build_id, "coder", None, "two", true, true)?;
+    let key = f.board.job_target(&job.id)?.resource.unwrap();
+    launch_job(&mut f, &job, "first", None);
+    f.board.conn().execute(
+        "UPDATE leases SET expires_at='2000' WHERE holder=?",
+        [&job.id],
+    )?;
+    assert!(!f.board.acquire_lease(&key, "foreign", 60)?);
+    let attempt = |f: &mut Fixture| {
+        f.board.launch_turn(&LaunchSpec {
+            capture: None,
+            review_turns_interval: 0,
+            turn_id: "second",
+            actor: "coder:alpha",
+            build_id: Some(&f.build_id),
+            runner: "claude",
+            model: None,
+            transcript_path: "test",
+            supervisor_holder: GUARD,
+            lease_holder: None,
+            resumed_from_turn_id: None,
+            runner_session_id: None,
+            session_source: None,
+            prompt_delivery: None,
+            claimed_wake_ids: &[],
+            specialist: Some(SpecialistLaunch {
+                job_id: &other.id,
+                write_lease: None,
+            }),
+            resume: None,
+        })
+    };
+    assert!(matches!(
+        attempt(&mut f)?,
+        Err(LaunchRefusal::WriteLeaseBusy)
+    ));
+    std::fs::rename(&path, path.with_extension("original"))?;
+    std::fs::create_dir(&path)?;
+    f.board.place_hold("first", "unknown", GUARD)?;
+    assert_eq!(
+        f.board.get_active_lease(&key)?.unwrap().holder,
+        "orphan-hold:first"
+    );
+    assert!(matches!(attempt(&mut f)?, Err(LaunchRefusal::Held(_))));
+    complete(&mut f, "first", TurnOutcome::Succeeded, None);
+    assert!(f.board.get_active_lease(&key)?.is_none());
+    assert!(matches!(
+        attempt(&mut f)?,
+        Err(LaunchRefusal::TargetUnavailable)
+    ));
+    assert_eq!(f.board.get_build_by_slug("alpha")?.unwrap().turns_used, 1);
+    std::fs::remove_dir(&path)?;
+    std::fs::rename(path.with_extension("original"), &path)?;
+    attempt(&mut f)?.unwrap();
+    f.board.release_lease(&key, Some(&job.id))?;
+    assert_eq!(f.board.get_active_lease(&key)?.unwrap().holder, other.id);
+    Ok(())
 }

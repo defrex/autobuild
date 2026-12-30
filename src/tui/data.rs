@@ -2434,6 +2434,7 @@ mod tests {
             status: status.to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             processed_at: None,
+            specialist_job_id: None,
             claimed_by_turn_id: turn.map(str::to_string),
         }
     }

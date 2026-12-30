@@ -346,6 +346,8 @@ pub struct BuildRunnerOverridesView {
 /// Options for [`Service::spawn_specialist_opts`] (`ab spawn`).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions<'a> {
+    pub change: Option<&'a str>,
+    pub dir: Option<&'a Path>,
     pub prompt: Option<&'a str>,
     pub thread_id: Option<i64>,
     pub build: Option<&'a str>,
@@ -878,7 +880,31 @@ impl Service {
         actor: String,
     ) -> Result<Self> {
         let (repo_root, config) = ctx.current().tracker_config(name)?;
-        Ok(Self {
+        Ok(Self::profile_service(ctx, actor, repo_root, config))
+    }
+    pub fn for_profile_spawn(ctx: &crate::context::RuntimeContext, actor: String) -> Self {
+        let p = ctx.current();
+        let mut service = Self::profile_service(
+            ctx,
+            actor,
+            p.state_dir.clone(),
+            config::Config {
+                runtime: p.runtime.clone(),
+                roster: Some(p.roster.clone()),
+                channels: p.channels.clone(),
+                ..Default::default()
+            },
+        );
+        service.build_context = env_nonempty("AB_BUILD");
+        service
+    }
+    fn profile_service(
+        ctx: &crate::context::RuntimeContext,
+        actor: String,
+        repo_root: PathBuf,
+        config: config::Config,
+    ) -> Self {
+        Self {
             _ownership: None,
             checkouts: ctx.identity.checkouts.values().cloned().collect(),
             identity: Some(ctx.identity.clone()),
@@ -893,7 +919,7 @@ impl Service {
             briefing_channel: "general".into(),
             forge_rpc_timeouts: None,
             state_home: None,
-        })
+        }
     }
     pub fn profile_tracker(&self) -> bool {
         self.identity.as_ref().is_some_and(|i| i.profile.is_some())
@@ -4239,6 +4265,8 @@ impl Service {
                 prompt,
                 thread_id,
                 build: slug,
+                change: None,
+                dir: None,
                 force,
                 fresh,
                 runner_override: None,
@@ -4258,7 +4286,10 @@ impl Service {
         opts: &SpawnOptions<'_>,
     ) -> Result<SpecialistJob> {
         self.require_capability("spawn", "spawn a specialist", true)?;
-        if !skills::is_valid_specialist(role) && self.config.custom_specialist(role).is_none() {
+        if self.config.roster.is_none()
+            && !skills::is_valid_specialist(role)
+            && self.config.custom_specialist(role).is_none()
+        {
             bail!(
                 "invalid specialist role `{role}`; expected one of: {}",
                 skills::SPECIALIST_ROLES.join(", ")
@@ -4287,13 +4318,29 @@ impl Service {
         if !self.legacy_specialist_grant("spawn") {
             self.require_owner(&resolved, true)?;
         }
-        let write_access = if let Some(custom) = self.config.custom_specialist(role) {
+        let declared = self.config.roster.as_ref().and_then(|rs| rs.get(role));
+        if declared.is_some()
+            && let Some(turn) = &self.turn_id
+        {
+            anyhow::ensure!(!board.conn().prepare("SELECT 1 FROM turn_bindings WHERE turn_id=? AND NOT EXISTS(SELECT 1 FROM json_each(grants) WHERE value IN ('spawn','*'))")?.exists([turn])?,"permission denied: spawn grant required");
+        }
+        let write_access = if let Some(r) = declared {
+            r.write_access
+        } else if let Some(custom) = self.config.custom_specialist(role) {
             skills::load_custom_skill(&self.layout, role, custom)?;
             custom.write_access.unwrap_or(false)
         } else {
             skills::specialist_requires_write_access(role)
         };
-        let latest = board.latest_job_for_role(&build.id, role)?;
+        let change = crate::board::specialists::select(board.conn(), &build.id, opts.change)?;
+        let cid = change.as_ref().map(|c| c.id.as_str());
+        let selection = crate::board::specialists::Selection {
+            name: opts.change,
+            dir: opts.dir,
+            grants: declared.map(|r| r.allow.as_slice()),
+            expected: Some(cid),
+        };
+        let latest = board.latest_selected_job(&build.id, role, cid)?;
         let mut override_note = String::new();
         let (job, note) = match latest.filter(|l| l.status == "interrupted") {
             Some(prev) => {
@@ -4326,7 +4373,11 @@ impl Service {
                         ),
                     }
                 };
-                let job = board.enqueue_specialist_job_with_lineage(
+                anyhow::ensure!(
+                    prev.write_access == write_access,
+                    "retry write access changed"
+                );
+                let job = board.enqueue_selected(
                     &build.id,
                     role,
                     thread,
@@ -4336,6 +4387,7 @@ impl Service {
                     Some((&prev.id, mode)),
                     prompt.is_some(),
                     request.as_ref(),
+                    selection,
                 )?;
                 let verb = match mode {
                     RetryMode::Resume => "resumes",
@@ -4349,7 +4401,7 @@ impl Service {
                         "--prompt is required: the latest `{role}` job is not interrupted, so there is nothing to continue"
                     );
                 };
-                let job = board.enqueue_specialist_job_with_lineage(
+                let job = board.enqueue_selected(
                     &build.id,
                     role,
                     thread_id,
@@ -4359,6 +4411,7 @@ impl Service {
                     None,
                     false,
                     opts.runner_override.as_ref(),
+                    selection,
                 )?;
                 (job, String::new())
             }
@@ -4372,8 +4425,8 @@ impl Service {
             job.thread_id,
             &self.actor,
             &format!(
-                "Queued specialist `{role}` ({}){note}{override_note}.",
-                job.id
+                "Queued specialist `{role}` ({}){note}{override_note}. Instance `{}`, Build `{}`, change `{}`. ",
+                job.id,job.instance_id,job.build_id,job.change_id.as_deref().unwrap_or("none")
             ),
             &[],
             PostOptions {
@@ -5057,8 +5110,7 @@ impl Service {
         #[cfg(unix)]
         let _parent_lock = match (&parent_build, &parent_write_lease) {
             (Some(parent), Some(pw_lease)) => {
-                match crate::worktree_lock::WorktreeLock::try_acquire(&self.repo_root, &parent.slug)
-                {
+                match crate::worktree_lock::WorktreeLock::parent(&board, &self.repo_root, parent) {
                     Ok(Some(lock)) => {
                         lock.mark_in_process(git::LOCAL_MERGE_HOLDER);
                         Some(lock)

@@ -123,15 +123,27 @@ impl Reconciler<'_> {
     /// dispatch-time recheck does; config alone would misjudge a turn launched on an override.
     fn resume_ctx(&self, board: &Board, turn: &TurnRun) -> Result<Option<ResumeContext>> {
         if let Some(profile) = self.profile {
-            let Some(i) = board.instance(&turn.actor)? else {
+            let job = board.job_for_turn(&turn.id)?;
+            let Some(i) = board.instance(job.as_ref().map_or(&turn.actor, |j| &j.instance_id))?
+            else {
                 return Ok(None);
             };
             let Some(r) = profile.roster.get(&i.role) else {
                 return Ok(None);
             };
+            let runner = if let Some(j) = job {
+                board
+                    .preview_effective_runner(
+                        &RunnerTarget::build(&j.role, &j.build_id, j.spawn_override.as_ref()),
+                        &r.launch,
+                    )?
+                    .runner
+            } else {
+                r.launch.clone()
+            };
             return Ok(Some(resume_context_for(
                 self.config,
-                &r.launch,
+                &runner,
                 Path::new(&i.home),
             )));
         }

@@ -137,6 +137,7 @@ pub fn scrub(cmd: &mut Command) {
     for key in MANAGED.iter().chain(crate::restart::LAUNCH_ENV_VARS) {
         cmd.env_remove(key);
     }
+    cmd.env_remove("AB_CHANGE_ID").env_remove("AB_INSTANCE_ID");
     cmd.env_remove("AB_HOOK").env_remove("AB_EVENT");
 }
 pub fn legacy_child(cmd: &mut Command, root: &Path, home: &Path) -> Result<()> {
@@ -485,6 +486,65 @@ impl RuntimeContext {
                 let db = board::open_read_only(&id.db())?;
                 let turn = field("AB_TURN_ID")?;
                 let actor = field("AB_ACTOR")?;
+                if let Some(j) = board::instances::running_job(&db, &actor, Some(&turn))? {
+                    let slug = field("AB_BUILD")?;
+                    board::assignments::check_build_turn(
+                        &db,
+                        &actor,
+                        &field("AB_ROLE")?,
+                        &turn,
+                        &home,
+                        Some(&slug),
+                    )?;
+                    let expected=db.query_row(
+                        "SELECT j.change_id,c.repository_id,c.branch,c.target_branch
+                         FROM specialist_jobs j LEFT JOIN changes c ON c.id=j.change_id AND c.build_id=j.build_id
+                         WHERE j.turn_id=?",
+                        [&turn],|r|Ok((
+                            r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,
+                            r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?
+                        ))
+                    )?;
+                    ensure!(
+                        inside
+                            && field("AB_INSTANCE_ID")? == j.instance
+                            && env::var("AB_CHANGE_ID").ok() == expected.0
+                            && env::var("AB_BUILD_BRANCH").ok() == expected.2
+                            && env::var("AB_TARGET_BRANCH").ok() == expected.3,
+                        "mismatched specialist target"
+                    );
+                    let common = git::common_dir(&home).ok();
+                    ensure!(
+                        git::common_dir(&cwd).ok() == common,
+                        "nested foreign Git checkout"
+                    );
+                    let key = id.checkouts.iter().find(|(_, r)| {
+                        Some(&r.common_dir) == common.as_ref()
+                            && r.common_dir.to_str() == expected.1.as_deref()
+                    });
+                    ensure!(bound == key.is_some(), "invalid specialist checkout");
+                    if let Some((name, binding)) = key {
+                        ensure!(
+                            field("AB_REPO")? == *name
+                                && absolute("AB_REPO_ROOT")? == binding.main_root
+                                && repo.is_none_or(|n| n == name),
+                            "conflicting specialist checkout"
+                        );
+                        selected = Some(name.clone());
+                    } else {
+                        ensure!(!checkout && repo.is_none(), "unbound specialist");
+                    }
+                    self.selected = selected;
+                    return Ok(());
+                }
+                ensure!(
+                    env::var_os("AB_CHANGE_ID").is_none()
+                        && env::var_os("AB_INSTANCE_ID").is_none()
+                        && !db
+                            .prepare("SELECT 1 FROM specialist_jobs WHERE turn_id=?")?
+                            .exists([&turn])?,
+                    "stale specialist turn"
+                );
                 let pinned_lead=db.prepare(
                     "SELECT 1 FROM instances i JOIN instance_home_pins p ON p.instance_id=i.id
                      WHERE i.kind='lead' AND (i.id=? OR i.id=(SELECT instance_id FROM turn_runs WHERE id=?))"
@@ -725,10 +785,10 @@ impl RuntimeContext {
                     .conn()
                     .prepare("SELECT 1 WHERE
                         (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-                         ('turn_bindings','start_intents','change_intents','change_origins','change_history'))=5
+                         ('turn_bindings','start_intents','change_intents','change_origins','change_history','specialist_targets'))=6
                         AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guard_builds_INSERT'
-                                   AND sql LIKE '%ab_change_writer_v4()%')")?
+                                   AND sql LIKE '%ab_change_writer_v5()%')")?
                     .exists([])?,
                 "run ab --profile {} up to upgrade this Board",
                 path.display()

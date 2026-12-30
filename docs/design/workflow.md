@@ -2,11 +2,15 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Parallel assignments
+
+Assign independent specialists to named changes in the same ticket channel. Use `--change` again for retries and reviews. While the job runs, its own Build-channel updates including `@lead` stay quiet. Other authors and escalations retain normal routing. Each terminal job wakes the Lead independently, so check peer status before proceeding.
+
 ### Extend a live Build
 
 The user, assigned Project Lead with builds authority or active Build Lead can add a named change. Keep the original ticket claim, channel, Lead home, completion mode and existing evidence. Select a local target distinct from the change branch. Creation defaults the base to the target. Registration accepts an attached linked worktree even when dirty or diverged. An explicit base records a resolved commit without an ancestry requirement. An omitted registration base stays unknown. Registration runs no setup. Only initial `--take-ownership` opts into later Git cleanup.
 
-Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort, specialist scheduling and merge.
+Pending creation blocks landing and writer launch. Inspect with `ab worktree list`. Retry the same safe request or ask the user or assigned Project Lead to dismiss an abandoned attempt. Dismissal and supported single-change or planning aborts leave pending Git resources for manual inspection. Profiles and multi-change Builds retain their existing limits on abort and merge.
 
 ### Choosing the intake recipe
 

@@ -226,6 +226,8 @@ If creation stops, read `pending` and inspect the files and refs. Retry identica
 
 ## Specialists and Timers
 
+Use `ab spawn ROLE --build SLUG --change NAME --prompt TEXT` in a checkout or profile. Omit `--build` when `AB_BUILD` is set. A sole change is implicit. Otherwise select a change for writes. Unselected readers use the Lead home. `--dir PATH` pins a different launch home while keeping the same Git target. Use the same change on retries. `--force` allows duplicate jobs but writers to the same worktree still wait. JSON returns the job, instance, Build and change IDs.
+
 ```sh
 ab spawn planner --prompt "<assignment>"
 ab spawn coder --prompt "<assignment>" --force

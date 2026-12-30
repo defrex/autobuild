@@ -56,7 +56,7 @@ pub struct Change {
     pub landing_state: String,
 }
 
-fn row(r: &Row<'_>) -> rusqlite::Result<Change> {
+pub(super) fn row(r: &Row<'_>) -> rusqlite::Result<Change> {
     Ok(Change {
         id: r.get("id")?,
         build_id: r.get("build_id")?,
@@ -269,7 +269,7 @@ pub(super) fn current(db: &Connection) -> Result<bool> {
       AND (SELECT count(*) FROM pragma_foreign_key_list('verify_receipts') WHERE \"table\"='changes')=3
       AND (SELECT count(*) FROM pragma_index_list('changes') i WHERE \"unique\" AND (SELECT group_concat(name) FROM pragma_index_info(i.name)) IN ('build_id,name','id,build_id,repository_id'))=2
       AND NOT EXISTS(SELECT 1 FROM sqlite_schema t WHERE t.type='table' AND t.name NOT LIKE 'sqlite_%'
-        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v4()%')<>3)")?.exists([])?)
+        AND (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger' AND g.tbl_name=t.name AND g.name IN ('guard_'||t.name||'_INSERT','guard_'||t.name||'_UPDATE','guard_'||t.name||'_DELETE') AND g.sql LIKE '%ab_change_writer_v5()%')<>3)")?.exists([])?)
 }
 
 const MOVED: &[&str] = &[
@@ -778,7 +778,7 @@ mod tests {
                 db.execute("DELETE FROM leases", [])
                     .unwrap_err()
                     .to_string()
-                    .contains("ab_change_writer_v4")
+                    .contains("ab_change_writer_v5")
             );
         }
         // Frozen downgrade DDL common to the pre-instance and v2 migrations.

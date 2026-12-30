@@ -20,17 +20,29 @@ WHEN NEW.lifecycle='retired' AND NEW.kind!='chat' BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS instance_job AFTER INSERT ON specialist_jobs BEGIN
  INSERT INTO instances(id,kind,role,address,home,lifecycle,build_id,assignment_id)
- SELECT NEW.role||':'||NEW.id,'specialist',NEW.role,NEW.role||':'||NEW.id,NULLIF(coalesce(b.worktree_path,i.home),''),
+ SELECT NEW.role||':'||NEW.id,'specialist',NEW.role,NEW.role||':'||NEW.id,NULLIF(coalesce(NEW.launch_home,(SELECT worktree_path FROM changes WHERE id=NEW.change_id),i.home),''),
  'active',b.id,NEW.id FROM build_compat b JOIN instances i ON i.id=b.lead_instance_id WHERE b.id=NEW.build_id AND NEW.retry_of_job_id IS NULL;
+ -- Legacy direct inserts omit launch_home. Only a sole change can bind a writer.
+ UPDATE specialist_jobs SET change_id=CASE
+   WHEN NEW.launch_home IS NULL AND NEW.change_id IS NULL AND NEW.write_access
+   THEN (SELECT change_id FROM build_compat WHERE id=NEW.build_id)
+   ELSE NEW.change_id END WHERE id=NEW.id;
  UPDATE specialist_jobs SET instance_id=CASE WHEN NEW.retry_of_job_id IS NULL
  THEN NEW.role||':'||NEW.id ELSE (SELECT instance_id FROM specialist_jobs
- WHERE id=NEW.retry_of_job_id AND role=NEW.role AND build_id=NEW.build_id) END WHERE id=NEW.id;
+ WHERE id=NEW.retry_of_job_id AND role=NEW.role AND build_id=NEW.build_id
+ AND change_id IS (SELECT change_id FROM specialist_jobs WHERE id=NEW.id)
+ AND write_access=NEW.write_access) END WHERE id=NEW.id;
  SELECT RAISE(ABORT,'invalid instance retry lineage') WHERE
  (SELECT instance_id FROM specialist_jobs WHERE id=NEW.id) IS NULL;
- SELECT RAISE(ABORT,'writer requires exactly one matching change') WHERE NEW.write_access AND NOT EXISTS(
- SELECT 1 FROM specialist_jobs j JOIN instances i ON i.id=j.instance_id JOIN build_compat b ON b.id=j.build_id
- WHERE j.id=NEW.id AND i.home=b.worktree_path);
+ SELECT RAISE(ABORT,'invalid specialist change') WHERE
+ (NEW.write_access AND (SELECT change_id FROM specialist_jobs WHERE id=NEW.id) IS NULL) OR (NEW.change_id IS NOT NULL AND NOT EXISTS(
+ SELECT 1 FROM changes WHERE id=NEW.change_id AND build_id=NEW.build_id));
 END;
+CREATE TRIGGER instance_job_fixed BEFORE UPDATE ON specialist_jobs WHEN
+ OLD.instance_id IS NOT NULL AND (NEW.instance_id IS NOT OLD.instance_id OR NEW.change_id IS NOT OLD.change_id
+ OR NEW.build_id!=OLD.build_id OR NEW.role!=OLD.role OR NEW.write_access!=OLD.write_access
+ OR NEW.retry_of_job_id IS NOT OLD.retry_of_job_id OR NEW.launch_home IS NOT OLD.launch_home)
+BEGIN SELECT RAISE(ABORT,'cannot rebind specialist'); END;
 CREATE TRIGGER IF NOT EXISTS instance_job_turn AFTER UPDATE OF turn_id ON specialist_jobs
 WHEN NEW.turn_id IS NOT NULL BEGIN
  UPDATE turn_runs SET instance_id=NEW.instance_id WHERE id=NEW.turn_id;
@@ -65,3 +77,5 @@ CREATE TRIGGER IF NOT EXISTS owner_update BEFORE UPDATE ON builds
 WHEN NEW.project_lead_instance_id IS NULL OR NEW.project_lead_instance_id IS NOT OLD.project_lead_instance_id BEGIN
  SELECT RAISE(ABORT,'immutable Project Lead');
 END;
+CREATE TRIGGER instance_target_fixed BEFORE UPDATE ON specialist_targets
+BEGIN SELECT RAISE(ABORT,'cannot rebind specialist target'); END;

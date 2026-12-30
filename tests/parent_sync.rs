@@ -542,12 +542,16 @@ fn end_coder_turn(root: &Path, turn_id: &str) {
             [turn_id],
         )
         .unwrap();
-    b.conn()
+    // Model completion of the linked job, including both of its writer claims.
+    let released = b
+        .conn()
         .execute(
-            "DELETE FROM leases WHERE resource = 'worktree-write:parent'",
-            [],
+            "DELETE FROM leases WHERE resource LIKE 'worktree-write:%'
+         AND holder=(SELECT id FROM specialist_jobs WHERE turn_id=?)",
+            [turn_id],
         )
         .unwrap();
+    assert_eq!(released, 2);
 }
 
 #[test]

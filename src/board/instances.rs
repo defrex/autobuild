@@ -320,6 +320,12 @@ pub(super) fn register(db: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_INNOCUOUS,
         |_| Ok(1),
     )?;
+    db.create_scalar_function(
+        "ab_change_writer_v5",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
     super::coordination::register(db, None)?;
     Ok(())
 }
@@ -385,7 +391,7 @@ pub(super) fn schema_current(db: &Connection) -> Result<bool> {
          WHERE t.name='instance_chat'
             OR (t.type='table' AND t.name NOT LIKE 'sqlite_%' AND
                (SELECT count(*) FROM sqlite_schema g WHERE g.type='trigger'
-                AND g.tbl_name=t.name AND g.name GLOB 'guard_*' AND g.sql LIKE '%ab_change_writer_v4()%')!=3)",
+                AND g.tbl_name=t.name AND g.name GLOB 'guard_*' AND g.sql LIKE '%ab_change_writer_v5()%')!=3)",
         )?
         .exists([])?;
     if missing {
@@ -485,6 +491,7 @@ pub(super) fn migrate(
     if profile {
         db.execute("UPDATE board_routing SET intake=NULL, explicit=0", [])?;
     }
+    super::specialists::migrate(db)?;
     db.execute_batch(include_str!("instances.sql"))?;
     let conflict = db
         .prepare(
@@ -531,7 +538,7 @@ pub(super) fn guard_table(db: &Connection, table: &str) -> Result<()> {
         "invalid table name"
     );
     for op in ["INSERT", "UPDATE", "DELETE"] {
-        db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v4(); END;"))?;
+        db.execute_batch(&format!("DROP TRIGGER IF EXISTS guard_{table}_{op}; CREATE TRIGGER guard_{table}_{op} BEFORE {op} ON {table} BEGIN SELECT ab_change_writer_v5(); END;"))?;
     }
     Ok(())
 }

@@ -1813,10 +1813,30 @@ ab msg post "$AB_BUILD" "Planning from $PWD"
 }
 
 fn shop() -> (tempfile::TempDir, String) {
+    shop_with_coders(0)
+}
+fn shop_with_coders(cap: usize) -> (tempfile::TempDir, String) {
     let tmp = planning_profile();
     let root = tmp.path();
     let file = root.join("profile.toml");
     let mut config = fs::read_to_string(&file).unwrap();
+    if cap > 0 {
+        config = config.replace(
+            "max_concurrent_turns = 1",
+            &format!("max_concurrent_turns = {cap}"),
+        );
+        config.push_str(
+            r#"
+[inline.roles.coder]
+kind="specialist"
+assignment_only=true
+instantiable=true
+write_access=true
+runner="claude"
+prompt="Follow the selected checkout instructions."
+"#,
+        );
+    }
     config.push_str("\n[checkouts]\napi='api'\nweb='web'\nmobile='mobile'\n");
     for repo in ["api", "web", "mobile"] {
         let path = root.join(repo);
@@ -2041,4 +2061,223 @@ fn profile_hook_can_inspect_but_cannot_mutate_worktrees() {
             "{out:?}"
         );
     }
+}
+
+#[test]
+fn concurrent_shop_coders_share_a_budget_and_report_independently() {
+    let (tmp, b) = shop_with_coders(2);
+    let root = tmp.path();
+    let state = root.join("state");
+    let db = autobuild::board::Board::open(&state.join("board.db")).unwrap();
+    db.conn()
+        .execute("UPDATE wakes SET status='done'", [])
+        .unwrap();
+    for name in ["api", "web"] {
+        ok(profile(root)
+            .env("XDG_STATE_HOME", root.join("xdg"))
+            .args(["--repo", name, "worktree", "create", name, "--build", &b]));
+    }
+    let build = db.get_build_by_slug(&b).unwrap().unwrap();
+    fail(profile(root).args(["spawn", "coder", "--build", &b, "--prompt", "ambiguous"]));
+    for (name, prompt) in [("api", "Edit API"), ("web", "Edit web")] {
+        let change = db.get_change(&build.id, name).unwrap().unwrap();
+        fs::write(Path::new(&change.worktree_path).join("AGENTS.md"), name).unwrap();
+        let args = [
+            "spawn", "coder", "--build", &b, "--change", name, "--prompt", prompt, "--json",
+        ];
+        let j: Value = serde_json::from_str(&ok(profile(root).args(args))).unwrap();
+        assert_eq!(j["change_id"], change.id);
+        assert_eq!(j["build_id"], build.id);
+        assert_eq!(
+            j["instance_id"],
+            format!("coder:{}", j["id"].as_str().unwrap())
+        );
+        fail(profile(root).args(args));
+    }
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+if test "$AB_ROLE" != coder; then cat >/dev/null; exit 0; fi
+s=$AB_BOARD_STATE
+cat > "$s/$AB_REPO.prompt"
+test "$PWD" = "$AB_HOME"
+test "$(cat AGENTS.md)" = "$AB_REPO"
+test "$(git branch --show-current)" = "$AB_BUILD_BRANCH"
+test "$AB_TARGET_BRANCH" = main
+if AB_CHANGE_ID=wrong ab msg post "$AB_BUILD" forged; then exit 2; fi
+if test "$AB_REPO" = api; then ab msg post "$AB_BUILD" '@lead progress'; fi
+touch "$s/$AB_REPO.started"
+while ! test -e "$s/$AB_REPO.release"; do sleep .05; done
+"#,
+    )
+    .unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| state.join("api.started").exists() && state.join("web.started").exists());
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(distinct instance_id) FROM specialist_jobs WHERE status='running'"
+        ),
+        2
+    );
+    assert_eq!(count(root, "SELECT turns_used FROM builds"), 2);
+    assert_eq!(
+        count(root, "SELECT count(*) FROM wakes WHERE status!='done'"),
+        0
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM messages WHERE body='@lead progress' AND author_instance_id IS NOT NULL AND author_turn_id IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM leases WHERE resource LIKE 'worktree-write:physical:%'"
+        ),
+        2
+    );
+    for (idx, name) in ["api", "web"].iter().enumerate() {
+        let prompt = fs::read_to_string(state.join(format!("{name}.prompt"))).unwrap();
+        let c = db.get_change(&build.id, name).unwrap().unwrap();
+        for fact in [&c.id, &c.worktree_path, &c.branch, &c.checkout_path] {
+            assert!(prompt.contains(fact), "{prompt}");
+        }
+        assert!(prompt.contains("Follow the selected checkout instructions."));
+        fs::write(state.join(format!("{name}.release")), "").unwrap();
+        up.wait(|_|count(root,"SELECT count(distinct specialist_job_id) FROM wakes WHERE reason='specialist_done'")==idx as i64+1);
+        assert_eq!(
+            count(
+                root,
+                "SELECT count(*) FROM specialist_jobs WHERE status='running'"
+            ),
+            1 - idx as i64
+        );
+    }
+    up.stop();
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM wakes w JOIN messages m ON w.message_id=m.id WHERE w.reason='specialist_done' AND m.author='system'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM leases WHERE resource LIKE 'worktree-write:%'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn shop_separate_home_survives_restart_and_cannot_bypass_last_slot() {
+    let (tmp, b) = shop_with_coders(1);
+    let root = tmp.path();
+    let state = root.join("state");
+    let db = autobuild::board::Board::open(&state.join("board.db")).unwrap();
+    db.conn()
+        .execute_batch("UPDATE wakes SET status='done'; UPDATE builds SET turns_budget=2;")
+        .unwrap();
+    for name in ["api", "web"] {
+        ok(profile(root)
+            .env("XDG_STATE_HOME", root.join("xdg"))
+            .args(["--repo", name, "worktree", "create", name, "--build", &b]));
+    }
+    let spawn = |name: &str| {
+        let mut cmd = profile(root);
+        cmd.args(["spawn", "coder", "--build", &b, "--change", name]);
+        cmd
+    };
+    fail(spawn("foreign").args(["--prompt", "bad"]));
+    ok(spawn("api").args(["--dir", "notes", "--prompt", "inspect api"]));
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+set -eu
+s=$AB_BOARD_STATE
+cat > "$s/$AB_TURN_ID.prompt"
+test "$AB_ROLE" = coder
+test "$PWD" = "$AB_HOME"
+test -z "${AB_REPO-}${AB_REPO_ROOT-}"
+test -n "$AB_CHANGE_ID"
+ab msg post "$AB_BUILD" "checked separate home"
+if test -z "${AB_RESUME_SESSION_ID-}"; then
+ touch "$s/began"
+ sleep 100
+fi
+touch "$s/resumed"
+"#,
+    )
+    .unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| state.join("began").exists());
+    up.stop();
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs WHERE retry_mode='resume' AND status='queued'"
+        ),
+        1
+    );
+    ok(spawn("web").args(["--prompt", "edit web"]));
+    fs::rename(root.join("notes"), root.join("saved")).unwrap();
+    fs::create_dir(root.join("notes")).unwrap();
+    // Both targets drift before dispatch. Only the restored one can claim the last slot.
+    let web = db
+        .list_changes(&db.get_build_by_slug(&b).unwrap().unwrap().id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let path = Path::new(&web.worktree_path);
+    fs::rename(path, root.join("old-web")).unwrap();
+    let mut up = Up::start(&mut plain_cmd(root), root);
+    up.wait(|_| {
+        count(
+            root,
+            "SELECT count(*) FROM instance_home_pins WHERE hold IS NOT NULL",
+        ) == 2
+    });
+    fs::remove_dir(root.join("notes")).unwrap();
+    fs::rename(root.join("saved"), root.join("notes")).unwrap();
+    up.wait(|_| state.join("resumed").exists());
+    up.wait(|_| {
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs WHERE status='completed'",
+        ) == 1
+    });
+    fs::rename(root.join("old-web"), path).unwrap();
+    up.wait(|_| {
+        count(
+            root,
+            "SELECT count(*) FROM builds WHERE status='blocked' AND turns_used=2",
+        ) == 1
+    });
+    up.stop();
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM specialist_jobs WHERE status='queued' AND turn_id IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM wakes WHERE reason='specialist_done'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM turn_runs t JOIN turn_runs p ON t.resumed_from_turn_id=p.id WHERE t.instance_id=p.instance_id AND t.runner_session_id=p.runner_session_id"
+        ),
+        1
+    );
 }

@@ -103,10 +103,76 @@ impl LockDiag {
 #[derive(Debug)]
 pub struct WorktreeLock {
     file: File,
+    compatibility: Option<Box<Self>>,
     path: PathBuf,
 }
 
 impl WorktreeLock {
+    pub(crate) fn physical_path(state: &Path, key: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        state
+            .join("locks")
+            .join(format!("physical-{:x}.lock", Sha256::digest(key)))
+    }
+
+    // Always take physical first. Both descriptions follow a Git child.
+    pub(crate) fn writer(
+        state: &Path,
+        key: Option<&str>,
+        legacy: Option<(&Path, &str)>,
+        grace: Duration,
+    ) -> Result<Option<Self>> {
+        let mut physical = if let Some(key) = key {
+            let Some(lock) =
+                Self::try_acquire_path_within(&Self::physical_path(state, key), grace)?
+            else {
+                return Ok(None);
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        if let Some((root, slug)) = legacy {
+            let Some(lock) = Self::try_acquire_within(root, slug, grace)? else {
+                return Ok(None);
+            };
+            if let Some(p) = &mut physical {
+                p.compatibility = Some(Box::new(lock))
+            } else {
+                return Ok(Some(lock));
+            }
+        }
+        Ok(physical)
+    }
+
+    pub(crate) fn parent(
+        board: &crate::board::Board,
+        root: &Path,
+        parent: &crate::board::Build,
+    ) -> Result<Option<Self>> {
+        let path = parent
+            .worktree_path
+            .as_deref()
+            .context("missing parent worktree")?;
+        let pin = crate::board::assignments::Pin::resolve(Path::new(path))?;
+        let key = pin.resource();
+        let lock = Self::writer(
+            board.path().parent().context("missing Board directory")?,
+            Some(&key),
+            Some((root, &parent.slug)),
+            FORK_WINDOW_GRACE,
+        )?;
+        if lock.is_some() {
+            pin.check()?;
+            if crate::board::specialists::busy(board.conn(), &key)?
+                || board.get_active_lease(&key)?.is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(lock)
+    }
+
     /// `.autobuild/locks/worktree-<slug>.lock`.
     pub fn lock_path(repo_root: &Path, slug: &str) -> PathBuf {
         crate::config::state_dir(repo_root)
@@ -174,6 +240,7 @@ impl WorktreeLock {
             {
                 return Ok(Some(Self {
                     file,
+                    compatibility: None,
                     path: path.to_path_buf(),
                 }));
             }
@@ -209,6 +276,9 @@ impl WorktreeLock {
     #[cfg(unix)]
     pub(crate) fn inherit_in_child(&self, cmd: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
+        if let Some(lock) = &self.compatibility {
+            lock.inherit_in_child(cmd);
+        }
         let fd = self.raw_fd();
         // SAFETY: the closure runs in the forked child before `exec` and only calls the
         // async-signal-safe `fcntl`; `fd` stays open in the parent until after `spawn` returns.
@@ -228,6 +298,9 @@ impl WorktreeLock {
 
     /// Replaces the diagnostic record (best effort; the record is informational only).
     pub fn write_diag(&self, diag: &LockDiag) -> Result<()> {
+        if let Some(lock) = &self.compatibility {
+            lock.write_diag(diag)?;
+        }
         let body = serde_json::to_vec(diag)?;
         let mut f = &self.file;
         f.set_len(0)?;
@@ -259,7 +332,10 @@ impl WorktreeLock {
 
     /// Reads the most recent holder's diagnostic record, if any (never for authorization).
     pub fn read_diag(repo_root: &Path, slug: &str) -> Option<LockDiag> {
-        let raw = std::fs::read(Self::lock_path(repo_root, slug)).ok()?;
+        Self::read_diag_at(&Self::lock_path(repo_root, slug))
+    }
+    pub(crate) fn read_diag_at(path: &Path) -> Option<LockDiag> {
+        let raw = std::fs::read(path).ok()?;
         serde_json::from_slice(&raw).ok()
     }
 
@@ -550,4 +626,38 @@ mod tests {
         };
         assert_eq!(describe_holder(Some(&d)), d.describe());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn physical_and_legacy_locks_survive_parent_drop_until_child_death() -> Result<()> {
+    use crate::board::assignments::Pin;
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(root, &alias)?;
+    let key = Pin::resolve(root)?.resource();
+    let alias_key = Pin::resolve(&alias)?.resource();
+    assert_eq!(key, alias_key);
+    let writer = |slug: &str| {
+        WorktreeLock::writer(
+            root,
+            Some(&alias_key),
+            Some((root, slug)),
+            FORK_WINDOW_GRACE,
+        )
+    };
+    let lock = writer("first")?.unwrap();
+    let mut cmd = std::process::Command::new("cat");
+    cmd.stdin(std::process::Stdio::piped());
+    lock.inherit_in_child(&mut cmd);
+    let mut child = cmd.spawn()?;
+    drop(lock);
+    assert!(writer("another-build")?.is_none());
+    assert!(WorktreeLock::try_acquire(root, "first")?.is_none());
+    child.kill()?;
+    child.wait()?;
+    assert!(writer("another-build")?.is_some());
+    assert!(WorktreeLock::try_acquire(root, "first")?.is_some());
+    Ok(())
 }

@@ -336,7 +336,7 @@ fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Resu
         old.execute("UPDATE changes SET head_sha='fake'", [])
             .unwrap_err()
             .to_string()
-            .contains("ab_change_writer_v4")
+            .contains("ab_change_writer_v5")
     );
     // Replay the v3 migrator's guard removal and channel backfill. Even a
     // zero-row backfill must fail at prepare time and roll back the DDL.
@@ -352,7 +352,7 @@ fn v3_upgrade_retains_deleted_history_without_inventing_a_base() -> anyhow::Resu
           AND NOT EXISTS(SELECT 1 FROM build_channels WHERE build_id=channels.build_id);",
             )
             .unwrap_err();
-        assert!(err.to_string().contains("ab_change_writer_v4"), "{err}");
+        assert!(err.to_string().contains("ab_change_writer_v5"), "{err}");
     }
     assert_eq!(old.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('guard_builds_INSERT','guard_build_channels_INSERT')",[],|r|r.get::<_,i64>(0))?,2);
     Ok(())
@@ -392,5 +392,141 @@ fn incomplete_finalization_blocks_reuse_until_settled() -> anyhow::Result<()> {
         1
     );
     board.add_change(&next.id, change("second", &binding))?;
+    Ok(())
+}
+
+#[test]
+fn selected_jobs_race_and_retry_only_within_their_change() -> anyhow::Result<()> {
+    use autobuild::board::{lifecycle::RetryMode, specialists::Selection};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("board.db");
+    let a = checkout(&root.join("api"));
+    let b = checkout(&root.join("web"));
+    let mut board = Board::open_and_init(&path)?;
+    let build = board
+        .create_build_with_changes(coord("shop", root), &[change("api", &a), change("web", &b)])?;
+    let enqueue = |board: &mut Board, name: &str, prev: Option<&str>, home: Option<&Path>| {
+        board.enqueue_selected(
+            &build.id,
+            "coder",
+            None,
+            "edit",
+            true,
+            prev.is_some(),
+            prev.map(|id| (id, RetryMode::FreshContinuation)),
+            false,
+            None,
+            Selection {
+                name: Some(name),
+                dir: home,
+                ..Default::default()
+            },
+        )
+    };
+    let race = |prev: Option<&str>| {
+        let barrier = std::sync::Barrier::new(2);
+        let worker = || {
+            let mut b = Board::open(&path).unwrap();
+            barrier.wait();
+            enqueue(&mut b, "api", prev, None)
+        };
+        std::thread::scope(|s| {
+            let peer = s.spawn(worker);
+            let mut jobs = [worker(), peer.join().unwrap()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(jobs.len(), 1);
+            jobs.pop().unwrap()
+        })
+    };
+    let first = race(None);
+    board.conn().execute(
+        "UPDATE specialist_jobs SET status='interrupted' WHERE id=?",
+        [&first.id],
+    )?;
+    let peer = enqueue(&mut board, "web", None, None)?;
+    assert_ne!(peer.instance_id, first.instance_id);
+    assert!(enqueue(&mut board, "api", Some(&first.id), Some(root)).is_err());
+    assert!(enqueue(&mut board, "web", Some(&first.id), None).is_err());
+    let retry = race(Some(&first.id));
+    assert_eq!(retry.instance_id, first.instance_id);
+    assert_eq!(retry.change_id, first.change_id);
+    assert!(
+        board
+            .conn()
+            .execute(
+                "UPDATE specialist_jobs SET change_id=? WHERE id=?",
+                rusqlite::params![peer.change_id, retry.id]
+            )
+            .is_err()
+    );
+    assert_eq!(
+        board.job_target(&retry.id)?.instance.home,
+        a.main_root.to_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrade_pins_existing_lineage_without_retargeting_after_addition() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = root.join("board.db");
+    let mut board = Board::open_and_init(&path)?;
+    let api = checkout(&root.join("api"));
+    let web = checkout(&root.join("web"));
+    let build = board.create_build_with_changes(coord("shop", root), &[change("api", &api)])?;
+    let first = board.enqueue_specialist_job(&build.id, "tester", None, "inspect", false, false)?;
+    board.conn().execute(
+        "UPDATE specialist_jobs SET status='interrupted' WHERE id=?",
+        [&first.id],
+    )?;
+    let next = board.enqueue_specialist_job_with_lineage(
+        &build.id,
+        "tester",
+        None,
+        "inspect",
+        false,
+        false,
+        Some((
+            &first.id,
+            autobuild::board::lifecycle::RetryMode::FreshContinuation,
+        )),
+        false,
+        None,
+    )?;
+    board.add_change(&build.id, change("web", &web))?;
+    board.conn().execute_batch(
+        "DROP TRIGGER instance_job; DROP TRIGGER instance_job_fixed;
+ DROP TRIGGER specialist_migration_fence;
+ DROP TABLE specialist_targets;
+ DELETE FROM instance_home_pins WHERE instance_id LIKE 'tester:%';
+ ALTER TABLE specialist_jobs DROP COLUMN change_id;
+ ALTER TABLE specialist_jobs DROP COLUMN launch_home;
+ DROP INDEX wake_specialist; ALTER TABLE wakes DROP COLUMN specialist_job_id;",
+    )?;
+    drop(board);
+    let board = Board::open_and_init(&path)?;
+    for id in [&first.id, &next.id] {
+        let target = board.job_target(id)?;
+        assert_eq!(target.change.unwrap().name, "api");
+        assert_eq!(target.instance.id, first.instance_id);
+        assert!(target.resource.is_some());
+    }
+    let old = rusqlite::Connection::open(&path)?;
+    old.create_scalar_function(
+        "ab_change_writer_v4",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    assert!(
+        old.execute("UPDATE specialist_jobs SET status='failed'", [])
+            .unwrap_err()
+            .to_string()
+            .contains("ab_change_writer_v5")
+    );
     Ok(())
 }

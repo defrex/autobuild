@@ -1649,8 +1649,24 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
         return run_repo_command(Ticket { cmd }, cli.json, svc, None);
     }
     let mut board = ctx.open_existing()?;
+    if let Spawn {
+        name: None,
+        reply_to: None,
+        ref role,
+        ..
+    } = cli.command
+    {
+        autobuild::skills::profile_skill(p, role)?;
+        return run_repo_command(
+            cli.command,
+            cli.json,
+            Service::for_profile_spawn(&ctx, actor),
+            None,
+        );
+    }
     match cli.command {
         Spawn {
+            change,
             role,
             dir,
             name,
@@ -1665,6 +1681,7 @@ fn run_profile(mut cli: Cli, path: &Path) -> Result<()> {
             args,
         } => {
             if build.is_some()
+                || change.is_some()
                 || force
                 || fresh
                 || runner.is_some()
@@ -3543,6 +3560,7 @@ fn run_repo_command(
 
         Commands::Terminate { .. } => bail!("terminate requires --profile"),
         Commands::Spawn {
+            change,
             dir,
             name,
             reply_to,
@@ -3556,7 +3574,7 @@ fn run_repo_command(
             model,
             args,
         } => {
-            if dir.is_some() || name.is_some() || reply_to.is_some() {
+            if name.is_some() || reply_to.is_some() {
                 bail!("standalone flags require --profile")
             }
             let job = svc.spawn_specialist_opts(
@@ -3565,6 +3583,8 @@ fn run_repo_command(
                     prompt: prompt.as_deref(),
                     thread_id: thread,
                     build: build.as_deref(),
+                    change: change.as_deref(),
+                    dir: dir.as_deref(),
                     force,
                     fresh,
                     runner_override: PartialRunnerOverride::from_flags(
@@ -3578,8 +3598,12 @@ fn run_repo_command(
                 print_json(&job)?;
             } else {
                 println!(
-                    "Queued specialist `{}` ({}) for build {}",
-                    job.role, job.id, job.build_id
+                    "Queued specialist `{}` ({}) for build {} instance {} change {}",
+                    job.role,
+                    job.id,
+                    job.build_id,
+                    job.instance_id,
+                    job.change_id.as_deref().unwrap_or("none")
                 );
                 if let Some(o) = &job.spawn_override {
                     println!("  runner override: {}", o.describe());

@@ -35,6 +35,12 @@ impl Pin {
             ino,
         })
     }
+    pub(crate) fn resource(&self) -> String {
+        match (self.dev, self.ino) {
+            (Some(d), Some(i)) => format!("worktree-write:physical:{d}-{i}"),
+            _ => format!("worktree-write:physical:{}", self.home),
+        }
+    }
     pub(crate) fn read(db: &Connection, id: &str) -> Result<Option<Self>> {
         Ok(db
             .query_row(
@@ -106,6 +112,13 @@ pub(crate) fn check_build_turn(
     home: &Path,
     slug: Option<&str>,
 ) -> Result<()> {
+    if let Some(j) = instances::running_job(db, id, Some(turn))? {
+        ensure!(slug==Some(j.slug.as_str()) && role==j.role && db.prepare(
+            "SELECT 1 FROM turn_bindings b JOIN instance_home_pins p ON p.instance_id=? JOIN instances i ON i.id=p.instance_id JOIN builds a ON i.build_id=a.id
+             WHERE b.turn_id=? AND i.home=b.home AND b.home=? AND b.home=p.home AND b.requested=p.requested AND b.dev IS p.dev AND b.ino IS p.ino AND a.status NOT IN ('merged','aborted')"
+        )?.exists(params![j.instance,turn,home.to_str()])?,"stale specialist binding");
+        return super::specialists::check_pins(db, &j.instance);
+    }
     let live = db
         .prepare(
             "SELECT 1 FROM turn_bindings b
@@ -261,7 +274,8 @@ impl Board {
             .conn()
             .prepare(
                 "SELECT instance_id,hold,requested,p.home,dev,ino
-             FROM instance_home_pins p JOIN instances ON id=instance_id WHERE lifecycle='active'",
+             FROM instance_home_pins p JOIN instances ON id=instance_id WHERE lifecycle='active'
+             AND (kind!='specialist' OR EXISTS(SELECT 1 FROM specialist_jobs j WHERE j.instance_id=p.instance_id AND j.status IN ('running','queued')))",
             )?
             .query_map([], |r| {
                 Ok((
@@ -277,7 +291,11 @@ impl Board {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, old, pin) in pins {
-            let reason = pin.check().err().map(|e| format!("{e:#}"));
+            let reason = pin
+                .check()
+                .and_then(|_| super::specialists::check_target(self.conn(), &id))
+                .err()
+                .map(|e| format!("{e:#}"));
             if old != reason {
                 let tx = self.write_tx()?;
                 if tx.execute(

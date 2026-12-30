@@ -372,7 +372,7 @@ fn parent_sync(
     }
 
     // 3. The worktree lock: a live Git child of an earlier executor still holds it ⇒ retry.
-    let lock = match WorktreeLock::try_acquire(&repo_root, &parent.slug) {
+    let lock = match WorktreeLock::parent(run.board, &repo_root, parent) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             release_parent_lease(run.board, resource, holder);
@@ -567,7 +567,16 @@ pub fn maybe_escalate_stale_lock(
     slug: &str,
     guard: Option<&str>,
 ) {
-    let Some(diag) = WorktreeLock::read_diag(repo_root, slug) else {
+    escalate_lock(board, slug, guard, WorktreeLock::read_diag(repo_root, slug))
+}
+
+pub(crate) fn escalate_lock(
+    board: &mut Board,
+    slug: &str,
+    guard: Option<&str>,
+    diag: Option<LockDiag>,
+) {
+    let Some(diag) = diag else {
         return;
     };
     let Ok(started) = chrono::DateTime::parse_from_rfc3339(&diag.started_at) else {

@@ -297,6 +297,9 @@ pub enum Commands {
 
     /// Queue a specialist agent inside the current build worktree
     Spawn {
+        /// Named change within this Build. Required for writers when several exist.
+        #[arg(long)]
+        change: Option<String>,
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
         #[arg(long)]

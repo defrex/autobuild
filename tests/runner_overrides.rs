@@ -3359,6 +3359,8 @@ fn custom_writer_pr_boundary_and_spawn_override() {
         .spawn_specialist_opts(
             "audit",
             &SpawnOptions {
+                dir: None,
+                change: None,
                 prompt: Some("inspect"),
                 thread_id: None,
                 build: Some("own"),

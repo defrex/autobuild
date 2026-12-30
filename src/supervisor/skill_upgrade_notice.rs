@@ -1080,7 +1080,7 @@ mod tests {
 python3 - <<'PY'
 import sqlite3
 with sqlite3.connect('{}') as db:
-    db.create_function("ab_change_writer_v4", 0, lambda: 1)
+    db.create_function("ab_change_writer_v5", 0, lambda: 1)
     db.execute("UPDATE leases SET holder='other' WHERE resource='supervisor'")
 PY
 "#,

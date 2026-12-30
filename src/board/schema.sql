@@ -346,3 +346,10 @@ CREATE TABLE IF NOT EXISTS turn_bindings (
  requested TEXT NOT NULL, dev INTEGER, ino INTEGER, initial INTEGER NOT NULL,
  grants TEXT NOT NULL DEFAULT '[]'
 );
+
+CREATE TABLE IF NOT EXISTS specialist_targets (
+ instance_id TEXT PRIMARY KEY REFERENCES instances(id),
+ change_id TEXT NOT NULL REFERENCES changes(id),
+ pin TEXT NOT NULL, resource TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS specialist_resource ON specialist_targets(resource);

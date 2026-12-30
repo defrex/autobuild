@@ -587,3 +587,14 @@ command = ["./docs-tickets"]
 ```
 
 With the supervisor running and ticket 25 present in both sources, `ab --profile profile.toml ticket show 25` reports ambiguity. Run `ab --profile profile.toml ticket show 25 --source shop --json` and pass the returned `ticket_ref` to `ticket show` to reopen the same ticket. Only shop-lead gets the Shop ready wake.
+
+## Run two coders in one ticket channel
+
+With a Shop profile selected, enable an instantiable specialist named `coder` with `write_access = true` and set `runtime.max_concurrent_turns` to at least two. Once `ab worktree list --build shop` shows the API and web changes, run these commands. Substitute the actual Build slug if different.
+
+```sh
+ab spawn coder --build shop --change api --prompt "Edit API"
+ab spawn coder --build shop --change web --prompt "Edit web"
+```
+
+Each coder starts in its own worktree. Both use the same turn budget. Track the two job IDs in the ticket channel. To continue an interrupted API assignment, run `ab spawn coder --build shop --change api`.

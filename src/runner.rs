@@ -861,6 +861,19 @@ fn run_turn_process<W: Write + Send + 'static>(
             req.build_slug.as_deref(),
         )
         .context(HomeUnavailable)?;
+        if let Some(job) =
+            crate::board::instances::running_job(&db, &req.actor, Some(&req.turn_id))?
+        {
+            let change: Option<String> = db.query_row(
+                "SELECT change_id FROM specialist_jobs WHERE turn_id=?",
+                [&req.turn_id],
+                |r| r.get(0),
+            )?;
+            cmd.env("AB_INSTANCE_ID", job.instance);
+            if let Some(id) = change {
+                cmd.env("AB_CHANGE_ID", id);
+            }
+        }
     }
     let mut child = match cmd.spawn() {
         Ok(c) => GroupChild::new(c),
@@ -2250,8 +2263,12 @@ pub(crate) fn compose_assigned_lead_prompt(
                     .map(|m| format!(" {m}"))
                     .unwrap_or_default();
                 format!(
-                    "- {} role=`{}` status=`{status}` exit={:?}{lineage}",
-                    j.id, j.role, j.exit_code
+                    "- {} role=`{}` status=`{status}` exit={:?}{lineage} instance={} change={}",
+                    j.id,
+                    j.role,
+                    j.exit_code,
+                    j.instance_id,
+                    j.change_id.as_deref().unwrap_or("none")
                 )
             })
             .collect::<Vec<_>>()
@@ -2359,6 +2376,32 @@ pub fn compose_specialist_prompt_config(
     recent_messages: &[Message],
     config: &crate::config::Config,
 ) -> Result<String> {
+    let instructions = specialist_instructions(LeadSource::Checkout(layout), job, config)?;
+    Ok(specialist_prompt(
+        &instructions,
+        build,
+        channel_id,
+        job,
+        pinned_summary,
+        recent_messages,
+    ))
+}
+
+pub(crate) fn specialist_instructions(
+    source: LeadSource<'_>,
+    job: &SpecialistJob,
+    config: &crate::config::Config,
+) -> Result<String> {
+    let layout = match source {
+        LeadSource::Profile(p) => {
+            return Ok(format!(
+                "{}\n\n---\n\nBoard state: {}",
+                skills::profile_skill(p, &job.role)?,
+                p.state_dir.display()
+            ));
+        }
+        LeadSource::Checkout(layout) => layout,
+    };
     let skill = if config.roster.is_none() && skills::is_valid_specialist(&job.role) {
         skills::load_skill(layout, &job.role)?
     } else {
@@ -2367,7 +2410,19 @@ pub fn compose_specialist_prompt_config(
             .with_context(|| format!("custom specialist {} removed or disabled", job.role))?;
         skills::load_custom_skill(layout, &job.role, role)?
     };
-    let setup_section = format_setup_section(layout);
+    Ok(format!(
+        "{skill}\n\n---\n\n{}",
+        format_setup_section(layout)
+    ))
+}
+pub(crate) fn specialist_prompt(
+    instructions: &str,
+    build: &Build,
+    channel_id: &str,
+    job: &SpecialistJob,
+    pinned_summary: Option<&str>,
+    recent_messages: &[Message],
+) -> String {
     let ch = channel_id;
     let thread_hint = job
         .thread_id
@@ -2394,12 +2449,8 @@ pub fn compose_specialist_prompt_config(
         )
     };
 
-    Ok(format!(
-        r#"{skill}
-
----
-
-{setup_section}
+    format!(
+        r#"{instructions}
 
 ## Build Context
 - Build slug: `{slug}`
@@ -2421,7 +2472,7 @@ pub fn compose_specialist_prompt_config(
         changes = change_prompt(build, true),
         pinned = pinned_summary.unwrap_or("(none)"),
         assignment = job.prompt,
-    ))
+    )
 }
 
 const EMPTY_BRIEFING_PLACEHOLDER: &str = "(empty — leave empty during normal build progress; run `ab briefing set` only when user input is needed, a non-obvious, high-signal FYI arises, or a change ships to the base branch)";
@@ -3774,6 +3825,8 @@ mod tests {
 
     fn sample_job(role: &str, thread_id: Option<i64>, prompt: &str) -> SpecialistJob {
         SpecialistJob {
+            instance_id: String::new(),
+            change_id: None,
             id: "job_test123456".into(),
             build_id: "bld_test123".into(),
             role: role.into(),

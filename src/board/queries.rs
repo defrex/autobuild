@@ -754,6 +754,7 @@ pub(crate) fn row_to_wake(row: &Row<'_>) -> rusqlite::Result<Wake> {
         status: row.get("status")?,
         created_at: row.get("created_at")?,
         processed_at: row.get("processed_at")?,
+        specialist_job_id: row.get("specialist_job_id")?,
         claimed_by_turn_id: row.get("claimed_by_turn_id")?,
     })
 }
@@ -775,6 +776,8 @@ fn row_to_timer(row: &Row<'_>) -> rusqlite::Result<Timer> {
 pub(crate) fn row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
     let write_access: i64 = row.get("write_access")?;
     Ok(SpecialistJob {
+        instance_id: row.get("instance_id")?,
+        change_id: row.get("change_id")?,
         id: row.get("id")?,
         build_id: row.get("build_id")?,
         role: row.get("role")?,
@@ -2188,6 +2191,9 @@ impl Board {
         let now_str = now.to_rfc3339();
         let exp_str = expires_at.to_rfc3339();
         let tx = self.write_tx()?;
+        if resource.starts_with("worktree-write:") && super::specialists::busy(&tx, resource)? {
+            return Ok(false);
+        }
         if let Some(slug) = holder.strip_prefix("merge:") {
             anyhow::ensure!(!tx.prepare("SELECT 1 FROM change_intents i JOIN builds b ON b.id=i.build_id WHERE b.slug=? OR 'worktree-write:'||b.slug=?")?.exists(params![slug,resource])?,"pending worktree creation");
         }
@@ -6614,6 +6620,7 @@ Unquoted prose @lead:recovered\r\n";
             status: "running".to_string(),
             created_at: now_rfc3339(),
             processed_at: None,
+            specialist_job_id: None,
             claimed_by_turn_id: None,
         };
 

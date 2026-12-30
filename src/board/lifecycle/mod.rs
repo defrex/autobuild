@@ -518,6 +518,9 @@ impl Board {
             "UPDATE leases SET expires_at = ?3 WHERE resource = ?1 AND holder = ?2",
             params![SUPERVISOR_LEASE, ours, expires],
         )?;
+        if changed == 1 {
+            tx.execute("UPDATE leases SET expires_at=? WHERE resource LIKE 'worktree-write:%' AND expires_at<? AND holder IN (SELECT j.id FROM specialist_jobs j JOIN turn_runs t ON j.turn_id=t.id WHERE j.status='running' AND t.ended_at IS NULL AND t.reconcile_hold IS NULL)",params![expires,expires])?;
+        }
         tx.commit()?;
         Ok(changed == 1)
     }
@@ -702,20 +705,116 @@ impl Board {
         assignment_updated: bool,
         spawn_override: Option<&PartialRunnerOverride>,
     ) -> Result<SpecialistJob> {
+        self.enqueue_selected(
+            build_id,
+            role,
+            thread_id,
+            prompt,
+            write_access,
+            force,
+            lineage,
+            assignment_updated,
+            spawn_override,
+            Default::default(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_selected(
+        &mut self,
+        build_id: &str,
+        role: &str,
+        thread_id: Option<i64>,
+        prompt: &str,
+        write_access: bool,
+        force: bool,
+        lineage: Option<(&str, RetryMode)>,
+        assignment_updated: bool,
+        spawn_override: Option<&PartialRunnerOverride>,
+        selection: super::specialists::Selection<'_>,
+    ) -> Result<SpecialistJob> {
         let id = new_job_id();
         let spawn_override = spawn_override_json(spawn_override);
-        let now = now_rfc3339();
         let tx = self.write_tx()?;
+        let now = now_rfc3339();
+        use super::assignments::Pin;
+        use std::path::Path;
+        let change = super::specialists::select(&tx, build_id, selection.name)?;
+        let cid = change.as_ref().map(|c| c.id.as_str());
+        anyhow::ensure!(
+            selection.expected.is_none_or(|e| e == cid),
+            "change selection changed"
+        );
+        let lead: String = tx
+            .query_row(
+                "SELECT i.home FROM builds b JOIN instances i ON b.lead_instance_id=i.id
+             WHERE b.id=? AND b.status NOT IN ('merged','aborted')",
+                [build_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("unknown or finished Build")?;
+        let mut home = selection
+            .dir
+            .unwrap_or_else(|| Path::new(change.as_ref().map_or(&lead, |c| &c.worktree_path)))
+            .to_path_buf();
+        let mut pin = None;
+        if let Some((prev, _)) = lineage {
+            let latest = tx.query_row(
+                "SELECT id,instance_id,status FROM specialist_jobs
+                 WHERE build_id=? AND role=? AND change_id IS ?
+                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                params![build_id, role, cid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            anyhow::ensure!(
+                latest.2 == "interrupted" && latest.0 == prev,
+                "stale specialist predecessor"
+            );
+            if let Some(original) = Pin::read(&tx, &latest.1)? {
+                original.check()?;
+                if let Some(dir) = selection.dir {
+                    anyhow::ensure!(original == Pin::resolve(dir)?, "cannot change retry home");
+                }
+                home = original.home.into();
+            } else {
+                anyhow::ensure!(selection.dir.is_none(), "missing retry home pin");
+            }
+        } else if selection.dir.is_some() || home.exists() || super::read_identity(&tx)?.is_some() {
+            let p = Pin::resolve(&home)?;
+            home = (&p.home).into();
+            pin = Some(p);
+        }
+        if selection.expected.is_some() && lineage.is_none() {
+            let interrupted=tx.query_row(
+                "SELECT status='interrupted' FROM specialist_jobs WHERE build_id=? AND role=? AND change_id IS ?
+                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                params![build_id,role,cid],|r|r.get::<_,bool>(0)
+            ).optional()?;
+            anyhow::ensure!(
+                interrupted != Some(true),
+                "specialist interrupted during spawn, retry selection"
+            );
+        }
         if write_access {
+            anyhow::ensure!(
+                cid.is_some(),
+                "writer requires exactly one matching change, select --change NAME"
+            );
             super::coordination::no_pending(&tx, build_id)?;
         }
         if !force {
             let existing: Option<(String, String)> = tx
                 .query_row(
                     "SELECT id, status FROM specialist_jobs
-                     WHERE build_id = ?1 AND role = ?2 AND status IN ('queued', 'running')
+                     WHERE build_id = ?1 AND role = ?2 AND change_id IS ?3 AND status IN ('queued', 'running')
                      ORDER BY created_at ASC LIMIT 1",
-                    params![build_id, role],
+                    params![build_id, role,cid],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -736,8 +835,8 @@ impl Board {
         tx.execute(
             "INSERT INTO specialist_jobs
                  (id, build_id, role, thread_id, prompt, write_access, status, created_at,
-                  retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12)",
+                  retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override,change_id,launch_home)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12,?13,?14)",
             params![
                 id,
                 build_id,
@@ -750,7 +849,7 @@ impl Board {
                 mode.map(RetryMode::as_str),
                 resume_of,
                 assignment_updated as i64,
-                spawn_override
+                spawn_override,cid,home.to_str()
             ],
         )
         .map_err(|e| {
@@ -763,6 +862,24 @@ impl Board {
                 e.into()
             }
         })?;
+        if let Some(pin) = pin {
+            let instance = format!("{role}:{id}");
+            pin.insert(&tx, &instance)?;
+            if let Some(g) = selection.grants {
+                tx.execute(
+                    "UPDATE instance_home_pins SET grants=? WHERE instance_id=?",
+                    params![serde_json::to_string(g)?, instance],
+                )?;
+            }
+            if let Some(c) = change {
+                super::specialists::pin_target(
+                    &tx,
+                    &instance,
+                    &c.id,
+                    &Pin::resolve(Path::new(&c.worktree_path))?,
+                )?;
+            }
+        }
         tx.commit()?;
         self.get_specialist_job(&id)?
             .context("specialist job missing after insert")
@@ -1032,7 +1149,9 @@ fn turn_lease_slots(tx: &Transaction<'_>, turn: &TurnRun) -> Result<Vec<(String,
         )
         .optional()?;
     if let Some((job_id, true, slug)) = job {
-        slots.push((format!("worktree-write:{slug}"), Some(job_id)));
+        for key in super::specialists::writer_keys(tx, &job_id, &slug)? {
+            slots.push((key, Some(job_id.clone())));
+        }
     }
     Ok(slots)
 }
@@ -1236,6 +1355,8 @@ pub enum LaunchRefusal {
     Held(HoldRef),
     JobNotQueued,
     WriteLeaseBusy,
+    BudgetExhausted,
+    TargetUnavailable,
     StampMismatch {
         expected: usize,
         stamped: usize,
@@ -1255,6 +1376,8 @@ impl fmt::Display for LaunchRefusal {
             Self::Fenced => f.write_str("fenced: supervisor lease lost"),
             Self::Held(h) => write!(f, "held orphaned turn {} ({})", h.turn_id, h.reason),
             Self::JobNotQueued => f.write_str("job is no longer queued"),
+            Self::BudgetExhausted => f.write_str("Build budget exhausted"),
+            Self::TargetUnavailable => f.write_str("specialist target unavailable"),
             Self::WriteLeaseBusy => f.write_str("worktree write lease is busy"),
             Self::StampMismatch { expected, stamped } => write!(
                 f,
@@ -1277,6 +1400,9 @@ pub(crate) fn acquire_lease_tx(
 ) -> Result<bool> {
     if resource == SUPERVISOR_LEASE {
         bail!("the `supervisor` lease is only acquired through the supervisor takeover API");
+    }
+    if resource.starts_with("worktree-write:") && super::specialists::busy(tx, resource)? {
+        return Ok(false);
     }
     let resource = super::instances::lease_key(tx, resource)?;
     let (now, expires) = checked_expiry(ttl_seconds)?;
@@ -1391,21 +1517,66 @@ impl Board {
         if !supervisor_guard_tx(&tx, spec.supervisor_holder)? {
             return Ok(Err(LaunchRefusal::Fenced));
         }
+        // 1c. Launch serialization (forge.md §5.3): both this tx and the finalization commit are
+        // `BEGIN IMMEDIATE`, so either this launch's open row is visible to the cleanup gate or
+        // the build is already finished here and the launch is refused.
+        if let Some(bid) = spec.build_id {
+            let state = tx
+                .query_row(
+                    "SELECT status,turns_used>=turns_budget FROM builds WHERE id=?",
+                    [bid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                )
+                .optional()?;
+            let Some((status, exhausted)) = state else {
+                return Ok(Err(LaunchRefusal::BuildFinished));
+            };
+            if matches!(status.as_str(), "merged" | "aborted") {
+                return Ok(Err(LaunchRefusal::BuildFinished));
+            }
+            if exhausted {
+                return Ok(Err(LaunchRefusal::BudgetExhausted));
+            }
+        }
+        if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
+            return Ok(Err(LaunchRefusal::Held(hold)));
+        }
         if let Some(link) = &spec.specialist {
             if tx.prepare("SELECT 1 FROM specialist_jobs j JOIN change_intents i ON i.build_id=j.build_id WHERE j.id=? AND j.write_access")?.exists([link.job_id])?{
                 return Ok(Err(LaunchRefusal::WriteLeaseBusy));
             }
-            let invalid = tx
-                .prepare(
-                    "SELECT 1 FROM specialist_jobs j JOIN build_compat b ON j.build_id=b.id
-                 JOIN instances i ON j.instance_id=i.id
-                 WHERE j.id=? AND j.write_access AND i.home IS NOT b.worktree_path",
-                )?
-                .exists([link.job_id])?;
-            anyhow::ensure!(!invalid, "writer needs exactly one matching change");
-        }
-        if let Some(hold) = hold_blocks_launch_tx(&tx, spec.actor, spec.build_id)? {
-            return Ok(Err(LaunchRefusal::Held(hold)));
+            let Some(job) = tx
+                .query_row(
+                    "SELECT * FROM specialist_jobs WHERE id=? AND build_id=? AND status='queued'",
+                    params![link.job_id, spec.build_id],
+                    row_to_specialist_job,
+                )
+                .optional()?
+            else {
+                return Ok(Err(LaunchRefusal::JobNotQueued));
+            };
+            if let Some(capture) = &spec.capture
+                && (capture.target.build_id != spec.build_id
+                    || capture.target.role != job.role
+                    || capture.target.spawn != job.spawn_override.as_ref())
+            {
+                return Ok(Err(LaunchRefusal::RunnerChanged));
+            }
+            if super::specialists::check_pins(&tx, &job.instance_id).is_err() {
+                return Ok(Err(LaunchRefusal::TargetUnavailable));
+            }
+            if job.write_access {
+                let slug: String =
+                    tx.query_row("SELECT slug FROM builds WHERE id=?", [&job.build_id], |r| {
+                        r.get(0)
+                    })?;
+                let ttl = link.write_lease.map_or(120, |(_, ttl)| ttl);
+                for key in super::specialists::writer_keys(&tx, &job.id, &slug)? {
+                    if !acquire_lease_tx(&tx, &key, &job.id, ttl)? {
+                        return Ok(Err(LaunchRefusal::WriteLeaseBusy));
+                    }
+                }
+            }
         }
         // ADR 027 §4: serialized against `archive_dm` (both `BEGIN IMMEDIATE`): either the
         // archive sees this turn's open row and the supervisor cancels it, or this launch sees
@@ -1429,21 +1600,6 @@ impl Board {
             tx.commit()?;
             return Ok(Err(LaunchRefusal::RolePaused));
         }
-        // 1c. Launch serialization (forge.md §5.3): both this tx and the finalization commit are
-        // `BEGIN IMMEDIATE`, so either this launch's open row is visible to the cleanup gate or
-        // the build is already finished here and the launch is refused.
-        if let Some(bid) = spec.build_id {
-            let status: Option<String> = tx
-                .query_row(
-                    "SELECT status FROM builds WHERE id = ?1",
-                    params![bid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if matches!(status.as_deref(), Some("merged" | "aborted")) {
-                return Ok(Err(LaunchRefusal::BuildFinished));
-            }
-        }
         if let Some(i) = super::instances::lookup(&tx, spec.actor)?
             && (i.lifecycle != "active" || i.build_id.as_deref() != spec.build_id)
         {
@@ -1456,23 +1612,6 @@ impl Board {
                         c.target.role == "director" || c.target.build_id == spec.build_id,
                         "runner capture target build must match the launch build"
                     );
-                    if let Some(sp) = &spec.specialist {
-                        let stored: Option<Option<String>> = tx
-                            .query_row(
-                                "SELECT spawn_override FROM specialist_jobs WHERE id = ?1",
-                                params![sp.job_id],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        let stored = stored
-                            .flatten()
-                            .and_then(|j| serde_json::from_str::<PartialRunnerOverride>(&j).ok());
-                        debug_assert_eq!(
-                            stored.as_ref(),
-                            c.target.spawn,
-                            "a job's spawn_override is immutable once enqueued"
-                        );
-                    }
                 }
                 let (effective, _activated) =
                     Board::capture_effective_runner_tx(&tx, &c.target, c.config_runner, launch)?;
@@ -1586,11 +1725,6 @@ impl Board {
             if changed != 1 {
                 return Ok(Err(LaunchRefusal::JobNotQueued));
             }
-            if let Some((resource, ttl)) = sp.write_lease
-                && !acquire_lease_tx(&tx, resource, sp.job_id, ttl)?
-            {
-                return Ok(Err(LaunchRefusal::WriteLeaseBusy));
-            }
         }
         if let Some(prev) = resumed_from
             && !tx.query_row(
@@ -1619,8 +1753,8 @@ impl Board {
                     EXISTS(SELECT 1 FROM wakes w WHERE w.id=a.initial_wake AND w.claimed_by_turn_id=?1),
                     coalesce(a.grants,p.grants)
              FROM instance_home_pins p LEFT JOIN assignments a USING(instance_id)
-             WHERE p.instance_id=?2",
-            params![spec.turn_id,spec.actor],
+             WHERE p.instance_id=(SELECT instance_id FROM turn_runs WHERE id=?1)",
+            params![spec.turn_id],
         )?;
         tx.commit()?;
         Ok(Ok(Launched { turn, effective }))
@@ -1743,6 +1877,14 @@ impl CompletionPlan {
                 row_to_specialist_job,
             )
             .optional()?;
+        if let Some(j) = &job {
+            anyhow::ensure!(j.status=="running" && tx.prepare(
+                "SELECT 1 FROM turn_runs t JOIN builds b ON b.id=t.build_id
+                JOIN instances i ON i.id=t.instance_id AND i.build_id=b.id
+                WHERE t.id=? AND i.id=? AND b.id=? AND i.role=? AND i.kind='specialist'
+                AND t.actor=i.role||':'||b.slug AND (?5 IS NULL OR EXISTS(SELECT 1 FROM changes WHERE id=?5 AND build_id=b.id))"
+            )?.exists(params![turn_id,j.instance_id,j.build_id,j.role,j.change_id])?,"mismatched specialist completion");
+        }
         let mut stmt = tx.prepare(
             "SELECT id FROM wakes WHERE claimed_by_turn_id = ?1 AND status = 'running' ORDER BY id ASC",
         )?;
@@ -2242,10 +2384,6 @@ fn apply_specialist_outcome_tx(
 ) -> Result<()> {
     let outcome = input.classified.outcome;
     let cause = input.classified.cause;
-    let slug = plan
-        .build_slug
-        .clone()
-        .unwrap_or_else(|| job.build_id.clone());
     // A missing build channel skips the posts; the `specialist_done` wake still goes out with a
     // NULL channel so the Lead learns the job ended.
     let ch: Option<String> = plan.build_channel.clone();
@@ -2488,7 +2626,7 @@ fn apply_specialist_outcome_tx(
             };
             summary.specialist_done = notify_specialist_done_tx(
                 tx,
-                &job.build_id,
+                job,
                 ch.as_deref(),
                 if silent { None } else { wake_msg.or(reported) },
                 now,
@@ -2497,8 +2635,8 @@ fn apply_specialist_outcome_tx(
     }
     if job.write_access {
         tx.execute(
-            "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
-            params![format!("worktree-write:{slug}"), job.id],
+            "DELETE FROM leases WHERE resource LIKE 'worktree-write:%' AND holder = ?1",
+            params![job.id],
         )?;
     }
     Ok(())
@@ -2518,8 +2656,8 @@ fn insert_successor_tx(
     tx.execute(
         "INSERT INTO specialist_jobs
              (id, build_id, role, thread_id, prompt, write_access, status, created_at,
-              retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12)",
+              retry_of_job_id, retry_mode, resume_of_job_id, assignment_updated, spawn_override,change_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11, ?12,?13)",
         params![
             id,
             job.build_id,
@@ -2532,7 +2670,7 @@ fn insert_successor_tx(
             mode.as_str(),
             resume_of,
             job.assignment_updated as i64,
-            spawn_override
+            spawn_override,job.change_id
         ],
     )?;
     Ok(id)
@@ -2678,14 +2816,6 @@ impl Board {
                 if changed == 0 {
                     return Ok(RepairResult::AlreadyRepaired);
                 }
-                let slug: String = tx
-                    .query_row(
-                        "SELECT slug FROM builds WHERE id = ?1",
-                        params![job.build_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or_else(|| job.build_id.clone());
                 let ch = channel_for_build_conn(&tx, &job.build_id)?;
                 let msg = match ch.as_deref() {
                     Some(ch) => Some(Board::post_message_with_options_tx(
@@ -2707,11 +2837,11 @@ impl Board {
                     None => None,
                 };
                 summary.specialist_done =
-                    notify_specialist_done_tx(&tx, &job.build_id, ch.as_deref(), msg, &now)?;
+                    notify_specialist_done_tx(&tx, &job, ch.as_deref(), msg, &now)?;
                 if job.write_access {
                     tx.execute(
-                        "DELETE FROM leases WHERE resource = ?1 AND holder = ?2",
-                        params![format!("worktree-write:{slug}"), job.id],
+                        "DELETE FROM leases WHERE resource LIKE 'worktree-write:%' AND holder = ?1",
+                        params![job.id],
                     )?;
                 }
                 summary.job_status = Some("interrupted".to_string());
@@ -3102,28 +3232,53 @@ impl Board {
 /// Resolve ownership and check finalization in the same write as the wake.
 fn notify_specialist_done_tx(
     tx: &Transaction<'_>,
-    build: &str,
+    job: &SpecialistJob,
     channel: Option<&str>,
     message: Option<i64>,
     now: &str,
 ) -> Result<bool> {
     Ok(tx.execute(
-        "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at)
-         SELECT lead_instance_id, 'specialist_done', ?2, ?3, 'pending', ?4 FROM builds
+        "INSERT INTO wakes (target, reason, channel_id, message_id, status, created_at,specialist_job_id)
+         SELECT lead_instance_id, 'specialist_done', ?2, ?3, 'pending', ?4,?5 FROM builds
          WHERE id=?1 AND status NOT IN ('merged','aborted')",
-        params![build, channel, message, now],
+        params![job.build_id, channel, message, now,job.id],
     )? == 1)
 }
 
 impl Board {
-    pub(crate) fn notify_specialist_done(
+    pub(crate) fn abandon_job(
         &mut self,
-        build: &str,
-        channel: Option<&str>,
-        message: Option<i64>,
+        job: &SpecialistJob,
+        error: &str,
+        guard: Option<&str>,
     ) -> Result<()> {
         let tx = self.write_tx()?;
-        notify_specialist_done_tx(&tx, build, channel, message, &now_rfc3339())?;
+        let now = now_rfc3339();
+        if !supervisor_guard_tx(&tx,guard)? || tx.execute("UPDATE specialist_jobs SET status='failed',exit_code=-1,result_summary=?,ended_at=? WHERE id=? AND status='queued' AND instance_id=? AND build_id=? AND change_id IS ?",params![error,now,job.id,job.instance_id,job.build_id,job.change_id])?!=1{return Ok(())}
+        let ch = channel_for_build_conn(&tx, &job.build_id)?;
+        let msg = ch
+            .as_deref()
+            .map(|ch| {
+                Self::post_message_with_options_tx(
+                    &tx,
+                    ch,
+                    job.thread_id,
+                    "system",
+                    &format!(
+                        "Specialist `{}` ({}) failed to launch: {error}",
+                        job.role, job.id
+                    ),
+                    &[],
+                    PostOptions {
+                        suppress_lead_wake: true,
+                        suppress_mentions: true,
+                        ..Default::default()
+                    },
+                    &now,
+                )
+            })
+            .transpose()?;
+        notify_specialist_done_tx(&tx, job, ch.as_deref(), msg, &now)?;
         tx.commit()?;
         Ok(())
     }

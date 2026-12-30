@@ -4,6 +4,7 @@ pub mod briefing;
 pub mod changes;
 pub mod chat_agents;
 pub mod coordination;
+pub mod specialists;
 
 use crate::context::CheckoutBinding;
 pub use changes::{BuildCoordination, Change, NewChange, require_single_change_tx};
@@ -252,6 +253,9 @@ const SPECIALIST_JOBS_TABLE_COLUMNS_SQL: &str = "    id TEXT PRIMARY KEY,
     resume_of_job_id TEXT REFERENCES specialist_jobs(id),
     assignment_updated INTEGER NOT NULL DEFAULT 0,
     spawn_override TEXT,
+    instance_id TEXT REFERENCES instances(id),
+    change_id TEXT REFERENCES changes(id),
+    launch_home TEXT,
     CHECK ((retry_mode IS NULL) IS (retry_of_job_id IS NULL)),
     CHECK (CASE WHEN retry_mode IS 'resume'
                 THEN retry_of_job_id IS NOT NULL
@@ -281,6 +285,9 @@ const SPECIALIST_JOBS_COLUMNS: &[(&str, &str)] = &[
     ("resume_of_job_id", "NULL"),
     ("assignment_updated", "0"),
     ("spawn_override", "NULL"),
+    ("instance_id", "NULL"),
+    ("change_id", "NULL"),
+    ("launch_home", "NULL"),
 ];
 
 /// Nullable additive `specialist_jobs` columns, added with `ALTER TABLE ... ADD COLUMN` after the
@@ -1084,9 +1091,14 @@ impl Board {
         let ownership_triggers = "
             SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
                 name IN ('owner_insert','owner_update','bind_reconcile_turn')
-                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v4%')
+                OR (name='guard_builds_INSERT' AND sql LIKE '%ab_change_writer_v5%')
             ) HAVING count(*)=4";
         if !instances::schema_current(conn)?
+            || !Self::table_columns(conn, "specialist_jobs")?.contains("change_id")
+            || !Self::table_columns(conn, "wakes")?.contains("specialist_job_id")
+            || !conn
+                .prepare("SELECT count(*) FROM sqlite_schema WHERE name IN ('instance_job_fixed','specialist_targets','instance_target_fixed','specialist_migration_fence','wake_specialist') HAVING count(*)=5")?
+                .exists([])?
             || !Self::table_columns(conn, "builds")?.contains("project_lead_instance_id")
             || !Self::table_columns(conn, "messages")?.contains("destination_instance_id")
             || !Self::table_columns(conn, "board_routing")?.contains("explicit")
@@ -1816,6 +1828,8 @@ pub struct Lease {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Wake {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialist_job_id: Option<String>,
     pub id: i64,
     pub target: String,
     pub reason: String,
@@ -1911,6 +1925,10 @@ pub fn timer_kind(timer: &Timer, hold_timer_id: Option<&str>) -> TimerKind {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecialistJob {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub change_id: Option<String>,
     pub id: String,
     pub build_id: String,
     pub role: String,

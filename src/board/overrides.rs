@@ -2992,6 +2992,8 @@ mod tests {
         fn old_row_to_specialist_job(row: &Row<'_>) -> rusqlite::Result<SpecialistJob> {
             let write_access: i64 = row.get("write_access")?;
             Ok(SpecialistJob {
+                instance_id: String::new(),
+                change_id: None,
                 id: row.get("id")?,
                 build_id: row.get("build_id")?,
                 role: row.get("role")?,

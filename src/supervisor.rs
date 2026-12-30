@@ -29,8 +29,8 @@ use crate::config::{
 use crate::process::TurnProcessRegistry;
 use crate::runner::{
     CancelReason, LaunchMode, TurnControl, TurnOutput, TurnRequest, compose_assigned_lead_prompt,
-    compose_project_prompt, compose_specialist_prompt_config, format_pending_timers_section,
-    fresh_launch_mode, is_shutdown_interruption, run_headless_turn_with,
+    compose_project_prompt, format_pending_timers_section, fresh_launch_mode,
+    is_shutdown_interruption, run_headless_turn_with,
 };
 use crate::runner_overrides::{EffectiveRunner, RunnerTarget};
 use crate::stream::{FAILURE_TAIL_MAX_BYTES, failure_snippet, str_head, transcript_failure_tail};
@@ -1670,7 +1670,7 @@ impl Supervisor {
                 return Ok(0);
             }
             let mut seen = HashSet::new();
-            let mut launched = 0;
+            let mut launched = self.dispatch_specialists(&mut board)?;
             for wake in board.list_pending_wakes(None)? {
                 if self.is_fenced() {
                     break;
@@ -1864,367 +1864,7 @@ impl Supervisor {
 
         let mut launched = 0;
 
-        // 2. Queued specialist jobs
-        let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
-        // Before the loop, so its early `break`s cannot skip the tick boundary.
-        self.lock_strikes.begin_tick(
-            queued_jobs
-                .iter()
-                .filter(|j| j.write_access)
-                .map(|j| j.build_id.as_str()),
-        );
-        for job in queued_jobs {
-            if self.active_specialist_count() >= self.config.runtime.max_concurrent_turns {
-                break;
-            }
-            let Some(build) = board.get_build_by_slug(&job.build_id)? else {
-                continue;
-            };
-            if matches!(build.status.as_str(), "merged" | "aborted") {
-                if job.retry_of_job_id.is_some() {
-                    // A queued successor (resume or retry) of a finished build is cancelled:
-                    // the lineage ends with no turn and no `specialist_done` wake.
-                    board.cancel_queued_job(&job.id, "build already finished")?;
-                } else {
-                    board.finish_specialist_job(
-                        &job.id,
-                        false,
-                        None,
-                        None,
-                        Some("build already finished"),
-                    )?;
-                }
-                continue;
-            }
-            if build.turns_used >= build.turns_budget {
-                self.pause_build_on_budget(
-                    &mut board,
-                    &build.slug,
-                    build.turns_used,
-                    build.turns_budget,
-                )?;
-                continue;
-            }
-
-            let write_lease_key = format!("worktree-write:{}", build.slug);
-            let ch_id = board.build_channel(&build)?;
-            let channel = board.get_channel(&ch_id)?;
-            let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
-            let last_msg_before = board.latest_message_id(&ch_id)?;
-
-            let actor = format!("{}:{}", job.role, build.slug);
-            // ADR 009: compose for the *effective* runner (overrides included); the launch tx
-            // re-captures it and refuses if the selection changed in between.
-            let config_runner = self.config.resolve_role(&job.role);
-            // One target per dispatch decision, shared by the preview and the launch capture.
-            let runner_target =
-                RunnerTarget::build(&job.role, &build.id, job.spawn_override.as_ref());
-            let runner_cfg = board
-                .preview_effective_runner(&runner_target, &config_runner)?
-                .runner;
-            let turn_id = new_turn_id();
-            let transcript_rel = turn_transcript_rel_path(&turn_id);
-            let workdir = board.job_home(&job.id)?;
-            if job.write_access
-                && !build
-                    .worktree_path
-                    .as_deref()
-                    .is_some_and(|path| Path::new(path) == workdir)
-            {
-                continue;
-            }
-            let resume_ctx = self.resume_context(&runner_cfg, &workdir);
-
-            // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
-            // re-checked here and a failing pre-check falls back to a fresh turn.
-            let mut resume_plan = None;
-            let mut fallback_note = None;
-            if job.retry_mode.as_deref() == Some("resume")
-                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
-            {
-                let prev_turn = match board.get_specialist_job(prev_job_id)? {
-                    Some(prev) => match prev.turn_id.as_deref() {
-                        Some(tid) => board.get_turn_run(tid)?,
-                        None => None,
-                    },
-                    None => None,
-                };
-                match prev_turn {
-                    Some(turn) => {
-                        match crate::resume::turn_resume_plan(&board, turn, &resume_ctx, false)? {
-                            Ok(plan) => resume_plan = Some(plan),
-                            Err(reason) => {
-                                fallback_note = Some(format!(
-                                    "previous attempt {prev_job_id} was interrupted ({reason}); check `git status` before continuing"
-                                ))
-                            }
-                        }
-                    }
-                    None => {
-                        fallback_note = Some(format!(
-                            "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
-                        ))
-                    }
-                }
-            }
-
-            // Both prompts are composed before the launch tx; the tx re-validates the resume
-            // candidate and picks one.
-            let resume_variant = match &resume_plan {
-                Some(plan) => {
-                    let since = plan
-                        .prev_delivery
-                        .launch_hwm
-                        .unwrap_or(last_msg_before)
-                        .min(last_msg_before);
-                    let instance: String = board.conn().query_row(
-                        "SELECT instance_id FROM specialist_jobs WHERE id=?",
-                        [&job.id],
-                        |r| r.get(0),
-                    )?;
-                    let delta = crate::resume::read_specialist_delta(
-                        &board,
-                        &instance,
-                        &ch_id,
-                        job.thread_id,
-                        since,
-                    )?;
-                    let prompt = crate::resume::compose_continuation_prompt(
-                        &crate::resume::ContinuationInput {
-                            prev_turn_id: &plan.candidate.id,
-                            cause: plan.candidate.outcome_cause.as_deref(),
-                            elapsed_ms: plan.candidate.duration_ms,
-                            ended_at: plan.candidate.ended_at.as_deref(),
-                            new_turn_id: &turn_id,
-                            updated_assignment: job
-                                .assignment_updated
-                                .then_some(job.prompt.as_str()),
-                            deltas: &[delta],
-                            cross_new: &[],
-                            cross_already_delivered: &[],
-                        },
-                    );
-                    Some((prompt, plan.mode.clone()))
-                }
-                None => None,
-            };
-            let mut fresh_prompt = match compose_specialist_prompt_config(
-                &self.prompt_layout()?,
-                &build,
-                &ch_id,
-                &job,
-                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
-                &recent,
-                &self.config,
-            ) {
-                Ok(prompt) => prompt,
-                Err(err) => {
-                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
-                    continue;
-                }
-            };
-            if fallback_note.is_none()
-                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
-            {
-                // Used only when the tx rejects the resume candidate.
-                fallback_note = Some(format!(
-                    "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
-                ));
-            }
-            if let Some(note) = &fallback_note {
-                fresh_prompt.push_str(&format!("\n\nNote: {note}.\n"));
-            }
-            let fresh_mode = fresh_launch_mode(&runner_cfg);
-            let mut delivery = PromptDelivery::new();
-            delivery.launch_hwm = Some(last_msg_before);
-            let lease_ttl = self.turn_lease_ttl_seconds()?;
-            let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
-            let resume_choice = resume_variant
-                .as_ref()
-                .and_then(|(_, mode)| resume_choice_for(mode, &delivery, false));
-            let spec = LaunchSpec {
-                turn_id: &turn_id,
-                actor: &actor,
-                build_id: Some(&build.id),
-                runner: &runner_cfg.runner,
-                model: runner_cfg.model.as_deref(),
-                transcript_path: &transcript_rel,
-                supervisor_holder: self.holder.as_deref(),
-                lease_holder: None,
-                resumed_from_turn_id: None,
-                runner_session_id: fresh_session.as_deref(),
-                session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
-                prompt_delivery: Some(&delivery),
-                claimed_wake_ids: &[],
-                specialist: Some(SpecialistLaunch {
-                    job_id: &job.id,
-                    write_lease: job
-                        .write_access
-                        .then_some((write_lease_key.as_str(), lease_ttl)),
-                }),
-                resume: resume_choice,
-                capture: Some(RunnerCapture {
-                    target: runner_target,
-                    config_runner: &config_runner,
-                    expected: &runner_cfg,
-                    director_fallback: None,
-                }),
-                review_turns_interval: self.config.runtime.review_turns_interval,
-            };
-            // Worktree lock (forge.md §5.4, admission locking): a write specialist must also win
-            // the build's `flock`, so it never launches while a finalizer Git child (possibly
-            // orphaned by a dead or stopped executor) still runs in this worktree. Contention is
-            // treated like `WriteLeaseBusy`: the job stays queued and is retried next tick. The
-            // lock is held across the launch tx only; the running turn is then excluded by its
-            // `worktree-write` Board lease. Unix only (no lock elsewhere: unchanged behaviour).
-            // A single attempt (`ADMISSION_LOCK_GRACE`); a stale-lock escalation needs refusals
-            // in two different ticks with no success in between (`LockRefusalStrikes`, T-76).
-            #[cfg(unix)]
-            let _admission_lock = if job.write_access {
-                match crate::worktree_lock::WorktreeLock::try_acquire_within(
-                    &self.repo_root,
-                    &build.slug,
-                    ADMISSION_LOCK_GRACE,
-                ) {
-                    Ok(Some(lock)) => {
-                        self.lock_strikes.acquired(&job.build_id);
-                        lock.mark_in_process("specialist-launch");
-                        Some(lock)
-                    }
-                    Ok(None) => {
-                        let who = crate::worktree_lock::WorktreeLock::holder_description(
-                            &self.repo_root,
-                            &build.slug,
-                        );
-                        if self
-                            .lock_refusals_logged
-                            .insert(format!("{}|{who}", build.slug))
-                        {
-                            self.log_sink.log(format!(
-                                "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` held by {who}",
-                                job.id, build.slug
-                            ));
-                        }
-                        if self.lock_strikes.refused(&job.build_id) {
-                            crate::finalize::parent::maybe_escalate_stale_lock(
-                                &mut board,
-                                &self.repo_root,
-                                &build.slug,
-                                self.holder.as_deref(),
-                            );
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        self.log_sink.log(format!(
-                            "[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` unavailable: {err:#}",
-                            job.id, build.slug
-                        ));
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let attempt = match board.launch_turn_captured(&spec) {
-                Ok(attempt) => attempt,
-                Err(err) => {
-                    // The launch tx rolled back (nothing written); fail the job visibly.
-                    self.abandon_specialist_launch(&mut board, &build, &job, &err);
-                    continue;
-                }
-            };
-            // Admission only: the launch tx committed or refused; release the lock now.
-            #[cfg(unix)]
-            drop(_admission_lock);
-            let turn_run = match attempt {
-                Ok(l) => l.turn,
-                Err(LaunchRefusal::Fenced) => {
-                    self.log_sink
-                        .log("[ab up] fenced: skipped specialist launch (supervisor lease lost)");
-                    break;
-                }
-                Err(LaunchRefusal::Held(hold)) => {
-                    self.log_sink.log(format!(
-                        "[ab up] specialist `{actor}` ({}) waits: held orphaned turn {} ({})",
-                        job.id, hold.turn_id, hold.reason
-                    ));
-                    continue;
-                }
-                Err(LaunchRefusal::BuildFinished) => {
-                    // Finalization committed between the preview and the launch tx: same
-                    // handling as the finished-build branch above.
-                    if job.retry_of_job_id.is_some() {
-                        board.cancel_queued_job(&job.id, "build already finished")?;
-                    } else {
-                        board.finish_specialist_job(
-                            &job.id,
-                            false,
-                            None,
-                            None,
-                            Some("build already finished"),
-                        )?;
-                    }
-                    continue;
-                }
-                Err(_) => continue,
-            };
-
-            let (prompt, mode) = match resume_variant {
-                Some((prompt, mode)) if turn_run.resumed_from_turn_id.is_some() => (prompt, mode),
-                _ => (fresh_prompt, fresh_mode),
-            };
-
-            let req = TurnRequest {
-                turn_id: turn_run.id.clone(),
-                actor: actor.clone(),
-                role: job.role.clone(),
-                build_slug: Some(build.slug.clone()),
-                build_branch: build.branch.clone(),
-                target_branch: build.target_branch.clone(),
-                workdir,
-                repo_root: self.repo_root.clone(),
-                prompt,
-                runner: runner_cfg,
-                timeout_seconds: self.config.runtime.turn_timeout_seconds,
-                override_scope: turn_run.override_scope.clone(),
-                process_registry: Some(Arc::clone(&self.process_registry)),
-            };
-
-            let (worker_guard, mut ctl, fenced) =
-                self.begin_worker(&turn_run.id, WorkerKind::Specialist);
-            ctl.mode = mode;
-            self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
-            let db_path_clone = db_path.clone();
-            let job_id = job.id.clone();
-            let holder = self.holder.clone();
-            let log_sink = self.log_sink.clone();
-
-            log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
-            thread::spawn(move || {
-                let res = run_headless_turn_with(&req, &ctl);
-                if fenced.load(Ordering::SeqCst) {
-                    log_sink.log(format!(
-                        "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
-                        req.turn_id
-                    ));
-                    drop(worker_guard);
-                    return;
-                }
-                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), None);
-                finish_turn(
-                    ctl.cancel.requested().and_then(|r| r.deadline),
-                    &db_path_clone,
-                    &input,
-                    &log_sink,
-                    &format!("specialist `{job_id}`"),
-                );
-                drop(worker_guard);
-            });
-
-            launched += 1;
-        }
-
+        launched += self.dispatch_specialists(&mut board)?;
         // 3. Pending wakes for reactive coordinators (`lead:<slug>`, reactive `director`, and
         // reactive custom roles)
         let pending_wakes = board.list_pending_wakes(None)?;
@@ -2290,6 +1930,458 @@ impl Supervisor {
         Ok(launched)
     }
 
+    fn dispatch_specialists(&mut self, board: &mut Board) -> Result<usize> {
+        let mut launched = 0;
+        let db_path = self.db.clone();
+        // 2. Queued specialist jobs
+        let queued_jobs = board.list_specialist_jobs(None, Some("queued"))?;
+        let targets = queued_jobs
+            .iter()
+            .map(|j| board.job_target(&j.id))
+            .collect::<Result<Vec<_>>>()?;
+        self.lock_strikes.begin_tick(
+            targets
+                .iter()
+                .map(|t| t.resource.as_deref().unwrap_or(&t.build.id)),
+        );
+        'jobs: for (job, target) in queued_jobs.into_iter().zip(targets) {
+            if self.is_fenced()
+                || self.active_specialist_count() >= self.config.runtime.max_concurrent_turns
+            {
+                break;
+            }
+            let build = target.build;
+            if matches!(build.status.as_str(), "merged" | "aborted") {
+                if job.retry_of_job_id.is_some() {
+                    // A queued successor (resume or retry) of a finished build is cancelled:
+                    // the lineage ends with no turn and no `specialist_done` wake.
+                    board.cancel_queued_job(&job.id, "build already finished")?;
+                } else {
+                    board.finish_specialist_job(
+                        &job.id,
+                        false,
+                        None,
+                        None,
+                        Some("build already finished"),
+                    )?;
+                }
+                continue;
+            }
+            if build.turns_used >= build.turns_budget {
+                self.pause_build_on_budget(
+                    board,
+                    &build.slug,
+                    build.turns_used,
+                    build.turns_budget,
+                )?;
+                continue;
+            }
+
+            if crate::board::specialists::check_pins(board.conn(), &job.instance_id).is_err() {
+                board.refresh_homes()?;
+                continue;
+            }
+            let write_lease_key = target
+                .resource
+                .clone()
+                .unwrap_or_else(|| format!("worktree-write:{}", build.slug));
+            let Some(ch_id) = board.channel_for_build(&build.id)? else {
+                self.abandon_specialist_launch(
+                    board,
+                    &build,
+                    &job,
+                    &anyhow::anyhow!("missing Build channel"),
+                );
+                continue;
+            };
+            let channel = board.get_channel(&ch_id)?;
+            let recent = board.read_recent_messages(Some(&ch_id), job.thread_id, 25)?;
+            let last_msg_before = board.latest_message_id(&ch_id)?;
+
+            let actor = format!("{}:{}", job.role, build.slug);
+            // ADR 009: compose for the *effective* runner (overrides included); the launch tx
+            // re-captures it and refuses if the selection changed in between.
+            let profile = self.profile.as_ref().map(|ctx| ctx.current());
+            let roster = profile.map(|p| &p.roster).or(self.config.roster.as_ref());
+            let config_runner = if let Some(rs) = roster {
+                let Some(r) = rs.get(&job.role).filter(|r| {
+                    r.instantiable
+                        && r.kind == crate::config::roster::Kind::Specialist
+                        && r.write_access == job.write_access
+                }) else {
+                    self.abandon_specialist_launch(
+                        board,
+                        &build,
+                        &job,
+                        &anyhow::anyhow!("specialist removed, disabled or changed write access"),
+                    );
+                    continue;
+                };
+                r.launch.clone()
+            } else {
+                self.config.resolve_role(&job.role)
+            };
+            // One target per dispatch decision, shared by the preview and the launch capture.
+            let runner_target =
+                RunnerTarget::build(&job.role, &build.id, job.spawn_override.as_ref());
+            let runner_cfg = board
+                .preview_effective_runner(&runner_target, &config_runner)?
+                .runner;
+            let turn_id = new_turn_id();
+            let transcript_rel = turn_transcript_rel_path(&turn_id);
+            let workdir = PathBuf::from(&target.instance.home);
+            let binding = match &target.change {
+                Some(c) => format!(
+                    "Selected change `{}` (`{}`)\nCheckout: {}\nWorktree: {}\nBranch: {}\nTarget: {}",
+                    c.name, c.id, c.checkout_path, c.worktree_path, c.branch, c.target_branch
+                ),
+                None => "No change selected. Read-only assignment.".to_owned(),
+            };
+            let facts = format!(
+                "Job `{}` | Instance `{}` | Build `{}`\nLaunch home: {}\n{binding}",
+                job.id,
+                job.instance_id,
+                build.id,
+                workdir.display()
+            );
+            let identity = crate::board::read_identity(board.conn())?;
+            let child = identity.as_ref().map(|id| {
+                let repo = target.change.as_ref().and_then(|c| {
+                    id.checkouts
+                        .iter()
+                        .find(|(_, r)| {
+                            r.common_dir == Path::new(&c.repository_id)
+                                && r.main_root == Path::new(&c.checkout_path)
+                                && crate::git::common_dir(&workdir).ok().as_ref()
+                                    == Some(&r.common_dir)
+                        })
+                        .map(|(n, _)| n.clone())
+                });
+                id.child(workdir.clone(), repo)
+            });
+            let resume_ctx = self.resume_context(&runner_cfg, &workdir);
+
+            // A `resume` successor resumes the turn linked to its predecessor job; eligibility is
+            // re-checked here and a failing pre-check falls back to a fresh turn.
+            let mut resume_plan = None;
+            let mut fallback_note = None;
+            if job.retry_mode.as_deref() == Some("resume")
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                let prev_turn = match board.get_specialist_job(prev_job_id)? {
+                    Some(prev) => match prev.turn_id.as_deref() {
+                        Some(tid) => board.get_turn_run(tid)?,
+                        None => None,
+                    },
+                    None => None,
+                };
+                match prev_turn {
+                    Some(turn) => {
+                        match crate::resume::turn_resume_plan(board, turn, &resume_ctx, false)? {
+                            Ok(plan) => resume_plan = Some(plan),
+                            Err(reason) => {
+                                fallback_note = Some(format!(
+                                    "previous attempt {prev_job_id} was interrupted ({reason}); check `git status` before continuing"
+                                ))
+                            }
+                        }
+                    }
+                    None => {
+                        fallback_note = Some(format!(
+                            "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                        ))
+                    }
+                }
+            }
+
+            // Both prompts are composed before the launch tx; the tx re-validates the resume
+            // candidate and picks one.
+            let resume_variant = match &resume_plan {
+                Some(plan) => {
+                    let since = plan
+                        .prev_delivery
+                        .launch_hwm
+                        .unwrap_or(last_msg_before)
+                        .min(last_msg_before);
+                    let instance = job.instance_id.clone();
+                    let delta = crate::resume::read_specialist_delta(
+                        board,
+                        &instance,
+                        &ch_id,
+                        job.thread_id,
+                        since,
+                    )?;
+                    let prompt = crate::resume::compose_continuation_prompt(
+                        &crate::resume::ContinuationInput {
+                            prev_turn_id: &plan.candidate.id,
+                            cause: plan.candidate.outcome_cause.as_deref(),
+                            elapsed_ms: plan.candidate.duration_ms,
+                            ended_at: plan.candidate.ended_at.as_deref(),
+                            new_turn_id: &turn_id,
+                            updated_assignment: job
+                                .assignment_updated
+                                .then_some(job.prompt.as_str()),
+                            deltas: &[delta],
+                            cross_new: &[],
+                            cross_already_delivered: &[],
+                        },
+                    );
+                    Some((prompt, plan.mode.clone()))
+                }
+                None => None,
+            };
+            let instructions = match (|| {
+                let layout;
+                let source = if let Some(p) = profile {
+                    crate::runner::LeadSource::Profile(p)
+                } else {
+                    layout = self.prompt_layout()?;
+                    crate::runner::LeadSource::Checkout(&layout)
+                };
+                crate::runner::specialist_instructions(source, &job, &self.config)
+            })() {
+                Ok(text) => text,
+                Err(err) => {
+                    self.abandon_specialist_launch(board, &build, &job, &err);
+                    continue;
+                }
+            };
+            let mut fresh_prompt = crate::runner::specialist_prompt(
+                &instructions,
+                &build,
+                &ch_id,
+                &job,
+                channel.as_ref().and_then(|c| c.pinned_summary.as_deref()),
+                &recent,
+            );
+            if fallback_note.is_none()
+                && let Some(prev_job_id) = job.resume_of_job_id.as_deref()
+            {
+                // Used only when the tx rejects the resume candidate.
+                fallback_note = Some(format!(
+                    "previous attempt {prev_job_id} was interrupted; check `git status` before continuing"
+                ));
+            }
+            if let Some(note) = &fallback_note {
+                fresh_prompt.push_str(&format!("\n\nNote: {note}.\n"));
+            }
+            fresh_prompt.push_str(&format!("\n{facts}\n"));
+            let resume_variant = resume_variant.map(|(prompt, mode)| {
+                (
+                    format!(
+                        "{prompt}\n{instructions}\n{facts}\nChannel: #{ch_id}\nAssignment: {}",
+                        job.prompt
+                    ),
+                    mode,
+                )
+            });
+            let fresh_mode = fresh_launch_mode(&runner_cfg);
+            let mut delivery = PromptDelivery::new();
+            delivery.launch_hwm = Some(last_msg_before);
+            let lease_ttl = self.turn_lease_ttl_seconds()?;
+            let fresh_session = fresh_mode.launch_session_id().map(str::to_string);
+            let resume_choice = resume_variant
+                .as_ref()
+                .and_then(|(_, mode)| resume_choice_for(mode, &delivery, false));
+            let spec = LaunchSpec {
+                turn_id: &turn_id,
+                actor: &actor,
+                build_id: Some(&build.id),
+                runner: &runner_cfg.runner,
+                model: runner_cfg.model.as_deref(),
+                transcript_path: &transcript_rel,
+                supervisor_holder: self.holder.as_deref(),
+                lease_holder: None,
+                resumed_from_turn_id: None,
+                runner_session_id: fresh_session.as_deref(),
+                session_source: fresh_session.as_ref().map(|_| SessionSource::Preassigned),
+                prompt_delivery: Some(&delivery),
+                claimed_wake_ids: &[],
+                specialist: Some(SpecialistLaunch {
+                    job_id: &job.id,
+                    write_lease: job
+                        .write_access
+                        .then_some((write_lease_key.as_str(), lease_ttl)),
+                }),
+                resume: resume_choice,
+                capture: Some(RunnerCapture {
+                    target: runner_target,
+                    config_runner: &config_runner,
+                    expected: &runner_cfg,
+                    director_fallback: None,
+                }),
+                review_turns_interval: self.config.runtime.review_turns_interval,
+            };
+            // Worktree lock (forge.md §5.4, admission locking): a write specialist must also win
+            // the build's `flock`, so it never launches while a finalizer Git child (possibly
+            // orphaned by a dead or stopped executor) still runs in this worktree. Contention is
+            // treated like `WriteLeaseBusy`: the job stays queued and is retried next tick. The
+            // lock is held across the launch tx only; the running turn is then excluded by its
+            // `worktree-write` Board lease. Unix only (no lock elsewhere: unchanged behaviour).
+            // A single attempt (`ADMISSION_LOCK_GRACE`); a stale-lock escalation needs refusals
+            // in two different ticks with no success in between (`LockRefusalStrikes`, T-76).
+            #[cfg(unix)]
+            let admission_locks = {
+                use crate::worktree_lock::{WorktreeLock, describe_holder};
+                let mut locks = Vec::new();
+                if job.write_access {
+                    let state = db_path.parent().context("missing Board state")?;
+                    let physical = target
+                        .resource
+                        .as_deref()
+                        .map(|key| WorktreeLock::physical_path(state, key));
+                    let legacy = (build.change_count == 1)
+                        .then(|| WorktreeLock::lock_path(&self.repo_root, &build.slug));
+                    for path in physical.into_iter().chain(legacy) {
+                        match WorktreeLock::try_acquire_path_within(&path, ADMISSION_LOCK_GRACE) {
+                            Ok(Some(lock)) => locks.push(lock),
+                            Ok(None) => {
+                                let diag = WorktreeLock::read_diag_at(&path);
+                                let who = describe_holder(diag.as_ref());
+                                if self
+                                    .lock_refusals_logged
+                                    .insert(format!("{write_lease_key}|{who}"))
+                                {
+                                    self.log_sink.log(format!("[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` held by {who} ({write_lease_key})",job.id,build.slug));
+                                }
+                                if self.lock_strikes.refused(&write_lease_key) {
+                                    crate::finalize::parent::escalate_lock(
+                                        board,
+                                        &build.slug,
+                                        self.holder.as_deref(),
+                                        diag,
+                                    );
+                                }
+                                continue 'jobs;
+                            }
+                            Err(err) => {
+                                self.log_sink.log(format!("[ab up] specialist `{actor}` ({}) waits: worktree lock for `{}` unavailable: {err:#}",job.id,build.slug));
+                                continue 'jobs;
+                            }
+                        }
+                    }
+                    self.lock_strikes.acquired(&write_lease_key);
+                    for lock in &locks {
+                        lock.mark_in_process("specialist-launch");
+                    }
+                }
+                locks
+            };
+            let attempt = match board.launch_turn_captured(&spec) {
+                Ok(attempt) => attempt,
+                Err(err) => {
+                    // The launch tx rolled back (nothing written); fail the job visibly.
+                    self.abandon_specialist_launch(board, &build, &job, &err);
+                    continue;
+                }
+            };
+            // Admission only: the launch tx committed or refused; release the lock now.
+            #[cfg(unix)]
+            drop(admission_locks);
+            let turn_run = match attempt {
+                Ok(l) => l.turn,
+                Err(LaunchRefusal::Fenced) => {
+                    self.log_sink
+                        .log("[ab up] fenced: skipped specialist launch (supervisor lease lost)");
+                    break;
+                }
+                Err(LaunchRefusal::Held(hold)) => {
+                    self.log_sink.log(format!(
+                        "[ab up] specialist `{actor}` ({}) waits: held orphaned turn {} ({})",
+                        job.id, hold.turn_id, hold.reason
+                    ));
+                    continue;
+                }
+                Err(LaunchRefusal::BudgetExhausted) => {
+                    self.pause_build_on_budget(
+                        board,
+                        &build.slug,
+                        build.turns_budget,
+                        build.turns_budget,
+                    )?;
+                    continue;
+                }
+                Err(LaunchRefusal::BuildFinished) => {
+                    // Finalization committed between the preview and the launch tx: same
+                    // handling as the finished-build branch above.
+                    if job.retry_of_job_id.is_some() {
+                        board.cancel_queued_job(&job.id, "build already finished")?;
+                    } else {
+                        board.finish_specialist_job(
+                            &job.id,
+                            false,
+                            None,
+                            None,
+                            Some("build already finished"),
+                        )?;
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
+            let (prompt, mode) = match resume_variant {
+                Some((prompt, mode)) if turn_run.resumed_from_turn_id.is_some() => (prompt, mode),
+                _ => (fresh_prompt, fresh_mode),
+            };
+
+            let req = TurnRequest {
+                turn_id: turn_run.id.clone(),
+                actor: actor.clone(),
+                role: job.role.clone(),
+                build_slug: Some(build.slug.clone()),
+                build_branch: target.change.as_ref().map(|c| c.branch.clone()),
+                target_branch: target.change.as_ref().map(|c| c.target_branch.clone()),
+                workdir,
+                repo_root: self.repo_root.clone(),
+                prompt,
+                runner: runner_cfg,
+                timeout_seconds: self.config.runtime.turn_timeout_seconds,
+                override_scope: turn_run.override_scope.clone(),
+                process_registry: Some(Arc::clone(&self.process_registry)),
+            };
+
+            let (worker_guard, mut ctl, fenced) =
+                self.begin_worker(&turn_run.id, WorkerKind::Specialist);
+            ctl.mode = mode;
+            ctl.child = child;
+            if target.home.is_some() {
+                ctl.pinned_db = Some(db_path.clone());
+            }
+            self.install_turn_hooks(&mut ctl, &db_path, &turn_run.id);
+            let db_path_clone = db_path.clone();
+            let job_id = job.id.clone();
+            let holder = self.holder.clone();
+            let log_sink = self.log_sink.clone();
+
+            log_sink.log(format!("[ab up] spawning specialist `{actor}` ({job_id})"));
+            thread::spawn(move || {
+                let res = run_headless_turn_with(&req, &ctl);
+                if fenced.load(Ordering::SeqCst) {
+                    log_sink.log(format!(
+                        "[ab up] fenced: skipped completion of turn `{}` (supervisor lease lost)",
+                        req.turn_id
+                    ));
+                    drop(worker_guard);
+                    return;
+                }
+                let input = completion_input(&req.turn_id, res, holder, Some(resume_ctx), None);
+                finish_turn(
+                    ctl.cancel.requested().and_then(|r| r.deadline),
+                    &db_path_clone,
+                    &input,
+                    &log_sink,
+                    &format!("specialist `{job_id}`"),
+                );
+                drop(worker_guard);
+            });
+
+            launched += 1;
+        }
+
+        Ok(launched)
+    }
+
     fn pause_build_on_budget(
         &self,
         board: &mut Board,
@@ -2323,9 +2415,7 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Backs out of a specialist launch whose atomic launch capture failed: finalizes the
-    /// `running` job as failed, releases its write lease, posts a wake-suppressed notice, and
-    /// enqueues the usual `specialist_done` wake so the Lead is never stalled.
+    /// Settle a queued launch failure and notify its Lead in one transaction.
     fn abandon_specialist_launch(
         &self,
         board: &mut Board,
@@ -2337,77 +2427,20 @@ impl Supervisor {
             "[ab up] launch capture failed for specialist `{}` ({}): {err:#}",
             job.role, job.id
         ));
-        if let Err(e) = board.finish_specialist_job(
-            &job.id,
-            false,
-            Some(-1),
-            None,
-            Some(&format!("launch capture failed: {err:#}")),
+        if matches!(board.channel_for_build(&build.id), Ok(None)) {
+            self.log_sink.log(format!(
+                "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
+                build.slug, job.id
+            ));
+        }
+        if let Err(e) = board.abandon_job(
+            job,
+            &format!("launch capture failed: {err:#}"),
+            self.holder.as_deref(),
         ) {
             self.log_sink.log(format!(
-                "[ab up] failed to finish specialist_job `{}`: {e:#}",
-                job.id
-            ));
-        }
-        if job.write_access
-            && let Err(e) =
-                board.release_lease(&format!("worktree-write:{}", build.slug), Some(&job.id))
-        {
-            self.log_sink.log(format!(
-                "[ab up] failed to release worktree-write lease for `{}`: {e:#}",
-                job.id
-            ));
-        }
-        // A missing build channel only skips the notice: the `specialist_done` wake still goes
-        // out so the Lead learns the job ended.
-        let ch = match board.channel_for_build(&build.id) {
-            Ok(Some(ch)) => Some(ch),
-            Ok(None) => {
-                self.log_sink.log(format!(
-                    "[ab up] build `{}` has no build channel, skipping launch-failure notice for `{}`",
-                    build.slug, job.id
-                ));
-                None
-            }
-            Err(e) => {
-                self.log_sink.log(format!(
-                    "[ab up] build channel lookup for `{}` failed, skipping launch-failure notice for `{}`: {e:#}",
-                    build.slug, job.id
-                ));
-                None
-            }
-        };
-        let msg_id = match ch.as_deref().map(|ch| {
-            board.post_message_with_options(
-                ch,
-                job.thread_id,
-                "system",
-                &format!(
-                    "Specialist `{}` ({}) failed to launch: launch capture failed: {err:#}",
-                    job.role, job.id
-                ),
-                &[],
-                PostOptions {
-                    suppress_lead_wake: true,
-                    suppress_mentions: true,
-                    ..PostOptions::default()
-                },
-            )
-        }) {
-            Some(Ok(m)) => Some(m.id),
-            Some(Err(e)) => {
-                self.log_sink.log(format!(
-                    "[ab up] failed to post launch failure notice for `{}`: {e:#}",
-                    job.id
-                ));
-                None
-            }
-            None => None,
-        };
-        if let Err(e) = board.notify_specialist_done(&build.id, ch.as_deref(), msg_id) {
-            self.log_sink.log(format!(
-                "[ab up] failed to enqueue specialist_done wake for `lead:{}`: {e:#}",
-                build.slug
+                "failed to settle {} in {}: {e:#}",
+                job.id, build.slug
             ));
         }
     }
@@ -2596,6 +2629,15 @@ impl Supervisor {
         let unread = fresh_read.delta.messages;
         let channel = board.get_channel(&ch)?;
         let jobs = board.list_specialist_jobs(Some(&build.id), None)?;
+        let completed = claimed
+            .iter()
+            .filter_map(|w| w.specialist_job_id.as_deref())
+            .collect::<Vec<_>>();
+        let completed = if completed.is_empty() {
+            String::new()
+        } else {
+            format!("Completed specialist jobs: {}", completed.join(", "))
+        };
         let forge_ctx = if profile.is_none() && build.change_count == 1 {
             crate::forge::prompt_context(&self.config)
         } else {
@@ -2639,6 +2681,7 @@ impl Supervisor {
             )
         })()
         .map(|mut p| {
+            push_prompt_section(&mut p, &completed);
             push_prompt_section(&mut p, &format!("Lead home: {}", workdir.display()));
             push_prompt_section(
                 &mut p,
@@ -2690,6 +2733,7 @@ impl Supervisor {
                     &mut prompt,
                     &crate::runner::custom_specialists_section(&self.config),
                 );
+                push_prompt_section(&mut prompt, &completed);
                 push_prompt_section(&mut prompt, &format_pending_timers_section(&pending_timers));
                 if let Some(dm) = &dm {
                     let section = match profile {
@@ -2751,6 +2795,17 @@ impl Supervisor {
         let turn_run = match board.launch_turn_captured(&spec) {
             Ok(Ok(l)) => l.turn,
             Ok(Err(refusal)) => {
+                if matches!(refusal, LaunchRefusal::BudgetExhausted) {
+                    self.pause_build_on_budget(
+                        board,
+                        slug,
+                        build.turns_budget,
+                        build.turns_budget,
+                    )?;
+                    board.complete_wakes(&wake_ids)?;
+                    board.release_lease(&lease_key, Some(&lease_holder))?;
+                    return Ok(false);
+                }
                 let _ = board.release_unlaunched_lead_wakes(
                     &wake_ids,
                     &build.id,

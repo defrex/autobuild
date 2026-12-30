@@ -2,6 +2,12 @@
 
 Product: [ADR 031](../decisions/031-multiple-directories.md) amends the single-checkout specification below. Where they differ, this opening section takes precedence. The earlier mechanics remain the baseline for unchanged behavior.
 
+### Build specialist selection
+
+Use `ab spawn ROLE --build SLUG --change NAME --prompt TEXT` in checkout or profile mode. The Build defaults to `AB_BUILD`. A sole change is implicit. With zero or several changes a writer requires a selection and an unselected reader defaults to the Lead home. Use `--dir PATH` to choose a separate launch home. Profile `--name` and `--reply-to` select standalone assignment and exclude explicit Build flags.
+
+JSON includes `id`, `instance_id`, `build_id` and nullable `change_id`. Select the same change when retrying. `--fresh` retains the assignment binding. `--force` bypasses duplicate detection only.
+
 ### Named worktrees
 
 Both dispatchers accept `ab worktree list`, `create NAME [--path PATH]` and `register NAME --path PATH [--take-ownership]`. Pass `--build SLUG` or set `AB_BUILD`. Global `--repo KEY` filters inspection and selects a destination independently of the caller’s home. Creation and registration require an unambiguous checkout and accept `--branch BRANCH`, `--base REF` and `--target BRANCH`. Resolve relative paths from the caller. Use `--source` at intake only.
