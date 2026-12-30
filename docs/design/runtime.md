@@ -1240,8 +1240,11 @@ remain deferred.
 
 ### Schedule execution boundaries
 
-Product: Schedule ticks share a one-second cooperative application budget. Budget
-exhaustion, shutdown, fencing, or posting failures roll back the whole tick,
+Product: Each tick shares one cumulative second of cooperative evaluation time
+across all schedules for cron parsing, next-fire searches and missed occurrences.
+SQLite waits, message posting and state updates do not consume this allowance.
+Cancellation checks continue during replay and immediately before commit.
+Budget exhaustion, shutdown, fencing, or posting failures roll back the whole tick,
 including messages, wakes and cursor changes. Exact supervisor holder checks run
 at entry and before commit; disk/SQLite stalls are not a real-time guarantee.
 Disabled targets retain due cursors; disabled schedules discard them. Manual runs

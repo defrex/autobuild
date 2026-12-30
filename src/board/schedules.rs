@@ -2,7 +2,7 @@
 use super::{Board, Message, PostOptions, forge::Guarded, lifecycle::supervisor_guard_tx};
 use crate::{
     config::{Config, MissedPolicy, ScheduleConfig},
-    schedule::{CronSchedule, EvaluationBudget},
+    schedule::{CronSchedule, TickBudget},
     timezone::parse_zone,
 };
 use anyhow::{Context, Result, bail};
@@ -89,8 +89,8 @@ impl Board {
         now: DateTime<Utc>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Guarded<usize>> {
-        let b = EvaluationBudget::new(cancelled);
-        b.check()?;
+        let mut budget = TickBudget::new(cancelled);
+        budget.check_cancelled()?;
         let tx = self.write_tx()?;
         if !supervisor_guard_tx(&tx, Some(holder))? {
             return Ok(Guarded::Fenced);
@@ -106,16 +106,19 @@ impl Board {
             }
         }
         for (n, s) in &c.schedules {
-            b.check()?;
+            budget.check_cancelled()?;
             if !s.enabled {
                 continue;
             }
             let z = effective_zone(&tx, s)?;
             let f = fingerprint(s, z)?;
-            let cron = CronSchedule::parse(s.cron.as_deref().context("schedule cron missing")?)?;
+            let rule = s.cron.as_deref().context("schedule cron missing")?;
+            let cron = budget.evaluate(|_| CronSchedule::parse(rule))?;
             let previous = old.iter().find(|r| r.name == *n);
             if previous.is_none_or(|r| r.config_fingerprint != f) {
-                let next = cron.next_with_budget(now, z, &b)?.to_rfc3339();
+                let next = budget
+                    .evaluate(|b| cron.next_with_budget(now, z, b))?
+                    .to_rfc3339();
                 tx.prepare_cached("INSERT INTO schedule_state(name,config_fingerprint,next_fire_at,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(name) DO UPDATE SET config_fingerprint=excluded.config_fingerprint,next_fire_at=excluded.next_fire_at,updated_at=excluded.updated_at")?.execute(params![n,f,next,stamp])?;
                 continue;
             }
@@ -135,24 +138,26 @@ impl Board {
             let (count, dropped, next) = if let Some(result) = evaluations.get(&key) {
                 *result
             } else {
-                let result = match s.missed {
-                    MissedPolicy::Each => {
-                        let m = cron.missed_with_budget(due, now, z, &b)?;
-                        (m.tail.len(), m.total.saturating_sub(100), m.next)
-                    }
-                    MissedPolicy::Once => (1, 0, cron.next_with_budget(now, z, &b)?),
-                    MissedPolicy::Skip => (0, 0, cron.next_with_budget(now, z, &b)?),
-                };
+                let result = budget.evaluate(|b| {
+                    Ok(match s.missed {
+                        MissedPolicy::Each => {
+                            let m = cron.missed_with_budget(due, now, z, b)?;
+                            (m.tail.len(), m.total.saturating_sub(100), m.next)
+                        }
+                        MissedPolicy::Once => (1, 0, cron.next_with_budget(now, z, b)?),
+                        MissedPolicy::Skip => (0, 0, cron.next_with_budget(now, z, b)?),
+                    })
+                })?;
                 evaluations.insert(key, result);
                 result
             };
             for _ in 0..count {
-                b.check()?;
+                budget.check_cancelled()?;
                 post(&tx, c, n, s, &stamp)?;
                 posted += 1;
             }
             if dropped > 0 {
-                b.check()?;
+                budget.check_cancelled()?;
                 Self::post_message_with_options_tx(
                     &tx,
                     "escalations",
@@ -174,7 +179,7 @@ impl Board {
             )?
             .execute(params![n, next.to_rfc3339(), stamp])?;
         }
-        b.check()?;
+        budget.check_cancelled()?;
         if !supervisor_guard_tx(&tx, Some(holder))? {
             return Ok(Guarded::Fenced);
         }

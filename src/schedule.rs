@@ -4,6 +4,46 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use std::time::{Duration as StdDuration, Instant};
 
+const EVALUATION_LIMIT: StdDuration = StdDuration::from_secs(1);
+
+/// Share one cron allowance across a tick, pausing it during Board I/O.
+pub(crate) struct TickBudget<'a> {
+    remaining: StdDuration,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> TickBudget<'a> {
+    pub(crate) fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            remaining: EVALUATION_LIMIT,
+            cancelled,
+        }
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if (self.cancelled)() {
+            bail!("schedule evaluation cancelled")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate<T>(
+        &mut self,
+        f: impl FnOnce(&EvaluationBudget<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let budget = EvaluationBudget {
+            deadline: Instant::now() + self.remaining,
+            cancelled: self.cancelled,
+        };
+        let result = budget
+            .check()
+            .and_then(|()| f(&budget))
+            .and_then(|value| budget.check().map(|()| value));
+        self.remaining = budget.deadline.saturating_duration_since(Instant::now());
+        result
+    }
+}
+
 pub struct EvaluationBudget<'a> {
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
@@ -11,7 +51,7 @@ pub struct EvaluationBudget<'a> {
 impl<'a> EvaluationBudget<'a> {
     pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
         Self {
-            deadline: Instant::now() + StdDuration::from_secs(1),
+            deadline: Instant::now() + EVALUATION_LIMIT,
             cancelled,
         }
     }
@@ -480,6 +520,58 @@ mod tests {
         assert_eq!(m.next, t("2030-01-01T00:01:00Z"));
         eprintln!("ten-year calendar {:?}", start.elapsed());
     }
+    #[test]
+    fn expired_deadline_stops_next_and_missed_searches() {
+        let cron = CronSchedule::parse("* * * * *").unwrap();
+        let now = t("2026-01-01T00:00:00Z");
+        let expired = EvaluationBudget {
+            deadline: Instant::now(),
+            cancelled: &|| false,
+        };
+        assert!(cron.next_with_budget(now, Tz::UTC, &expired).is_err());
+        assert!(
+            cron.missed_with_budget(now, now, Tz::UTC, &expired)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tick_budget_pauses_between_evaluations() {
+        let mut tick = TickBudget::new(&|| false);
+        tick.evaluate(|_| Ok(())).unwrap();
+        std::thread::sleep(EVALUATION_LIMIT);
+        tick.evaluate(|_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn tick_budget_charges_work_even_without_inner_checks() {
+        let mut tick = TickBudget::new(&|| false);
+        let result = tick.evaluate(|_| {
+            std::thread::sleep(EVALUATION_LIMIT);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(tick.remaining, StdDuration::ZERO);
+        assert!(
+            tick.evaluate::<()>(|_| panic!("exhausted budget reset"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluation_error_precedes_post_check() {
+        let cancelled = std::cell::Cell::new(false);
+        let check = || cancelled.get();
+        let mut tick = TickBudget::new(&check);
+        let error = tick
+            .evaluate::<()>(|_| {
+                cancelled.set(true);
+                bail!("calendar overflow")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "calendar overflow");
+    }
+
     #[test]
     fn deterministic_cancel() {
         let c = CronSchedule::parse("* * * * *").unwrap();

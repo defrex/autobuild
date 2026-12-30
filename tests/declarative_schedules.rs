@@ -1,9 +1,10 @@
 //! Product schedule durability, atomicity and authority.
 use autobuild::{
-    board::Board,
+    board::{Board, forge::Guarded},
     config::{Config, MissedPolicy, ScheduleConfig},
 };
 use chrono::{DateTime, Utc};
+use std::cell::Cell;
 fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
@@ -92,15 +93,14 @@ fn sixty_four_schedule_measurement() {
     b.tick_schedules(&c, "test", t("2019-12-31T23:59:00Z"), &|| false)
         .unwrap();
     let start = std::time::Instant::now();
-    b.tick_schedules(&c, "test", t("2030-01-01T00:00:00Z"), &|| false)
+    let result = b
+        .tick_schedules(&c, "test", t("2030-01-01T00:00:00Z"), &|| false)
         .unwrap();
     eprintln!("64 ten-year schedules {:?}", start.elapsed());
-    assert!(
-        b.list_schedule_states()
-            .unwrap()
-            .iter()
-            .all(|s| s.fire_count == 100)
-    );
+    assert_eq!(result, Guarded::Done(6400));
+    let states = b.list_schedule_states().unwrap();
+    assert_eq!(states.len(), 64);
+    assert!(states.iter().all(|s| s.fire_count == 100));
 }
 
 #[test]
@@ -127,9 +127,78 @@ fn replay_sql_failure_rolls_back_and_releases_renewal_lock() {
         .unwrap();
     assert_eq!(b.list_schedule_states().unwrap()[0].fire_count, 100);
 }
+// The final polls cover 100 posts, the truncation warning and the commit.
+fn replay_poll_count(now: DateTime<Utc>) -> usize {
+    let (_dir, mut b) = setup();
+    let checks = Cell::new(0);
+    let result = b
+        .tick_schedules(&config(1), "test", now, &|| {
+            checks.set(checks.get() + 1);
+            false
+        })
+        .unwrap();
+    assert_eq!(result, Guarded::Done(100));
+    assert!(checks.get() >= 102);
+    checks.get()
+}
+
+#[test]
+fn slow_replay_does_not_exhaust_cron_budget() {
+    let now = t("2020-01-01T02:00:00Z");
+    let count = replay_poll_count(now);
+    let (_dir, mut b) = setup();
+    let checks = Cell::new(0);
+    let result = b
+        .tick_schedules(&config(1), "test", now, &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == count - 50 {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            false
+        })
+        .unwrap();
+    assert_eq!(checks.get(), count);
+    assert_eq!(result, Guarded::Done(100));
+    assert_eq!(b.list_schedule_states().unwrap()[0].fire_count, 100);
+    assert_eq!(
+        b.read_messages(Some("general"), None, None, 101)
+            .unwrap()
+            .len(),
+        100
+    );
+    let warnings = b.read_messages(Some("escalations"), None, None, 2).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].body,
+        "Schedule test0: dropped 21 earlier occurrences (replaying newest 100)."
+    );
+}
+
+#[test]
+fn cancellation_during_replay_rolls_back() {
+    let now = t("2020-01-01T02:00:00Z");
+    let cancel_at = replay_poll_count(now) - 50;
+    let (_dir, mut b) = setup();
+    let before = serde_json::to_value(b.list_schedule_states().unwrap()).unwrap();
+    let checks = Cell::new(0);
+    assert!(
+        b.tick_schedules(&config(1), "test", now, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == cancel_at
+        })
+        .is_err()
+    );
+    assert_eq!(checks.get(), cancel_at);
+    assert_eq!(
+        serde_json::to_value(b.list_schedule_states().unwrap()).unwrap(),
+        before
+    );
+    assert!(b.read_messages(None, None, None, 100).unwrap().is_empty());
+    assert!(b.list_pending_wakes(None).unwrap().is_empty());
+}
+
 #[test]
 fn cancellation_immediately_before_commit_rolls_back() {
-    use std::cell::Cell;
     let (_dir, mut b) = setup();
     let checks = Cell::new(0);
     b.tick_schedules(&config(1), "test", t("2020-01-01T00:01:00Z"), &|| {
@@ -367,15 +436,14 @@ fn sixty_four_toronto_backlogs_do_not_starve() {
     b.tick_schedules(&c, "test", t("2019-12-31T23:59:00Z"), &|| false)
         .unwrap();
     let start = std::time::Instant::now();
-    b.tick_schedules(&c, "test", t("2030-01-01T00:00:00Z"), &|| false)
+    let result = b
+        .tick_schedules(&c, "test", t("2030-01-01T00:00:00Z"), &|| false)
         .unwrap();
     eprintln!("64 Toronto ten-year schedules {:?}", start.elapsed());
-    assert!(
-        b.list_schedule_states()
-            .unwrap()
-            .iter()
-            .all(|s| s.fire_count == 100)
-    );
+    assert_eq!(result, Guarded::Done(6400));
+    let states = b.list_schedule_states().unwrap();
+    assert_eq!(states.len(), 64);
+    assert!(states.iter().all(|s| s.fire_count == 100));
 }
 
 #[test]
