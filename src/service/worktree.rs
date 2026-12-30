@@ -133,16 +133,17 @@ impl Session<'_> {
         } else if let Some(t) = turn {
             ensure!(db.prepare("SELECT 1 FROM turn_runs WHERE id=? AND actor=? AND instance_id=? AND ended_at IS NULL AND build_id IS ?")?.exists(params![t,self.actor,i.id,i.build_id])?,"stale turn");
             if owner && self.config.roster.is_some() {
-                // Migrated checkout Directors retain their unpinned legacy turns.
-                // An explicit turn binding still limits the roster grant.
+                // Unpinned Project Leads can rely on the roster alone. A home pin
+                // requires a binding, and any binding limits the roster grant.
                 ensure!(
                     db.prepare(
                         "SELECT 1 FROM turn_bindings,json_each(grants)
                          WHERE turn_id=?1 AND value IN ('builds','*')
-                         UNION ALL SELECT 1 WHERE ?2 AND NOT EXISTS
-                         (SELECT 1 FROM turn_bindings WHERE turn_id=?1)"
+                         UNION ALL SELECT 1
+                         WHERE NOT EXISTS(SELECT 1 FROM instance_home_pins WHERE instance_id=?2)
+                           AND NOT EXISTS(SELECT 1 FROM turn_bindings WHERE turn_id=?1)"
                     )?
-                    .exists(params![t, migrated])?,
+                    .exists(params![t, i.id])?,
                     "permission denied: builds grant required"
                 );
             }

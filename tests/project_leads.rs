@@ -1305,3 +1305,63 @@ fn worktree_project_lead_needs_assignment_and_turn_grant() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn reactive_worktree_grants_require_a_binding_only_for_pinned_homes() -> anyhow::Result<()> {
+    let (tmp, s) = setup();
+    let mut board = s.open_board()?;
+    let actor = "shop-lead";
+    board.create_build_with_owner(
+        "active",
+        None,
+        "main",
+        "ab/active",
+        "/tmp/active",
+        None,
+        10,
+        Some(actor),
+        None,
+    )?;
+    // Reactive Project Leads normally launch without a home pin or turn binding.
+    let turn = board.start_turn_run(None, actor, None, "sh:true", None, None)?;
+    let create = |name: &str| {
+        support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), tmp.path())
+            .env("AB_ACTOR", actor)
+            .env("AB_ROLE", actor)
+            .env("AB_TURN_ID", &turn.id)
+            .args([
+                "worktree", "create", name, "--build", "active", "--target", "main",
+            ])
+            .output()
+    };
+    let config = tmp.path().join("autobuild.toml");
+    fs::write(
+        &config,
+        checkout_config().replace("\"builds\", \"merge\"", "\"merge\""),
+    )?;
+    let out = create("denied")?;
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("builds required"),
+        "{out:?}"
+    );
+
+    fs::write(&config, checkout_config())?;
+    let out = create("allowed")?;
+    assert!(out.status.success(), "{out:?}");
+    fs::write(&config, checkout_config().replace("\"builds\"", "\"*\""))?;
+    let out = create("wildcard")?;
+    assert!(out.status.success(), "{out:?}");
+
+    board.conn().execute(
+        "INSERT INTO instance_home_pins(instance_id,requested,home) VALUES(?1,?2,?2)",
+        rusqlite::params![actor, tmp.path().to_str()],
+    )?;
+    let out = create("pinned")?;
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("builds grant required"),
+        "{out:?}"
+    );
+    board.finish_turn_run(&turn.id, Some(0), 1, None, None)?;
+    Ok(())
+}
