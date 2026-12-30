@@ -76,7 +76,7 @@ pub struct State {
     pub cleanup: Cleanup,
     actor: String,
     ticket: Option<String>,
-    owed: Vec<String>,
+    pending_intake: Vec<String>,
 }
 pub fn state(db: &Connection, id: &str) -> Result<State> {
     let mut stmt = db.prepare("SELECT * FROM build_terminals WHERE build_id=?")?;
@@ -107,7 +107,11 @@ pub fn state(db: &Connection, id: &str) -> Result<State> {
         } else {
             None
         },
-        owed: serde_json::from_str(&r.get::<_, String>("owed_intake_json")?)?,
+        pending_intake: if r.get::<_, String>("intake_state")? == "pending" {
+            serde_json::from_str(&r.get::<_, String>("owed_intake_json")?)?
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -196,7 +200,7 @@ impl Run<'_, '_> {
             )?;
         }
         let tracker = match (profile, &self.build.ticket_id) {
-            (Some(p), Some(tid)) => {
+            (Some(p), Some(tid)) if state.ticket.is_some() || !state.pending_intake.is_empty() => {
                 let source: String = self.board.conn().query_row(
                     "SELECT source_id FROM tickets WHERE id=?",
                     [tid],
@@ -227,7 +231,7 @@ impl Run<'_, '_> {
                 FinalizePoint::AfterStep(FinalizeStep::Ticket),
             )?;
         }
-        if !state.owed.is_empty() {
+        if !state.pending_intake.is_empty() {
             self.board
                 .bind_tracker(&tracker.config.tickets, profile.is_some())?;
             fire(
@@ -243,7 +247,7 @@ impl Run<'_, '_> {
                 if changed == 1 {
                     crate::board::finalize::announce_tx(
                         tx,
-                        &state.owed,
+                        &state.pending_intake,
                         &tracker.config.tickets,
                         now,
                     )?;
@@ -410,7 +414,10 @@ impl Run<'_, '_> {
                 "missing checkout binding"
             );
         } else {
-            ensure!(root == self.env.repo_root, "foreign checkout")
+            ensure!(
+                root == self.env.repo_root.canonicalize()?,
+                "foreign checkout"
+            )
         }
         let path = Path::new(&c.worktree_path);
         let Some(_lock) = cleanup_lock(

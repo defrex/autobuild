@@ -2837,3 +2837,75 @@ fn shop_abort_preserves_replaced_tree_and_external_branch() -> anyhow::Result<()
     )?);
     Ok(())
 }
+
+#[test]
+fn shop_notices_replay_skips_settled_tracker_steps() -> anyhow::Result<()> {
+    let (tmp, _) = shop_fixture(0, true);
+    let root = tmp.path();
+    let db = autobuild::board::Board::open(&root.join("state/board.db"))?;
+    let interrupt = |point: &str| -> anyhow::Result<()> {
+        let out = shop_command(root, "complete")
+            .env("AB_TEST_FINALIZE_ABORT_AT", point)
+            .output()?;
+        assert!(!out.status.success());
+        db.conn().execute(
+            "UPDATE leases SET expires_at='2000' WHERE resource='finalize:shop'",
+            [],
+        )?;
+        Ok(())
+    };
+    interrupt("after_ticket")?;
+    // Model a previously recorded intake obligation in the command tracker fixture.
+    db.conn().execute(
+        "UPDATE build_terminals SET intake_state='pending',
+         owed_intake_json=json_array((SELECT id FROM tickets))",
+        [],
+    )?;
+    let file = root.join("profile.toml");
+    let original = fs::read_to_string(&file)?;
+    let changed = original.replace("namespace=\"shop\"", "namespace=\"other\"");
+    let admit = |config: &str| -> anyhow::Result<()> {
+        fs::write(&file, config)?;
+        drop(RuntimeContext::profile(&file)?.admit(&[])?);
+        Ok(())
+    };
+    admit(&changed)?;
+    let retry = || -> anyhow::Result<Value> {
+        Ok(serde_json::from_str(&ok(
+            shop_command(root, "complete").env("AB_TEST_FINALIZE_ABORT_AT", "before_intake")
+        ))?)
+    };
+    let pending = retry()?;
+    assert_eq!(pending["effects_pending"], true);
+    assert!(
+        pending["warnings"]
+            .to_string()
+            .contains("terminal tracker binding missing")
+    );
+    admit(&original)?;
+    interrupt("after_intake")?;
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM build_terminals WHERE ticket_state='done' AND intake_state='done' AND notices_state='pending'"
+        ),
+        1
+    );
+    admit(&changed)?;
+    assert_eq!(retry()?["effects_pending"], false);
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM build_terminals WHERE completed_at IS NOT NULL AND ticket_attempts=1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            root,
+            "SELECT count(*) FROM messages WHERE channel_id='general' AND body LIKE '%completed by%'"
+        ),
+        1
+    );
+    Ok(())
+}

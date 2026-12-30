@@ -1380,3 +1380,53 @@ fn completion_serializes_against_registration_and_abort() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn terminal_cleanup_accepts_symlinked_checkout_root() -> anyhow::Result<()> {
+    use autobuild::service::Service;
+    use support::fixture_git;
+    for complete in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("repo");
+        let binding = checkout(&root);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias)?;
+        std::fs::write(root.join("autobuild.toml"), "base_branch='main'\n")?;
+        fixture_git(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ],
+        );
+        fixture_git(&root, &["branch", "-M", "main"]);
+        let wt = tmp.path().join("owned");
+        autobuild::git::create_worktree(&root, "main", "feature", &wt)?;
+        let svc = Service::for_repo(alias, "user".into(), None)?;
+        let mut db = svc.open_board()?;
+        db.create_build_with_changes(
+            coord("review", &root),
+            &[NewChange {
+                owns_worktree: true,
+                worktree_path: &wt,
+                ..change("one", &binding)
+            }],
+        )?;
+        if complete {
+            svc.merge_complete("review", true)?;
+            assert!(!svc.build_complete("review", "Accepted")?.effects_pending);
+        } else {
+            assert!(!svc.build_abort("review", None)?.effects_pending);
+        }
+        assert!(!wt.exists());
+        assert!(!autobuild::git::branch_exists(&root, "feature")?);
+    }
+    Ok(())
+}
