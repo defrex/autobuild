@@ -256,7 +256,7 @@ impl Board {
     }
 }
 
-pub(crate) fn current(db: &Connection) -> Result<bool> {
+pub(super) fn current(db: &Connection) -> Result<bool> {
     Ok(db.prepare("SELECT 1 WHERE
       (SELECT count(*) FROM sqlite_schema WHERE name IN ('build_compat','changes_branch','changes_target','changes_pr','change_identity','receipt_replacement','receipt_binding','receipt_delete','journal_binding','journal_lineage','change_check_INSERT','change_check_UPDATE'))=12
       AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')

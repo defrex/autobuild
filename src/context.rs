@@ -712,9 +712,13 @@ impl RuntimeContext {
             ensure!(
                 board
                     .conn()
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name='turn_bindings'")?
-                    .exists([])?
-                    && board::changes::current(board.conn())?,
+                    .prepare("SELECT 1 WHERE
+                        (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+                         ('turn_bindings','start_intents','change_intents','change_origins','change_history'))=5
+                        AND EXISTS(SELECT 1 FROM pragma_table_info('builds') WHERE name='completion_mode')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guard_builds_INSERT'
+                                   AND sql LIKE '%ab_change_writer_v4()%')")?
+                    .exists([])?,
                 "run ab --profile {} up to upgrade this Board",
                 path.display()
             );

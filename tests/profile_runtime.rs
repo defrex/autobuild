@@ -1986,3 +1986,22 @@ touch "$AB_BOARD_STATE/finished"
     assert_eq!(count(root, "SELECT count(*) FROM changes"), 2);
     assert_eq!(count(root, "SELECT count(*) FROM change_intents"), 0);
 }
+
+#[test]
+fn profile_worktree_requires_the_named_change_schema() {
+    let tmp = setup();
+    let file = tmp.path().join("profile.toml");
+    let mut ctx = RuntimeContext::profile(&file).unwrap();
+    drop(ctx.admit(&[]).unwrap());
+    ctx.open_existing()
+        .unwrap()
+        .conn()
+        .execute_batch("DROP TABLE change_intents")
+        .unwrap();
+    let result = profile(tmp.path())
+        .args(["worktree", "list", "--build", "unknown"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("up to upgrade this Board"));
+}
