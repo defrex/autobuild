@@ -90,3 +90,8 @@ Record a repository's own ticket standard, template or required sections in `## 
 
 This section holds this repository's policy for this skill.
 Where it conflicts with the defaults above, this section takes precedence.
+
+- **Product vs. Repo.** Start every ticket title and the first line of its body with the same prefix, `Product:` for what ships to everyone or `Repo:` for how we run Autobuild here. See `AGENTS.md` and ask if the boundary is unclear. Keep this repository’s tracker, labels, verify commands, branch habits and merge policy out of Product tickets. File local adoption separately as `Repo:`.
+- **Docs first.** Before filing an implementation ticket for an architectural or behavioral change, settle the design in `docs/`, resolve relevant `[OPEN]` items, add or update ADRs and commit those decisions to `main`. Link the governing ADR or design doc in the ticket.
+- **Test flakes go straight to `ready`.** For a flake observed during `ab verify` or a build, search for an open ticket first. Reuse it and promote it from `triage` to `ready` if needed. Otherwise file with `ab ticket create --status ready --priority normal` (not `--status triage`) so it enters Queue Promotion immediately.
+- **Tracker scope.** Use `ab ticket create` for Autobuild work. It automatically scopes GitHub Issues with the default `scope_label = "autobuild"`. Never use `gh issue create` to file an out-of-scope issue intended for Autobuild.
