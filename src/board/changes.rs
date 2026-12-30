@@ -130,6 +130,15 @@ pub(super) fn pin_change(db: &Connection, id: &str, path: &str) -> Result<()> {
 }
 impl Change {
     pub(crate) fn check_live(&self, db: &Connection) -> Result<()> {
+        self.check_worktree(db, true)
+    }
+
+    // A landed change can still have a pinned worktree until terminal cleanup.
+    pub(crate) fn check_worktree_identity(&self, db: &Connection) -> Result<()> {
+        self.check_worktree(db, false)
+    }
+
+    fn check_worktree(&self, db: &Connection, require_active: bool) -> Result<()> {
         let path = Path::new(&self.worktree_path);
         let actual = registered(path)?;
         let pin = super::assignments::Pin::resolve(path)?;
@@ -147,7 +156,7 @@ impl Change {
             JOIN change_origins o ON o.change_id=c.id JOIN change_pins p ON p.change_id=c.id
             WHERE c.id=? AND c.build_id=? AND c.repository_id=? AND c.branch=? AND c.target_branch=?
             AND c.worktree_path=? AND o.physical_path=? AND p.pin=?
-            AND b.status NOT IN ('aborted','merged') AND c.landing_state IN ('active','queued')",
+            AND (NOT ? OR (b.status NOT IN ('aborted','merged') AND c.landing_state IN ('active','queued')))",
         )?;
         ensure!(
             live.exists(params![
@@ -158,7 +167,8 @@ impl Change {
                 self.target_branch,
                 self.worktree_path,
                 pin.home,
-                serde_json::to_string(&pin)?
+                serde_json::to_string(&pin)?,
+                require_active
             ])?,
             "replaced worktree or inactive change"
         );

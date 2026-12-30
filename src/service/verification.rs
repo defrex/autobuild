@@ -92,7 +92,7 @@ impl Board {
                 let current = if !live || !wt.exists() {
                     c.head_sha.as_ref().is_none_or(|h| h == &r.commit_sha)
                 } else {
-                    c.check_live(self.conn()).is_ok()
+                    c.check_worktree_identity(self.conn()).is_ok()
                         && git::head_sha(wt).ok().as_ref() == Some(&r.commit_sha)
                         && git::head_tree_sha(wt).ok().as_ref() == Some(&r.tree_sha)
                         && git::is_clean(wt).unwrap_or(false)

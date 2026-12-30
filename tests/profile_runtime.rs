@@ -2732,12 +2732,25 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             let b = &show["build"];
             assert_eq!(b["delivery"]["state"], state, "{b}");
             assert_eq!(b["delivery"], list[0]["delivery"]);
-            assert_eq!(b["project_lead_address"], "owner");
+            assert_eq!(b["project_lead_address"], "shop-lead");
             assert_eq!(b["lead_address"], "lead:shop");
             assert_eq!(b["channel_id"], show["channel"]["id"]);
             assert_eq!(b["canonical_id"], "#25");
             assert!(b["source_id"].is_string());
-            assert!(ok(profile(root).args(["build", "show", "shop"])).contains(state));
+            let text = ok(profile(root).args(["build", "show", "shop"]));
+            assert!(text.contains(state));
+            if state != "planning" {
+                let api = &b["changes"][0];
+                assert_eq!(api["verify_status"], "passed", "{state}");
+                assert_eq!(api["evidence"]["integrity"], "valid");
+                assert_eq!(api["evidence"]["stale"], false);
+                assert_eq!(api, &list[0]["changes"][0]);
+                let receipt = api["evidence"]["receipt_id"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("verification passed · receipt {receipt}")),
+                    "{text}"
+                );
+            }
             let status: Value =
                 serde_json::from_str(&ok(profile(root).args(["status", "--all"]))).unwrap();
             assert_eq!(status["activity"]["builds"][0], list[0]);
@@ -2746,8 +2759,8 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             b.clone()
         };
         assert_eq!(inspect("planning")["changes"], serde_json::json!([]));
-        ok(profile(root).args(["dm", "open", "owner"]));
-        ok(profile(root).args(["dm", "archive", "owner"]));
+        ok(profile(root).args(["dm", "open", "shop-lead"]));
+        ok(profile(root).args(["dm", "archive", "shop-lead"]));
         let create = |name: &str| {
             ok(profile(root).env("XDG_STATE_HOME", root.join("xdg")).args([
                 "--repo", name, "worktree", "create", name, "--build", "shop",
@@ -2794,7 +2807,20 @@ fn shop_partial_restart_and_terminal_replay() -> anyhow::Result<()> {
             fail(profile(root).args(["merge", "approve", "shop", "--change", "web", "--local"]));
             verify("web");
         }
+        inspect("in_progress");
         approve("api");
+        assert!(api.exists());
+        inspect(if both {
+            "partial"
+        } else {
+            "awaiting_completion"
+        });
+        fail(profile(root).args(["verify", "--build", "shop", "--change", "api"]));
+        fs::write(api.join("dirty"), "unverified")?;
+        let dirty: Value =
+            serde_json::from_str(&ok(profile(root).args(["build", "show", "shop", "--json"])))?;
+        assert_eq!(dirty["build"]["changes"][0]["verify_status"], "stale");
+        fs::remove_file(api.join("dirty"))?;
         let original = autobuild::git::head_sha(&root.join("api"))?;
         let web = web.unwrap_or_else(|| create("web"));
         fs::write(web.join("broken"), "bad")?;
