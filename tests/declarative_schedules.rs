@@ -1,10 +1,12 @@
 //! Product schedule durability, atomicity and authority.
+mod support;
+
 use autobuild::{
     board::{Board, forge::Guarded},
     config::{Config, MissedPolicy, ScheduleConfig},
 };
 use chrono::{DateTime, Utc};
-use std::cell::Cell;
+use std::{cell::Cell, path::Path};
 fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
@@ -248,14 +250,9 @@ fn manual_service_authority_list_and_cli_json() {
         service("user").status(false).unwrap().schedules[0]["fire_count"],
         1
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_ab"))
+    let output = support::ab_command(Path::new(env!("CARGO_BIN_EXE_ab")), dir.path())
         .args(["schedule", "list", "--json"])
-        .env_remove("AB_BUILD")
-        .env_remove("AB_TURN_ID")
-        .env_remove("AB_ROLE")
-        .env("AB_REPO_ROOT", dir.path())
         .env("AB_ACTOR", "user")
-        .current_dir(dir.path())
         .output()
         .unwrap();
     assert!(
