@@ -203,6 +203,10 @@ ab build reconcile --director --assume-dead --reason "<text>"
 ab build reconcile --role <name> --assume-dead --reason "<text>"
 ```
 
+In a checkout, use `ab build pending-start <slug>` to inspect an interrupted start. Retry resumable starts with the same arguments. For stranded setup or rollback the user or assigned Project Lead with `builds` can run `ab build dismiss-start <slug> --attempt <uuid>` after checking files, refs and upstream ticket status. Dismissal leaves them untouched. Fix setup and retry with a fresh slug.
+
+A running write specialist can link its own assigned change with `ab build update --change <name> --pr <url>`, `--pr-number <number>` or `--clear-pr`. Keep status, summary, stage and blocker changes separate for an authorized coordinator.
+
 Use `ab build start <id> --plan-first` for a plain-directory investigation. With a Shop profile and existing research directory run `ab --profile profile.toml --source shop build start 25 --plan-first --lead-dir ./research`. Profile starts always plan first. Omit `--lead-dir` to use the Project Lead’s home for planning or the prepared worktree for default checkout starts. Supply `--target` only for provisioning. Read `channel_id` and `lead_home` from start JSON. On a profile use `status` and `msg read` or `msg post` to follow the Build.
 
 `--role <name>` reconciles a reactive custom role's held orphaned turn. Only that
@@ -248,6 +252,8 @@ ab timer cancel <id>
 `--model` alone keeps the resolved runner and args; a different `--runner` drops the inherited model and args; `--arg` replaces inherited args.
 On a re-spawn of an interrupted job, any of these flags replaces the previous job's override.
 `ab timer list` shows your own pending timers by default (every target for `user`); `--status` and `--target <actor>|all` widen it, and `--json` adds each timer's `kind` (`scheduled` or `fallback_hold`).
+Agents can set or cancel only their own timers. The user can set a timer for another instance with `--target @address` and cancel it by ID.
+
 `ab timer cancel` refuses the Director fallback-hold cooldown timer; lift the hold with `ab runner clear director`.
 
 ## Runner Overrides (Director / User)
